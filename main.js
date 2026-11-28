@@ -422,6 +422,9 @@ function setDefaultLinux() {
     let ok = run('xdg-settings', ['set', 'default-web-browser', 'mbrowser.desktop']);
     // links, but also local .html files and the other web types, which Vivaldi keeps if they are left out
     ok = run('xdg-mime', ['default', 'mbrowser.desktop', 'x-scheme-handler/http', 'x-scheme-handler/https', 'text/html', 'application/xhtml+xml']) || ok;
+    // KDE keeps its own "Web browser" choice (which xdg-open and many apps follow), and gio has its own association list
+    for (const kw of ['kwriteconfig6', 'kwriteconfig5']) { if (run(kw, ['--file', 'kdeglobals', '--group', 'General', '--key', 'BrowserApplication', 'mbrowser.desktop'])) break; }
+    run('gio', ['mime', 'x-scheme-handler/http', 'mbrowser.desktop']); run('gio', ['mime', 'x-scheme-handler/https', 'mbrowser.desktop']);
     _dfc.t = 0;
     return { ok };
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }

@@ -1309,6 +1309,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         }
         val t = tabs.removeAt(i)
         rememberClosed(t)
+        (t.web.parent as? ViewGroup)?.removeView(t.web)
         t.web.destroy()
         switchTo(if (current >= tabs.size) tabs.size - 1 else if (i < current) current - 1 else current)
         if (t.priv) cleanupPrivate()
@@ -1335,7 +1336,12 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         loginPopup?.dismiss()
         swipe.isRefreshing = false
         clearStuckPull()
-        container.removeAllViews()
+        // while something is playing, the pages of the other tabs stay attached (hidden) so switching tabs does not stop the video or music
+        val playing = (getSystemService(AUDIO_SERVICE) as android.media.AudioManager).isMusicActive
+        for (i in container.childCount - 1 downTo 0) {
+            val c = container.getChildAt(i)
+            if (playing && c is WebView && tabs.any { it.web === c }) c.visibility = View.INVISIBLE else container.removeViewAt(i)
+        }
         val t = cur() ?: return
         if (t.home && t.priv) {
             // a private tab shows the speed dial like any other; a slim note at the bottom says what private means here
@@ -1369,6 +1375,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             ui.postDelayed({ if (cur()?.home == true) fetchMissingThumbs() }, 1500)
         } else {
             (t.web.parent as? ViewGroup)?.removeView(t.web)
+            t.web.visibility = View.VISIBLE
             container.addView(t.web, FrameLayout.LayoutParams(-1, -1))
             urlBar.setText(t.url)
             t.pending?.let { t.pending = null; t.web.loadUrl(it) }
