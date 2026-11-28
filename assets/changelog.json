@@ -2,6 +2,7 @@
  {
   "date": "2026-11-26",
   "items": [
+   "Android: a download that opens in its own tab no longer leaves a blank page: the tab closes and the Downloads list opens.",
    "Desktop tabs: dropping a tab on another now reorders by default; hold it over the middle of a tab until it lights up to stack it. The whole toolbar no longer flashes while dragging a tab.",
    "Android: tapping the address bar shows a small menu with Copy URL and Share URL.",
    "The reload button turns into a stop button while a page is loading (desktop and Android).",

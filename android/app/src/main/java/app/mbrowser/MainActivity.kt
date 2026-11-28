@@ -1154,7 +1154,15 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(dl, cd, mime))
                 val id = (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
                 Downloads.add(this, id)
-                Toast.makeText(this, "Downloading… see the Downloads button", Toast.LENGTH_SHORT).show()
+                // a tab that only existed to start the download would be left blank: close it and show the downloads
+                val stub = !tab.home && !w.canGoBack() && (tab.url.isEmpty() || tab.url == dl || tab.url == "about:blank")
+                if (stub) {
+                    ui.post {
+                        val i = tabs.indexOf(tab)
+                        if (i >= 0) { if (tabs.size > 1) { if (!closeToOpener(tab)) closeTab(i) } else { leaveToHome(tab); render() } }
+                        startActivity(Intent(this, ItemsActivity::class.java).putExtra("mode", "downloads"))
+                    }
+                } else Toast.makeText(this, "Downloading… see the Downloads button", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
             }
