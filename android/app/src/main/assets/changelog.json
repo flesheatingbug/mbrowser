@@ -2,6 +2,7 @@
  {
   "date": "2026-11-26",
   "items": [
+   "Android: tapping the address bar shows a small menu with Copy URL and Share URL.",
    "The reload button turns into a stop button while a page is loading (desktop and Android).",
    "Desktop: renaming a tab can be cancelled with Escape or by clicking away, and no longer gets stuck.",
    "Desktop: dragging a tab to a new position in the tab strip no longer opens it in a new window.",

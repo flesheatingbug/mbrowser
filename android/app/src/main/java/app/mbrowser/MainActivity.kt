@@ -306,11 +306,12 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         urlBar.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
             override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
-            override fun afterTextChanged(e: Editable?) { if (urlBar.hasFocus()) showSuggestions(e?.toString() ?: "") }
+            override fun afterTextChanged(e: Editable?) { if (urlBar.hasFocus()) { showSuggestions(e?.toString() ?: ""); if (urlBar.text.toString() != (cur()?.url ?: "")) urlPopup?.dismiss() } }
         })
         findViewById<View>(R.id.btnMic).setOnClickListener { startVoice() }
         findViewById<View>(R.id.btnQr).setOnClickListener { startQr() }
         urlBar.setOnFocusChangeListener { _, focused ->
+            if (focused) urlBar.post { showUrlPopup() } else urlPopup?.dismiss()
             // while typing the right-hand side offers voice and QR search instead of bookmark and reload
             findViewById<View>(R.id.btnMic).visibility = if (focused) View.VISIBLE else View.GONE
             findViewById<View>(R.id.btnQr).visibility = if (focused) View.VISIBLE else View.GONE
@@ -750,6 +751,28 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             s.useWideViewPort = true
             s.loadWithOverviewMode = true
         }
+    }
+
+    private var urlPopup: android.widget.PopupMenu? = null
+    /** Selecting the address bar offers Copy URL (and Share) for the page that is open. */
+    private fun showUrlPopup() {
+        val t = cur() ?: return
+        val url = t.url
+        if (t.home || url.isEmpty() || !urlBar.hasFocus()) return
+        urlPopup?.dismiss()
+        val pm = android.widget.PopupMenu(this, urlBar, android.view.Gravity.START)
+        pm.menu.add(0, 1, 0, "Copy URL")
+        pm.menu.add(0, 2, 1, "Share URL")
+        pm.setOnMenuItemClickListener { mi ->
+            when (mi.itemId) {
+                1 -> copyText("url", url)
+                2 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url), "Share URL"))
+            }
+            true
+        }
+        pm.setOnDismissListener { if (urlPopup === pm) urlPopup = null }
+        urlPopup = pm
+        pm.show()
     }
 
     private fun copyText(label: String, text: String) {
