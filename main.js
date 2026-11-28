@@ -386,6 +386,23 @@ function newTabUrl() {
 // ---------- default browser notice (Windows) ----------
 // Linux: an AppImage has no launcher entry of its own, so write one that lists the web types, then ask xdg to use it
 function linuxDesktopFile() { return path.join(os.homedir(), '.local', 'share', 'applications', 'mbrowser.desktop'); }
+// The AppImage can be renamed or moved by an update (or AppImageLauncher), which leaves our launcher entry pointing at a file that is gone
+// ("Could not find the program ..."): on every start, point the entry at the AppImage that is running now.
+function refreshLauncherExec() {
+  try {
+    if (process.platform !== 'linux' || !process.env.APPIMAGE) return;
+    const f = linuxDesktopFile();
+    const txt = fs.readFileSync(f, 'utf8');
+    if (!txt.includes('# mbrowser-launcher-v2')) return;
+    const want = `Exec="${process.env.APPIMAGE}" %U`;
+    const lines = txt.split('\n');
+    const i = lines.findIndex((l) => l.startsWith('Exec='));
+    if (i < 0 || lines[i] === want) return;
+    lines[i] = want;
+    fs.writeFileSync(f, lines.join('\n'));
+    try { spawn('update-desktop-database', [path.dirname(f)], { stdio: 'ignore' }).on('error', () => {}); } catch { /* optional */ }
+  } catch { /* no launcher of ours */ }
+}
 function setDefaultLinux() {
   try {
     const f = linuxDesktopFile();
@@ -5413,6 +5430,7 @@ ipcMain.handle('wizard:cancel', (e) => {
 });
 
 app.whenReady().then(async () => {
+  refreshLauncherExec();
   if (!gotLock) return; // another instance of this profile is already running
   const me = profiles.get(profileId);
   const chooser = !profileExplicit && profiles.askAtStart() && !unlockedByParent;
