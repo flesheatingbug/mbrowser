@@ -403,6 +403,16 @@ function refreshLauncherExec() {
     try { spawn('update-desktop-database', [path.dirname(f)], { stdio: 'ignore' }).on('error', () => {}); } catch { /* optional */ }
   } catch { /* no launcher of ours */ }
 }
+// "Show in folder": Electron asks the FileManager1 D-Bus service, which on KDE is always Dolphin. Follow the user's own default folder app instead.
+function showInFolder(p) {
+  try {
+    if (process.platform === 'linux') {
+      const def = String(require('child_process').execFileSync('xdg-mime', ['query', 'default', 'inode/directory'], { timeout: 3000 })).trim().toLowerCase();
+      if (def && !/dolphin|nautilus|nemo|thunar|pcmanfm|caja/.test(def)) { shell.openPath(path.dirname(p)); return; }
+    }
+  } catch { /* fall through to the standard behaviour */ }
+  shell.showItemInFolder(p);
+}
 function setDefaultLinux() {
   try {
     const f = linuxDesktopFile();
@@ -2318,7 +2328,7 @@ function downloadAction(id, action) {
   if (!rec) return false;
   const item = dlItems.get(id);
   if (action === 'open' && rec.path) shell.openPath(rec.path);
-  else if (action === 'show' && rec.path) shell.showItemInFolder(rec.path);
+  else if (action === 'show' && rec.path) showInFolder(rec.path);
   else if (action === 'copyUrl' && rec.url) clipboard.writeText(rec.url);
   else if (action === 'copyPath' && rec.path) clipboard.writeText(rec.path);
   else if (action === 'cancel' && item) item.cancel();
@@ -2348,7 +2358,7 @@ ipcMain.on('downloads:ctxmenu', (_e, id) => {
   ];
   if (rec.state === 'completed') {
     tpl.push({ label: 'Open file', click: () => shell.openPath(rec.path) });
-    tpl.push({ label: 'Show in folder', click: () => shell.showItemInFolder(rec.path) });
+    tpl.push({ label: 'Show in folder', click: () => showInFolder(rec.path) });
   }
   tpl.push({ label: 'Copy download address', click: () => clipboard.writeText(rec.url) });
   if (rec.path) tpl.push({ label: 'Copy local path', click: () => clipboard.writeText(rec.path) });
