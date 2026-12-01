@@ -1232,7 +1232,15 @@ function wire(tab) {
     applyAutoIdentity(newWin.webContents);
   });
   wc.on('context-menu', h((_e, params) => {
-    showContextMenu(tab, params);
+    if (params.linkURL || params.isEditable || params.mediaType !== 'none') { showContextMenu(tab, params); return; }
+    // text that is a web address but not a link: look at what is under the pointer (or the selection) so it can be opened
+    const sel = (params.selectionText || '').trim();
+    const fromSel = !/\s/.test(sel) ? asWebAddress(sel) : '';
+    if (fromSel) { showContextMenu(tab, params, fromSel); return; }
+    if (sel) { showContextMenu(tab, params); return; }
+    wc.executeJavaScript(`(()=>{try{const r=document.caretRangeFromPoint(${params.x | 0},${params.y | 0});if(!r||r.startContainer.nodeType!==3)return '';const t=r.startContainer.textContent;let a=r.startOffset,b=a;const bad=/[\\s<>"'\`]/;while(a>0&&!bad.test(t[a-1]))a--;while(b<t.length&&!bad.test(t[b]))b++;const w=document.createRange();w.setStart(r.startContainer,a);w.setEnd(r.startContainer,b);const hit=[...w.getClientRects()].some(q=>${params.x | 0}>=q.left-2&&${params.x | 0}<=q.right+2&&${params.y | 0}>=q.top-2&&${params.y | 0}<=q.bottom+2);return hit?t.slice(a,b):'';}catch(e){return '';}})()`, true)
+      .then((w) => showContextMenu(tab, params, asWebAddress(String(w || ''))))
+      .catch(() => showContextMenu(tab, params));
   }));
   wc.on('found-in-page', h((_e, result) => {
     if (cur.overlayMode === 'find' && tab.id === cur.activeId) cur.overlay.webContents.send('find:result', result);
@@ -2005,7 +2013,16 @@ function securityInfo() {
 }
 
 // ---------- context menu ----------
-function showContextMenu(tab, params) {
+// "https://x.y/z", "www.x.y" or a bare domain with a common ending, as a full address; '' when the text is not one
+const BARE_TLD = /\.(com|net|org|io|de|uk|ie|eu|info|co|app|dev|me|tv|us|ca|fr|nl|es|it|ch|at|be|se|no|dk|fi|pl|ru|jp|cn|in|au|nz|br|xyz|online|site|tech|ovh|gg|ai|cloud|shop|store|blog|news|wiki|gov|edu)(:\d+)?(\/|\?|#|$)/i;
+function asWebAddress(t) {
+  t = String(t || '').trim().replace(/^[(\[{"'<]+/, '').replace(/[.,;:!?)\]}"'>]+$/, '');
+  if (!t || t.length > 2000 || /\s/.test(t)) return '';
+  if (/^https?:\/\/[^\s/]+\.[^\s/]+|^https?:\/\/localhost/i.test(t)) return t;
+  if (/^www\.[^\s/]+\.[a-z]{2,}/i.test(t) || (/^[a-z0-9-]+(\.[a-z0-9-]+)+/i.test(t) && BARE_TLD.test(t) && !t.includes('@'))) return 'https://' + t;
+  return '';
+}
+function showContextMenu(tab, params, plainUrl = '') {
   const wc = tab.wc;
   const m = [];
   const sep = () => { if (m.length && m[m.length - 1].type !== 'separator') m.push({ type: 'separator' }); };
@@ -2020,6 +2037,15 @@ function showContextMenu(tab, params) {
     add('Open Link in New Private Tab', () => newTab(params.linkURL, { private: true }));
     add('Copy Link Address', () => clipboard.writeText(params.linkURL));
     add('Add Link to Speed Dial', () => { const ok = addSpeedDial(params.linkURL, params.linkText); flashStatus(tab, ok ? 'Added to Speed Dial ✓' : 'Already in Speed Dial'); });
+    sep();
+  }
+  if (plainUrl) {
+    const shown = plainUrl.replace(/^https?:\/\//, '').slice(0, 40);
+    add(`Go to ${shown}`, () => wc.loadURL(plainUrl));
+    add('Open in New Tab', () => newTab(plainUrl, { after: tab.id, private: tab.private }));
+    add('Open in New Background Tab', () => newTab(plainUrl, { after: tab.id, private: tab.private, background: true }));
+    add('Open in New Private Tab', () => newTab(plainUrl, { private: true }));
+    add('Copy Address', () => clipboard.writeText(plainUrl));
     sep();
   }
   const mediaEl = (fn) => wc.executeJavaScript(`(()=>{const e=document.elementFromPoint(${params.x|0},${params.y|0});const v=e&&(e.closest&&e.closest('video,audio')||e);if(!v)return null;${fn}})()`, true).catch(() => null);
