@@ -45,13 +45,23 @@
   var WORDS = /^\s*(reject all|reject|decline all|decline|refuse all|refuse|deny all|deny|only (necessary|essential)( cookies)?|necessary( cookies)? only|essential( cookies)? only|use necessary cookies only|continue without accepting|disagree|no thanks|no, thanks)\s*$/i;
 
   function visible(e) { var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+  // a "reject" click can make a site reload; if the choice is not remembered the banner would come back and be clicked again, forever.
+  // So click at most twice per site in a browsing session; after that the banner is only hidden.
+  function clickBudget() {
+    try {
+      var k = '__mbCookieClicks', n = parseInt(sessionStorage.getItem(k) || '0', 10);
+      if (n >= 2) return false;
+      sessionStorage.setItem(k, String(n + 1));
+    } catch (e) { /* storage unavailable: fall through and click */ }
+    return true;
+  }
   function tryReject() {
     var i, el;
-    for (i = 0; i < REJECT.length; i++) { try { el = document.querySelector(REJECT[i]); } catch (e) { el = null; } if (el && visible(el)) { el.click(); return true; } }
+    for (i = 0; i < REJECT.length; i++) { try { el = document.querySelector(REJECT[i]); } catch (e) { el = null; } if (el && visible(el)) { if (!clickBudget()) return false; el.click(); return true; } }
     var roots = document.querySelectorAll(SEL.join(','));
     for (i = 0; i < roots.length; i++) {
       var bs = roots[i].querySelectorAll('button,a[role=button],[role=button]');
-      for (var j = 0; j < bs.length; j++) { var t = (bs[j].innerText || bs[j].textContent || bs[j].getAttribute('aria-label') || '').trim(); if (t.length < 40 && WORDS.test(t)) { bs[j].click(); return true; } }
+      for (var j = 0; j < bs.length; j++) { var t = (bs[j].innerText || bs[j].textContent || bs[j].getAttribute('aria-label') || '').trim(); if (t.length < 40 && WORDS.test(t)) { if (!clickBudget()) return false; bs[j].click(); return true; } }
     }
     return false;
   }

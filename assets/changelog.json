@@ -2,6 +2,7 @@
  {
   "date": "2026-11-26",
   "items": [
+   "Cookie pop-up hiding can no longer cause a page to reload over and over (it clicks Reject at most twice per site per session).",
    "Linux: Show in folder opens your default file manager instead of always Dolphin.",
    "Android: videos and music keep playing when you switch to another tab. Linux: Make default also sets KDE's own web browser choice.",
    "Android: a download that opens in its own tab no longer leaves a blank page: the tab closes and the Downloads list opens.",
