@@ -75,10 +75,39 @@
     }
   }
 
+  // when a consent dialog is hidden, the dark / blurred backdrop it put over the page must go too (otherwise the page stays dimmed and untappable)
+  function blurred(el) {
+    var c = getComputedStyle(el);
+    return (c.filter && c.filter.indexOf('blur') >= 0) || (c.backdropFilter && c.backdropFilter.indexOf('blur') >= 0);
+  }
+  function clearBackdrops() {
+    if (!document.body || !document.querySelector(SEL.join(','))) return;
+    var vw = window.innerWidth, vh = window.innerHeight, de = document.documentElement, b = document.body, i, el;
+    [de, b].forEach(function (e) { if (blurred(e)) { e.style.setProperty('filter', 'none', 'important'); e.style.setProperty('backdrop-filter', 'none', 'important'); } });
+    var list = [];
+    for (i = 0; i < b.children.length; i++) {
+      el = b.children[i]; list.push(el);
+      if (blurred(el) && getComputedStyle(el).position === 'static') { el.style.setProperty('filter', 'none', 'important'); }
+      for (var j = 0; j < el.children.length && j < 30; j++) list.push(el.children[j]);
+    }
+    for (i = 0; i < list.length; i++) {
+      el = list[i];
+      if (el.hasAttribute('data-mb-backdrop') || el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+      var cs = getComputedStyle(el);
+      if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+      var r = el.getBoundingClientRect();
+      if (r.width < vw * 0.9 || r.height < vh * 0.9) continue;
+      if ((el.innerText || '').trim().length > 3) continue;   // a real page layer has text; a backdrop does not
+      el.setAttribute('data-mb-backdrop', '1');
+      el.style.setProperty('display', 'none', 'important');
+    }
+  }
+
   var tries = 0, clicked = false;
   function tick() {
     if (!clicked) clicked = tryReject();
     unlock();
+    try { clearBackdrops(); } catch (e) { /* never break the page */ }
     if (++tries > 40) { clearInterval(iv); }
   }
   var iv = setInterval(tick, 400);

@@ -2,6 +2,7 @@
   {
     "date": "2026-12-05",
     "items": [
+      "Hide cookie pop-ups no longer leaves the page dimmed and blurred (omniplex.ie): the leftover backdrop is removed too.",
       "Adding a profile from your connected server now asks for the account password (and two-factor code) again.",
       "Desktop: drag the site icon in the address bar to the desktop or a folder to create a shortcut to the page.",
       "\"Never for this site\" on the save-password prompt now works (also for subdomains) and can be managed in Settings.",
