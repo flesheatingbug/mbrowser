@@ -45,6 +45,16 @@ label.chk { display: flex; align-items: center; gap: 8px; color: var(--fg); marg
     <div class="row"><button class="sec" id="cancel">Cancel</button></div>
   </div>
 
+  <div id="v-confirm" class="hide">
+    <h1>Confirm it is you</h1>
+    <p class="sub" id="confirm-sub"></p>
+    <label for="cpwd">Account password</label>
+    <input type="password" id="cpwd" autocomplete="off">
+    <div id="ctotp-wrap" class="hide"><label for="ctotp">Two-factor code</label><input type="text" id="ctotp" inputmode="numeric" autocomplete="off"></div>
+    <div class="err" id="confirm-err"></div>
+    <div class="row"><button class="pri" id="confirm-ok">Continue</button><button class="sec" data-back>Back</button></div>
+  </div>
+
   <div id="v-pick" class="hide">
     <h1>Profiles on your server</h1>
     <p class="sub" id="pick-sub"></p>
@@ -110,7 +120,28 @@ function done(msg) { $('done-msg').textContent = msg; show('done'); }
   }
 })();
 
-$('o-existing').onclick = async () => {
+let acct = null;   // { password, totp }: asked again for this window, because adding a profile gives this computer access to the account
+let afterConfirm = null;
+function needPassword(next) {
+  acct = null; afterConfirm = next;
+  $('confirm-sub').textContent = 'Enter the password of ' + (info.user || 'your account') + ' on ' + info.server + ' to add a profile to this computer.';
+  $('cpwd').value = ''; $('ctotp').value = ''; $('confirm-err').textContent = '';
+  show('confirm'); $('cpwd').focus();
+}
+$('confirm-ok').onclick = async () => {
+  const pw = $('cpwd').value;
+  if (!pw) { $('confirm-err').textContent = 'Enter your password.'; return; }
+  $('confirm-ok').disabled = true; $('confirm-err').textContent = '';
+  const r = await browser.addProfileVerify({ password: pw, totp: $('ctotp').value.trim() });
+  $('confirm-ok').disabled = false;
+  if (r && r.ok) { acct = { password: pw, totp: $('ctotp').value.trim() }; afterConfirm(); return; }
+  if (r && r.needTotp) $('ctotp-wrap').classList.remove('hide');
+  $('confirm-err').textContent = (r && r.error) || 'Could not verify the password.';
+};
+['cpwd', 'ctotp'].forEach((id) => $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') $('confirm-ok').click(); }));
+
+$('o-existing').onclick = () => needPassword(openExisting);
+async function openExisting() {
   mode = 'existing';
   $('plist').innerHTML = ''; $('pick-err').textContent = '';
   $('pick-sub').textContent = 'Choose the profile to add to this computer.';
@@ -126,19 +157,19 @@ $('o-existing').onclick = async () => {
     if (p.here) b.title = 'A profile with this name is already on this computer. Adding it again makes a copy named “' + p.name + ' 2”.';
     b.onclick = async () => {
       document.querySelectorAll('#plist button').forEach((x) => x.disabled = true);
-      const res = await browser.addProfileUseConnected({ id: p.id, open: $('pick-open').checked });
+      const res = await browser.addProfileUseConnected({ id: p.id, open: $('pick-open').checked, ...acct });
       if (res && res.ok) done('“' + p.name + '” was added and is syncing from your server.');
       else { $('pick-err').textContent = (res && res.error) || 'Failed.'; document.querySelectorAll('#plist button').forEach((x) => x.disabled = false); }
     };
     $('plist').appendChild(b);
   }
-};
+}
 
 function askName(title, sub) {
   $('name-title').textContent = title; $('name-sub').textContent = sub; $('name').value = ''; $('name-err').textContent = '';
   show('name'); $('name').focus();
 }
-$('o-newonserver').onclick = () => { mode = 'newonserver'; askName('New profile on your server', 'It is created on ' + info.server + ' and set up on this computer.'); };
+$('o-newonserver').onclick = () => needPassword(() => { mode = 'newonserver'; askName('New profile on your server', 'It is created on ' + info.server + ' and set up on this computer.'); });
 $('o-local').onclick = () => { mode = 'local'; askName('New local profile', 'This profile stays on this computer and does not sync.'); };
 $('name-ok').onclick = async () => {
   const name = $('name').value.trim();
@@ -148,7 +179,7 @@ $('name-ok').onclick = async () => {
   let r;
   if (mode === 'local') r = await browser.addProfileLocal({ name, open });
   else if (mode === 'newserver') r = await browser.addProfileNewServer({ ...creds, profile: name, create: true, open });
-  else r = await browser.addProfileUseConnected({ newName: name, open });
+  else r = await browser.addProfileUseConnected({ newName: name, open, ...acct });
   $('name-ok').disabled = false;
   if (r && r.ok) done('“' + name + '” was added' + (mode === 'local' ? '.' : ' and is syncing.'));
   else $('name-err').textContent = (r && r.error) || 'Failed.';

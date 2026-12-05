@@ -406,6 +406,9 @@
   let showingStop = false;
   // the reload button turns into a stop button while the page is loading
   const setStop = (on) => { if (on === showingStop) return; showingStop = on; $('reload').innerHTML = on ? STOP_SVG : RELOAD_SVG; $('reload').title = on ? 'Stop loading' : 'Reload'; };
+  // drag the site icon to the desktop (or a folder) to make a shortcut to the page
+  $('sec').draggable = true;
+  $('sec').addEventListener('dragstart', (e) => { e.preventDefault(); api.urlDragStart(); });
   $('reload').onclick = () => (showingStop ? api.stop() : api.reload());
   $('star').onclick = () => api.toggleBookmark();
   $('shield').onclick = () => api.toggleShield();

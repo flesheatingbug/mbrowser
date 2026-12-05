@@ -54,6 +54,7 @@ import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
 
 class MainActivity : BaseActivity() {
+    private var lastTouchAt = 0L   // when the page was last touched: a popup opened by a script within seconds of a tap is allowed
 
     private class Tab(val web: WebView) {
         val scrolls = HashMap<String, Int>()   // how far each page of this tab was scrolled, so Back returns to the same spot
@@ -376,7 +377,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                     t != null && t.home && returnFromHome(t) -> Unit
                     t != null && !t.home && t.web.canGoBack() -> webBack(t)
                     t != null && closeToOpener(t) -> Unit
-                    t != null && t.external && !t.home -> { t.external = false; moveTaskToBack(true) }
+                    t != null && t.external && !t.home && tabs.size == 1 -> { t.external = false; moveTaskToBack(true) }
                     t != null && !t.home -> { leaveToHome(t); render() }
                     tabs.size > 1 -> closeTab(current)
                     else -> { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
@@ -957,12 +958,13 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.setSupportMultipleWindows(true)
-        s.javaScriptCanOpenWindowsAutomatically = false   // only a tap may open a popup
+        s.javaScriptCanOpenWindowsAutomatically = true   // popups are filtered in onCreateWindow: a tap, or a script a moment after one (payment pages open theirs after a network call)
         s.builtInZoomControls = true
         s.displayZoomControls = false
         s.textZoom = prefs.textZoom
         if (!priv) CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
         else if (isolated) try { ProfileStore.getInstance().getProfile(PRIVATE_PROFILE)?.cookieManager?.setAcceptThirdPartyCookies(w, true) } catch (_: Throwable) { }
+        tabs.forEach { it.external = false }
         val tab = Tab(w)
         tab.opener = from
         tab.priv = priv; tab.isolated = isolated
@@ -1074,11 +1076,11 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 } catch (_: Exception) { "" }
             }
         }, "mbNative")
-        w.setOnTouchListener { _, ev -> if (ev.actionMasked == MotionEvent.ACTION_DOWN) { tab.restoreY = -1; refreshBlocked = false; refreshOutside = when (prefs.pullArea) { "top" -> ev.y > w.height / 3f; "bottom" -> ev.y < w.height * 2f / 3f; else -> false }; if (swipe.isRefreshing && w.progress >= 100) swipe.isRefreshing = false }; false }
+        w.setOnTouchListener { _, ev -> if (ev.actionMasked == MotionEvent.ACTION_DOWN) { lastTouchAt = System.currentTimeMillis(); tab.restoreY = -1; refreshBlocked = false; refreshOutside = when (prefs.pullArea) { "top" -> ev.y > w.height / 3f; "bottom" -> ev.y < w.height * 2f / 3f; else -> false }; if (swipe.isRefreshing && w.progress >= 100) swipe.isRefreshing = false }; false }
         w.webChromeClient = object : WebChromeClient() {
             // window.open from a tap (Google / PayPal sign-in popups): a real tab that keeps its opener, so the page can hear back from it
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message): Boolean {
-                if (!isUserGesture && !isDialog) return false
+                if (!isUserGesture && !isDialog && System.currentTimeMillis() - lastTouchAt > 8000) return false
                 // a plain link that opens in a new window needs no opener: open its address in a new tab (same private/normal kind)
                 val hit = view.hitTestResult
                 val link = hit.extra
@@ -1289,6 +1291,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
 
     private fun switchTo(i: Int) {
         closeFind(); setBars(true)
+        tabs.forEach { it.external = false }   // only the tab opened from another app returns to that app, and only until you use other tabs
         current = i.coerceIn(0, tabs.size - 1)
         render()
     }
@@ -1659,6 +1662,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
     private fun navigate(input: String) {
         val url = toUrl(input)
         if (url.isEmpty()) return
+        cur()?.external = false   // the reader took over this tab: Back is an ordinary Back again
         // typed while the tab switcher is open: leave it and show the page. In Private it is browsed privately,
         // in the other sections normally
         if (switcher.visibility == View.VISIBLE) {

@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { createStore } = require('./lib/settings');
+const { createStore, DEFAULTS: SETTING_DEFAULTS } = require('./lib/settings');
 const { createBlocker, hostOf } = require('./lib/blocker');
 const { PRESETS, findTheme, onColor, isColor } = require('./lib/themes');
 const { createVault, originOf } = require('./lib/vault');
@@ -1894,6 +1894,17 @@ function touchVault() {
   if (vault.unlocked() && m > 0) vaultTimer = setTimeout(() => vault.lock(), m * 60000);
 }
 
+// "Never for this site": entries may be a full address, an origin or just a host name; a site and its subdomains match
+const pwNever = (origin) => {
+  let host = '';
+  try { host = new URL(origin).hostname.toLowerCase(); } catch { return false; }
+  return (S().passwords.neverSave || []).some((x) => {
+    let h = String(x || '').trim().toLowerCase();
+    if (!h) return false;
+    try { h = new URL(/^[a-z]+:\/\//.test(h) ? h : 'https://' + h).hostname; } catch { return false; }
+    return host === h || host.endsWith('.' + h);
+  });
+};
 const tabOrigin = (t) => { try { return originOf(t.wc.getURL()); } catch { return null; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -2480,9 +2491,25 @@ async function syncAll() {
     let stamped = false;
     for (const b of bookmarks) if (b.recycleBin && !b.deleted && !b.binSent) { b.updated = Date.now(); b.binSent = true; stamped = true; }
     if (stamped) save('bookmarks.json', bookmarks);
-    const cleanB = bookmarks
+    let cleanB = bookmarks
       .filter((b) => isWeb(b.url) && b.url.length <= 8000)
       .map((b) => ({ url: b.url, title: String(b.title || '').slice(0, 900), folder: String(b.folder || '').slice(0, 300), added: Math.round(b.added || 0), updated: Math.round(b.updated || 0), deleted: !!b.deleted || !!b.recycleBin }));   // the recycle bin is a delete as far as the other devices are concerned
+    // first sync of a new device: if the account already has speed dials, the starter tiles of this fresh profile are not wanted
+    // (they would be added to the account, and their group would collide with the account's dial pages)
+    if (syncState.bRev === 0) {
+      try {
+        const seeds = load('dial-seed.json', []);
+        if (seeds.length) {
+          const pre = await call('POST', '/api/bookmarks', { since: 0, items: [] });
+          if ((pre.items || []).some((b) => !b.deleted && !b.recycleBin && b.folder && inFolder(normFolder(b.folder), SD_ROOT))) {
+            const remoteUrls = new Set(pre.items.map((b) => b.url));
+            const drop = new Set(bookmarks.filter((b) => seeds.includes(b.url) && !remoteUrls.has(b.url) && (b.updated || 0) <= (b.added || 0) + 1).map((b) => b.url));
+            if (drop.size) { bookmarks = bookmarks.filter((b) => !drop.has(b.url)); cleanB = cleanB.filter((b) => !drop.has(b.url)); save('bookmarks.json', bookmarks); pushAll(); }
+          }
+          save('dial-seed.json', []);
+        }
+      } catch (e) { console.error('first sync check', e); }
+    }
     let r = await call('POST', '/api/bookmarks', { since: syncState.bRev, items: cleanB });
     mergeBookmarks(r.items);
     syncState.bRev = r.rev;
@@ -2523,6 +2550,7 @@ async function syncAll() {
           if (sr.applied.includes('profileMeta')) applyProfileMeta();
           if (sr.applied.includes('startPage')) migrateDials();
         }
+        migrateDials();   // a device that waited for its first sync before adding starter tiles does it now, if the account had none
         // a profile picture chosen before sync existed was never put in the synced settings: send it once
         try {
           const p = profiles.get(profileId);
@@ -2701,6 +2729,15 @@ function migrateDials() {
     if (!groups.some((g) => Array.isArray(g.dials))) return;
     const legacy = JSON.parse(JSON.stringify(groups));
     const have = new Set(bookmarks.filter(liveBm).map((b) => b.url));
+    const pristine = JSON.stringify(legacy) === JSON.stringify(SETTING_DEFAULTS.startPage.groups);
+    if (pristine) {
+      // a profile that never customised its dials: do not turn the starter tiles into bookmarks while this device is still
+      // joining a sync account, and never fold the account's dial pages into the starter group
+      if (syncReady() && syncState.bRev === 0) return;
+      if (bookmarks.some((b) => liveBm(b) && b.folder && inFolder(b.folder, SD_ROOT))) { store.set('startPage.groups', stripDials(groups)); return; }
+    }
+    // the three starter tiles of a brand-new profile: remember them, so joining a sync server that already has dials can drop them again
+    if (JSON.stringify(legacy) === JSON.stringify(SETTING_DEFAULTS.startPage.groups)) save('dial-seed.json', legacy[0].dials.map((d) => d.url).filter((u) => !have.has(u)));
     const cur = readDials();
     legacy.forEach((g, gi) => {
       const target = cur[gi] || cur[0];
@@ -3276,7 +3313,7 @@ function setupIpc() {
     use(t.owner);
     if (!S().passwords.enabled || (t.private && S().passwords.inPrivate === false) || !d.password || d.password.length > 1024) return;
     const origin = tabOrigin(t);
-    if (!origin || S().passwords.neverSave.includes(origin)) return;
+    if (!origin || pwNever(origin)) return;
     const username = String(d.username || '').slice(0, 512);
     let mode = 'save', existingId = null;
     if (vault.unlocked()) {
@@ -3373,8 +3410,11 @@ function setupIpc() {
     const t = activeTab();
     if (act === 'dismiss') { cur.pwPending = null; hideOverlay(); return { ok: true }; }
     if (act === 'never') {
-      if (cur.pwPending) applySetting('passwords.neverSave', [...new Set([...S().passwords.neverSave, cur.pwPending.origin])]);
+      // the site the form was on, and the page showing now (a login that moved on to another address)
+      const add = [cur.pwPending && cur.pwPending.origin, t && tabOrigin(t)].filter(Boolean);
+      if (add.length) applySetting('passwords.neverSave', [...new Set([...(S().passwords.neverSave || []), ...add])]);
       cur.pwPending = null; hideOverlay();
+      if (t && add.length) flashStatus(t, 'Won\'t offer to save passwords on ' + hostOf(add[0]));
       return { ok: true };
     }
     if (act === 'manage') { hideOverlay(false); openInternal('passwords'); return { ok: true }; }
@@ -3723,6 +3763,23 @@ function setupIpc() {
   on('nav:back', () => goBackTab(activeTab()));
   on('nav:forward', () => activeWc()?.navigationHistory.goForward());
   on('nav:reload', () => activeWc()?.reload());
+  // dragging the address bar's site icon out of the window: a shortcut file is made and handed to the system's drag
+  on('url:dragstart', (e) => {
+    const t = activeTab();
+    if (!t) return;
+    const url = t.wc.getURL();
+    if (!isWeb(url)) return;
+    try {
+      const title = (t.customTitle || t.wc.getTitle() || hostOf(url) || 'Link').replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Link';
+      const dir = path.join(os.tmpdir(), 'mbrowser-shortcuts-' + process.pid); fs.mkdirSync(dir, { recursive: true });
+      const win = process.platform === 'win32';
+      const f = path.join(dir, title + (win ? '.url' : '.desktop'));
+      fs.writeFileSync(f, win ? `[InternetShortcut]\r\nURL=${url}\r\n` : `[Desktop Entry]\nType=Link\nName=${title}\nURL=${url}\nIcon=text-html\n`, { mode: 0o755 });
+      let icon = nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.png'));
+      if (!icon.isEmpty()) icon = icon.resize({ width: 32, height: 32 });
+      e.sender.startDrag({ file: f, icon });
+    } catch (err) { console.error('url drag', err); }
+  });
   on('nav:stop', () => { const wc = activeWc(); if (wc) { wc.stop(); pushState(); } });
   on('bookmark:toggle', () => toggleBookmark());
   on('shield:toggle', () => toggleSiteBlocking());
@@ -5213,11 +5270,30 @@ ipcMain.handle('addprofile:serverProfiles', async (e) => {
     return { profiles: (r.profiles || []).map((p) => ({ id: p.id, name: p.name, color: p.color || '', avatar: p.avatar || '', current: !!p.current, here: have.includes(String(p.name).toLowerCase()) })) };
   } catch (err) { return { error: 'Cannot reach the server: ' + err.message }; }
 });
+// Adding a profile to this computer hands it access to the account, so the account password (and code) is asked again.
+async function confirmAccount(o) {
+  const acc = S().sync.account || {};
+  if (!acc.user) return { ok: true };   // connected with an API key: there is no account password to ask for
+  try {
+    const res = await fetch(String(S().sync.server).replace(/\/+$/, '') + '/api/auth/device-login', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ username: acc.user, password: String((o && o.password) || ''), totp: String((o && o.totp) || ''), list: true }),
+    });
+    let data = {};
+    try { data = await res.json(); } catch { /* not JSON */ }
+    if (res.status === 404) return { ok: true };   // a server too old to check: nothing more to ask
+    if (!res.ok) return { error: data.error || ('Sign-in failed (HTTP ' + res.status + ')'), needTotp: !!data.needTotp };
+    return { ok: true };
+  } catch (err) { return { error: 'Cannot reach the server: ' + err.message }; }
+}
+ipcMain.handle('addprofile:verify', (e, o) => { if (!isAddProfile(e)) return null; return confirmAccount(o); });
 // { id } = use an existing server profile, { newName } = create one first
 ipcMain.handle('addprofile:useConnected', async (e, o) => {
   if (!isAddProfile(e)) return null;
   o = o || {};
   if (!syncReady()) return { error: 'This profile is not connected to a server.' };
+  const conf = await confirmAccount(o);
+  if (!conf.ok) return conf;
   try {
     let id = o.id, name = '';
     if (o.newName) {

@@ -168,6 +168,7 @@ if (location.protocol === 'my:') {
     profilesAddWindow: invoke('profiles:addWindow'),
     addProfileInfo: invoke('addprofile:info'),
     addProfileServerProfiles: invoke('addprofile:serverProfiles'),
+    addProfileVerify: invoke('addprofile:verify'),
     addProfileUseConnected: invoke('addprofile:useConnected'),
     addProfileNewServer: invoke('addprofile:newServer'),
     addProfileLocal: invoke('addprofile:local'),

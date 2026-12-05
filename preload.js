@@ -67,6 +67,7 @@ contextBridge.exposeInMainWorld('api', {
   forward: send('nav:forward'),
   reload: send('nav:reload'),
   stop: send('nav:stop'),
+  urlDragStart: send('url:dragstart'),
   toggleBookmark: send('bookmark:toggle'),
   toggleShield: send('shield:toggle'),
   allowHost: send('shield:allowHost'),
