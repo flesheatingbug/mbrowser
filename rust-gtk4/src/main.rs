@@ -4470,6 +4470,11 @@ fn main() {
     if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
         std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1");
     }
+    // ...and pages are drawn without DMABuf buffers there too: with them, video still came out green (confirmed by the
+    // user on an RTX 3060, driver on CachyOS). Pages go through shared memory instead.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
     glib::set_prgname(Some("mbrowser-gtk4"));
     glib::set_application_name("mbrowser");
     gtk::init().expect("could not start GTK (is a display available?)");
