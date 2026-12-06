@@ -18,6 +18,7 @@ mod vault;
 mod pwui;
 mod ctxmenu;
 mod tablist;
+mod lock;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -176,6 +177,7 @@ struct Ui {
     bm_new: gtk::Entry,
     status: gtk::Box,
     st_cog: gtk::Button,
+    st_lock: gtk::Button,
     st_text: gtk::Label,
     st_dl: gtk::Button,
     st_zoom: gtk::Scale,
@@ -693,6 +695,11 @@ const BASE_CSS: &str = r#"
 .mb-progress, .mb-progress trough, .mb-progress progress { min-height: 2px; }
 .mb-progress trough { background: transparent; }
 .mb-status { padding: 0 8px; min-height: 24px; font-size: 0.85em; }
+.mb-lock { background: linear-gradient(to bottom, #3c3c42, #26262b); color: #f2f2f4; }
+.mb-lockbtn { min-width: 160px; min-height: 160px; border-radius: 40px; background: rgba(255,255,255,0.08); color: #f2f2f4; border: none; box-shadow: none; }
+.mb-lockbtn:hover { background: rgba(255,255,255,0.14); }
+.mb-lock entry { background: rgba(255,255,255,0.1); color: #f2f2f4; border-radius: 10px; min-height: 34px; }
+.mb-lockmsg { color: #ff8a8a; min-height: 1.3em; }
 .mb-status button { padding: 0 6px; min-height: 20px; min-width: 20px; }
 .mb-status scale { padding: 0; margin: 0; }
 .mb-status scale trough { min-height: 3px; }
@@ -968,6 +975,7 @@ fn new_window(b: &B, private: bool) -> u32 {
     wire_ui(b, wid);
     ui.win.present();
     set_cur(b, wid);
+    lock::window_opened(b, wid);
     push(b);
     wid
 }
@@ -2352,6 +2360,7 @@ fn main_menu(b: &B) {
         { let b = c(); item("Developer tools\tF12", move || dev_tools(&b)) },
         item("-", || {}),
         { let b = c(); item("Profiles", move || open_page(&b, "my://profiles")) },
+        { let b = c(); item("Lock profile\tCtrl+Shift+L", move || lock::lock_now(&b)) },
         { let b = c(); item("Settings", move || open_page(&b, "my://settings")) },
         { let b = c(); item(&format!("Check for updates\tbuild {}", update::build()), move || update::check(&b, true)) },
         { let b = c(); item("Quit\tCtrl+Q", move || { save_all(&b.borrow()); quit(); }) },
@@ -3046,6 +3055,9 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
     if let Some(v) = vault::invoke(b, ch, a) {
         return v;
     }
+    if let Some(v) = lock::invoke(b, ch, a) {
+        return v;
+    }
     if let Some(v) = data::invoke(b, ch, a) {
         return v;
     }
@@ -3493,6 +3505,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
     let status = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     status.add_css_class("mb-status");
     let st_cog = icon_button("settings", "Settings");
+    let st_lock = icon_button("lock", "Lock profile (Ctrl+Shift+L)");
     let st_text = gtk::Label::new(None);
     st_text.set_hexpand(true);
     st_text.set_xalign(0.0);
@@ -3511,7 +3524,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
     st_pct.set_tooltip_text(Some("Reset zoom"));
     let st_tabs = gtk::Label::new(None);
     let st_time = gtk::Label::new(None);
-    for w in [st_cog.upcast_ref::<gtk::Widget>(), st_text.upcast_ref(), st_dl.upcast_ref(), st_zoom.upcast_ref(), st_pct.upcast_ref(), st_tabs.upcast_ref(), st_time.upcast_ref()] {
+    for w in [st_cog.upcast_ref::<gtk::Widget>(), st_lock.upcast_ref(), st_text.upcast_ref(), st_dl.upcast_ref(), st_zoom.upcast_ref(), st_pct.upcast_ref(), st_tabs.upcast_ref(), st_time.upcast_ref()] {
         status.append(w);
     }
     {
@@ -3543,7 +3556,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
 
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_lock, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
@@ -3653,6 +3666,7 @@ fn wire_ui(b: &B, wid: u32) {
     { let b = c(); ui.tl_btn.connect_clicked(move |btn| tablist::open(&b, btn)); }
     { let b = c(); ui.eng.connect_clicked(move |btn| { set_cur(&b, wid); engine_menu(&b, btn); }); }
     { let b = c(); ui.st_cog.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://settings"); }); }
+    { let b = c(); ui.st_lock.connect_clicked(move |_| lock::lock_now(&b)); }
     { let b = c(); ui.st_dl.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://downloads"); }); }
     { let b = c(); ui.st_pct.connect_clicked(move |_| { set_cur(&b, wid); zoom(&b, 0); }); }
     {
@@ -3961,6 +3975,10 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
     let ctrl = st.contains(gdk::ModifierType::CONTROL_MASK);
     let shift = st.contains(gdk::ModifierType::SHIFT_MASK);
     let alt = st.contains(gdk::ModifierType::ALT_MASK);
+    if lock::is_locked() {
+        // only the cover's password field takes keys
+        return glib::Propagation::Proceed;
+    }
     let ui = b.borrow().ui.clone();
     if key == gdk::Key::Escape && ui.find_rev.reveals_child() {
         close_find(b, true);
@@ -4006,6 +4024,7 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
         (Some('s'), true, _) => screenshot(b),
         (Some('u'), false, _) => view_source(b),
         (Some('w'), _, _) => { let id = b.borrow().active; close_tab(b, id); }
+        (Some('l'), true, false) => lock::lock_now(b),
         (Some('l'), _, _) | (Some('k'), _, _) => focus_url(b),
         (Some('r'), false, true) => extra::toggle_reader(b),
         (Some('r'), _, false) => { if let Some(v) = active_view(b) { if shift { v.reload_bypass_cache(); } else { v.reload(); } } }
@@ -4048,6 +4067,10 @@ fn main() {
     glib::set_prgname(Some("mbrowser-gtk4"));
     glib::set_application_name("mbrowser");
     gtk::init().expect("could not start GTK (is a display available?)");
+    // a profile password (or "ask which profile at start") is asked for before anything opens
+    if !lock::gate() {
+        return;
+    }
     let root = find_root();
     let profile = extra::profile_id();
     let data = extra::profile_dir(&profile);

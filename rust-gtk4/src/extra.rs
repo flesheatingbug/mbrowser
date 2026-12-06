@@ -177,7 +177,8 @@ fn load_profiles() -> Value {
 
 fn save_profiles(v: &Value) {
     let _ = std::fs::create_dir_all(base_dir());
-    write_json(&profiles_file(), v);
+    // holds the password hashes, so only this user may read it
+    lock::write_private(&profiles_file(), &serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
 pub fn profile_info(id: &str) -> Value {
@@ -189,12 +190,18 @@ pub fn profile_dir(id: &str) -> PathBuf {
     if id == "default" { base_dir() } else { base_dir().join("profiles").join(id) }
 }
 
+const RESET_FILES: &[&str] = &[
+    "bookmarks.json", "bookmark-folders.json", "history.json", "history-bin.json", "history-del.json", "notes.json", "settings.json",
+    "vault.json", "session.json", "closed.json", "syncstate.json", "vault-remember.key.plain", "vault-device.key.plain", "dialicons",
+    "zoom.json", "site-identity.json", "lock.json", "tablist.json", "web",
+];
+
 fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
     let cur = profile_id();
     let mut v = load_profiles();
     Some(match ch {
         "profiles:list" => {
-            let list: Vec<Value> = v["profiles"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = v["profiles"].as_array().map(|a| a.iter().map(lock::public).collect()).unwrap_or_default();
             json!({"profiles": list, "current": cur, "askAtStart": v["askAtStart"].as_bool().unwrap_or(false)})
         }
         "profiles:create" => {
@@ -206,8 +213,15 @@ fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             let slug: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(16).collect();
             let id = format!("{}-{:x}", if slug.is_empty() { "p".to_string() } else { slug }, now_ms() % 0xfffff);
             let color = o["color"].as_str().unwrap_or("#5b8cff");
+            if v["profiles"].as_array().is_some_and(|a| a.iter().any(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name)))) {
+                return Some(json!({"error": "A profile with that name already exists."}));
+            }
+            let mut p = json!({"id": id, "name": name, "color": color, "avatar": o["avatar"].as_str().unwrap_or("")});
+            if let Some(pw) = o["password"].as_str().filter(|s| !s.is_empty()) {
+                p["pw"] = lock::make_pw(pw);
+            }
             if let Some(arr) = v["profiles"].as_array_mut() {
-                arr.push(json!({"id": id, "name": name, "color": color, "avatar": o["avatar"].as_str().unwrap_or("")}));
+                arr.push(p);
             }
             save_profiles(&v);
             json!({"ok": true, "id": id})
@@ -244,6 +258,18 @@ fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             if id == "default" {
                 return Some(json!({"error": "The default profile cannot be removed."}));
             }
+            let Some(p) = v["profiles"].as_array().and_then(|a| a.iter().find(|p| p["id"].as_str() == Some(&id)).cloned()) else {
+                return Some(json!({"error": "Unknown profile."}));
+            };
+            if p["pw"].is_object() && !lock::check(&p["pw"], &arg_str(a, 1)) {
+                std::thread::sleep(Duration::from_millis(400));
+                return Some(json!({"error": "The password is wrong."}));
+            }
+            for k in ["default", "lastProfile"] {
+                if v[k].as_str() == Some(id.as_str()) {
+                    if let Some(o) = v.as_object_mut() { o.remove(k); }
+                }
+            }
             if let Some(arr) = v["profiles"].as_array_mut() {
                 arr.retain(|p| p["id"].as_str() != Some(&id));
             }
@@ -274,8 +300,43 @@ fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             json!({"ok": true})
         }
         "profiles:getPrefs" => json!({"defaultProfile": v["default"].as_str().unwrap_or("default"), "openLastProfile": v["openLast"].as_bool().unwrap_or(false), "lastProfile": cur, "current": cur}),
-        "profiles:setPassword" => json!({"error": "Profile passwords are not part of the Rust build yet."}),
-        "profiles:resetData" => json!({"error": "Resetting profile data is not part of the Rust build yet."}),
+        "profiles:setPassword" => {
+            let (id, new_pw, old_pw) = (arg_str(a, 0), arg_str(a, 1), arg_str(a, 2));
+            let Some(p) = v["profiles"].as_array_mut().and_then(|a| a.iter_mut().find(|p| p["id"].as_str() == Some(&id))) else {
+                return Some(json!({"error": "Unknown profile."}));
+            };
+            if p["pw"].is_object() && !lock::check(&p["pw"], &old_pw) {
+                std::thread::sleep(Duration::from_millis(400));
+                return Some(json!({"error": "The current password is wrong."}));
+            }
+            if new_pw.is_empty() {
+                if let Some(o) = p.as_object_mut() { o.remove("pw"); }
+            } else {
+                p["pw"] = lock::make_pw(&new_pw);
+            }
+            save_profiles(&v);
+            json!({"ok": true})
+        }
+        "profiles:resetData" => {
+            let id = { let s = arg_str(a, 0); if s.is_empty() { cur.clone() } else { s } };
+            if !v["profiles"].as_array().is_some_and(|a| a.iter().any(|p| p["id"].as_str() == Some(&id))) && id != "default" {
+                return Some(json!({"error": "Unknown profile."}));
+            }
+            let dir = profile_dir(&id);
+            // the data files only (the default profile's folder also holds the other profiles)
+            for f in RESET_FILES {
+                let p = dir.join(f);
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+            if id == cur {
+                // start again from scratch: nothing of this run may be written back
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg(format!("--profile={id}")).env("MB_UNLOCKED", &id).spawn();
+                }
+                std::process::exit(0);
+            }
+            json!({"ok": true})
+        }
         _ => return None,
     })
 }
@@ -314,8 +375,6 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
         }
         "app:check-updates" | "app:install-update" | "app:auto-install" => json!({"ok": true}),
         "app:update-info" => json!({"upToDate": true, "build": 0}),
-        "lock:info" | "lock:has" => json!({"locked": false, "has": false}),
-        "lock:set" | "lock:unlock" => json!({"error": "The lock screen is not part of the Rust build yet."}),
         "cloud:info" => json!({"provider": "", "connected": false, "hasKey": false, "ready": false, "account": "", "backend": "server",
             "gClientId": "", "gClientSecret": "", "msClientId": "", "builtin": {"gdrive": {"id": false, "secret": false}, "onedrive": {"id": false, "secret": false}}}),
         "cloud:backend" | "cloud:connect" | "cloud:passphrase" | "cloud:disconnect" => json!({"error": "Google Drive and OneDrive sync are not part of the Rust build yet. Use your own server."}),
