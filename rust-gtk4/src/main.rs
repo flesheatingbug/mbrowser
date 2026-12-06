@@ -500,7 +500,8 @@ fn shim(src: &str, preload: &str) -> String {
     format!(
         r#"(function(){{
 if(location.protocol!=='my:'||window.__mbshim)return;window.__mbshim=1;
-var SRC={src:?},L={{}},P={{}},n=0;
+var SRC={src:?},L={{}},P={{}},sub=window!==window.top,n=sub?Math.floor(Math.random()*1e9):0;
+function fwd(o){{for(var k=0;k<window.frames.length;k++){{try{{window.frames[k].postMessage(o,'*')}}catch(e){{}}}}}}
 function post(o){{try{{window.webkit.messageHandlers.ipc.postMessage(JSON.stringify(o))}}catch(e){{}}}}
 var ipcRenderer={{
  send:function(ch){{post({{k:'s',ch:ch,a:Array.prototype.slice.call(arguments,1),src:SRC}})}},
@@ -509,8 +510,11 @@ var ipcRenderer={{
 }};
 var webFrame={{insertCSS:function(){{}},executeJavaScript:function(){{}},setZoomFactor:function(){{}}}};
 var process={{argv:[],platform:'linux',versions:{{chrome:'130.0.0.0'}},getSystemVersion:function(){{return '6.0.0'}}}};
-window.__emit=function(ch,args){{(L[ch]||[]).forEach(function(f){{try{{f.apply(null,[{{}}].concat(args))}}catch(e){{console.error(e)}}}})}};
-window.__res=function(i,v){{var r=P[i];delete P[i];if(r)r(v)}};
+function emit(ch,args){{(L[ch]||[]).forEach(function(f){{try{{f.apply(null,[{{}}].concat(args))}}catch(e){{console.error(e)}}}});fwd({{__mbemit:ch,args:args}})}}
+function res(i,v){{var r=P[i];if(r){{delete P[i];r(v)}}else fwd({{__mbres:i,v:v}})}}
+// my:// pages shown in an iframe (Settings > Profiles, Passwords, Import): answers arrive in the top page and are passed down
+if(sub)window.addEventListener('message',function(e){{if(e.source!==window.parent||!e.data)return;var d=e.data;if('__mbres' in d)res(d.__mbres,d.v);else if('__mbemit' in d)emit(d.__mbemit,d.args)}});
+else{{window.__emit=emit;window.__res=res}}
 function require(){{return {{contextBridge:{{exposeInMainWorld:function(k,o){{window[k]=o}}}},ipcRenderer:ipcRenderer,webFrame:webFrame}}}}
 (function(){{
 {preload}
@@ -525,7 +529,7 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     static PRE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let pre = PRE.get_or_init(|| std::fs::read_to_string(root.join("page-preload.js")).unwrap_or_default());
     let code = shim(&format!("tab:{id}"), pre);
-    ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
+    ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
     ucm.register_script_message_handler("ipc", None);
     pwui::attach(hook, id, &ucm);
     let hook = hook.clone();
@@ -561,6 +565,8 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
         None => (rest, "/"),
     };
     let path = path.split(['?', '#']).next().unwrap_or("/");
+    // my://settings#profiles, my://dialicon?u=…
+    let host = host.split(['?', '#']).next().unwrap_or("");
     let br = b.borrow();
     let root = br.root.clone();
     let read = |p: PathBuf| std::fs::read(p).ok();
