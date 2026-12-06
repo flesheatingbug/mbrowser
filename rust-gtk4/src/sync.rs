@@ -108,6 +108,8 @@ struct Job {
     items: Vec<Value>,
     b_rev: i64,
     pending: Vec<Value>,
+    /// the removals in `pending` (key, when they were made), marked sent once the server has them
+    del_sent: Vec<(String, u64)>,
     h_rev: i64,
     tabs: Vec<Value>,
     settings: bool,
@@ -121,6 +123,7 @@ struct Outcome {
     h_items: Vec<Value>,
     h_rev: i64,
     pushed_to: f64,
+    del_sent: Vec<(String, u64)>,
     remote_tabs: Value,
     applied: Vec<(String, Value, u64)>,
     note: String,
@@ -135,7 +138,7 @@ fn run(j: Job) -> Result<Outcome, String> {
     let r = call(&j.server, &j.token, "POST", "/api/history", Some(&json!({"since": j.h_rev, "items": j.pending})), false)?;
     let h_items = r["items"].as_array().cloned().unwrap_or_default();
     let h_rev = r["rev"].as_i64().unwrap_or(j.h_rev);
-    let pushed_to = j.pending.iter().filter_map(|h| h["time"].as_f64()).fold(0.0, f64::max);
+    let pushed_to = j.pending.iter().filter(|h| h.get("deleted").is_none()).filter_map(|h| h["time"].as_f64()).fold(0.0, f64::max);
 
     call(&j.server, &j.token, "PUT", "/api/tabs", Some(&json!({"device": j.device, "tabs": j.tabs})), false)?;
     let remote = call(&j.server, &j.token, "GET", &format!("/api/tabs?exclude={}", pct(&j.device).replace('+', "%20")), None, false)?;
@@ -154,7 +157,7 @@ fn run(j: Job) -> Result<Outcome, String> {
     }
     // the password vault (only ciphertext goes to the server)
     let vault = j.vault.as_ref().map(|v| (v.local.clone(), vault::sync_worker(&j.server, &j.token, v)));
-    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, remote_tabs, applied, note, vault })
+    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, del_sent: j.del_sent, remote_tabs, applied, note, vault })
 }
 
 fn sync_settings(j: &Job) -> Result<(Vec<(String, Value, u64)>, String), String> {
@@ -262,12 +265,19 @@ pub fn start(b: &B, reply: Option<(String, u64)>) {
         let pushed = br.x.h_pushed;
         let skip = br.history.len().saturating_sub(5000);
         let pending: Vec<Value> = br.history.iter().skip(skip).filter(|h| h["time"].as_f64().unwrap_or(0.0) > pushed && is_web(h["url"].as_str().unwrap_or(""))).map(|h| json!({"url": h["url"], "title": h["title"].as_str().unwrap_or("").chars().take(900).collect::<String>(), "time": h["time"].as_f64().unwrap_or(0.0).round()})).collect();
+        // removals and restores travel as explicit state changes so every device hears about them
+        let changes: Vec<Value> = br.x.hdel.iter().filter(|e| !e["sent"].as_bool().unwrap_or(false) && is_web(e["url"].as_str().unwrap_or(""))).take(5000).cloned().collect();
+        let mut pending = pending;
+        for e in &changes {
+            pending.push(json!({"url": e["url"], "title": "", "time": e["time"].as_f64().unwrap_or(0.0).round(), "deleted": e["del"].as_bool().unwrap_or(false)}));
+        }
+        let del_sent: Vec<(String, u64)> = changes.iter().map(|e| (data::hkey(e), e["at"].as_u64().unwrap_or(0))).collect();
         let tabs: Vec<Value> = br.tabs.iter().filter(|t| !t.private && is_web(&t.url)).map(|t| json!({"title": t.title, "url": t.url})).collect();
         br.x.syncing = true;
         br.x.sync_status = "Syncing…".into();
         Job {
             server: s_str(&br.settings, "sync.server"), token: s_str(&br.settings, "sync.token"), device: device_name(&br.settings),
-            items, b_rev: br.x.b_rev, pending, h_rev: br.x.h_rev, tabs, settings: !groups.is_empty(), groups,
+            items, b_rev: br.x.b_rev, pending, del_sent, h_rev: br.x.h_rev, tabs, settings: !groups.is_empty(), groups,
             vault: s_bool(&br.settings, "passwords.sync", true).then(|| vault::VJob {
                 local: br.x.vault.file_text(),
                 ver: br.x.vault_ver.clone(),
@@ -322,12 +332,41 @@ fn finish(b: &B, res: Result<Outcome, String>) {
                     }
                 }
                 br.x.b_rev = o.b_rev;
-                let seen: std::collections::HashSet<String> = br.history.iter().map(|h| format!("{}|{}", h["url"], h["time"])).collect();
-                for r in o.h_items {
-                    if is_web(r["url"].as_str().unwrap_or("")) && !seen.contains(&format!("{}|{}", r["url"], r["time"])) {
-                        br.history.push(r);
+                // our removals reached the server (unless changed again meanwhile)
+                if !o.del_sent.is_empty() {
+                    let sent: std::collections::HashMap<&str, u64> = o.del_sent.iter().map(|(k, at)| (k.as_str(), *at)).collect();
+                    for e in br.x.hdel.iter_mut() {
+                        if sent.get(data::hkey(e).as_str()).is_some_and(|at| e["at"].as_u64().unwrap_or(0) == *at) {
+                            e["sent"] = json!(true);
+                        }
                     }
                 }
+                let mut seen: std::collections::HashSet<String> = br.history.iter().map(data::hkey).collect();
+                let mine: std::collections::HashMap<String, bool> = br.x.hdel.iter().map(|e| (data::hkey(e), e["del"].as_bool().unwrap_or(false))).collect();
+                let mut new_tombs = vec![];
+                for r in o.h_items {
+                    if !is_web(r["url"].as_str().unwrap_or("")) {
+                        continue;
+                    }
+                    let k = data::hkey(&r);
+                    if r["deleted"].as_bool().unwrap_or(false) {
+                        // removed on another device (or by us earlier)
+                        if seen.remove(&k) {
+                            br.history.retain(|h| data::hkey(h) != k);
+                        }
+                        if !mine.contains_key(&k) {
+                            new_tombs.push(json!({"url": r["url"], "time": r["time"].as_f64().unwrap_or(0.0).round(), "at": now_ms(), "del": true, "sent": true}));
+                        }
+                        continue;
+                    }
+                    // we removed it: an older server copy must not bring it back
+                    if seen.contains(&k) || mine.get(&k).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    seen.insert(k);
+                    br.history.push(json!({"url": r["url"], "title": r["title"], "time": r["time"]}));
+                }
+                br.x.hdel.extend(new_tombs);
                 br.history.sort_by(|x, y| x["time"].as_f64().partial_cmp(&y["time"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
                 let n = br.history.len();
                 if n > 5000 {

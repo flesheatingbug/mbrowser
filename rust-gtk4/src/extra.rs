@@ -207,6 +207,55 @@ pub fn spawn_self(args: &[String], unlocked: Option<&str>) {
     let _ = c.spawn();
 }
 
+const ICON_KINDS: [&str; 6] = ["classic", "color", "blue", "white", "blue-m", "white-m"];
+
+fn icon_file(root: &std::path::Path, kind: &str, small: bool) -> PathBuf {
+    if kind == "classic" {
+        return root.join("assets/icon.png");
+    }
+    let f = root.join(format!("assets/icons/{kind}{}.png", if small { "-128" } else { "" }));
+    if f.exists() { f } else { root.join("assets/icon.png") }
+}
+
+/// The program icon (appearance.icon): on Linux the window and taskbar icon comes from the icon theme
+/// (icon name mbrowser-gtk4) and the launcher entry, so both go to ~/.local/share. Returns what happened
+/// to the launcher ("updated"), or None for an unknown kind.
+pub fn install_icon(root: &std::path::Path, kind: &str) -> Option<&'static str> {
+    if !ICON_KINDS.contains(&kind) {
+        return None;
+    }
+    let data = PathBuf::from(std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default())));
+    let icons = data.join("icons/hicolor");
+    for (size, small) in [("128x128", true), ("512x512", false)] {
+        let dir = icons.join(size).join("apps");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::copy(icon_file(root, kind, small), dir.join("mbrowser-gtk4.png"));
+    }
+    // let icon caches and desktops see the change
+    let _ = std::process::Command::new("touch").arg(&icons).status();
+    let _ = std::process::Command::new("gtk-update-icon-cache").args(["-f", "-t", "-q"]).arg(&icons).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    // a launcher entry for the AppImage, so the taskbar can match the window (app id mbrowser-gtk4) to it
+    if let Ok(img) = std::env::var("APPIMAGE") {
+        let apps = data.join("applications");
+        let _ = std::fs::create_dir_all(&apps);
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=mbrowser (GTK4)\nComment=mbrowser on GTK 4 and WebKitGTK 6\nExec=\"{img}\" %U\nIcon=mbrowser-gtk4\nStartupWMClass=mbrowser-gtk4\nCategories=Network;WebBrowser;\nMimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;\n"
+        );
+        let f = apps.join("mbrowser-gtk4.desktop");
+        if std::fs::read_to_string(&f).ok().as_deref() != Some(entry.as_str()) {
+            let _ = std::fs::write(&f, entry);
+            let _ = std::process::Command::new("update-desktop-database").arg(&apps).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        }
+    }
+    // windows already open pick the new file up when the theme reloads
+    if let Some(d) = gdk::Display::default() {
+        let t = gtk::IconTheme::for_display(&d);
+        let paths = t.search_path();
+        t.set_search_path(&paths.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+    }
+    Some("updated")
+}
+
 const RESET_FILES: &[&str] = &[
     "bookmarks.json", "bookmark-folders.json", "history.json", "history-bin.json", "history-del.json", "notes.json", "settings.json",
     "vault.json", "session.json", "closed.json", "syncstate.json", "vault-remember.key.plain", "vault-device.key.plain", "dialicons",
@@ -400,7 +449,14 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             let _ = std::process::Command::new("xdg-settings").args(["set", "default-web-browser", "mbrowser.desktop"]).spawn();
             json!(true)
         }
-        "thumb:refresh" | "icon:apply" | "wallpaper:pick" => json!(false),
+        "icon:apply" => {
+            let kind = arg_str(a, 0);
+            match install_icon(&b.borrow().root, &kind) {
+                Some(launcher) => json!({"window": true, "launcher": launcher}),
+                None => json!({"error": "unknown icon"}),
+            }
+        }
+        "thumb:refresh" | "wallpaper:pick" => json!(false),
         "app:relaunch" => {
             spawn_self(&[format!("--profile={}", profile_id())], None);
             save_all(&b.borrow());

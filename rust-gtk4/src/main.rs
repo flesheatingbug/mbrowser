@@ -101,6 +101,8 @@ struct Ext {
     folders: Vec<String>,
     notes: Vec<Value>,
     hbin: Vec<Value>,
+    /// history removed here (or heard of from the server): {url, time, at, del, sent}, history-del.json
+    hdel: Vec<Value>,
     defaults: Value,
     b_rev: i64,
     h_rev: i64,
@@ -3881,7 +3883,7 @@ fn wire_ui(b: &B, wid: u32) {
                         if br.sel >= 0 { br.suggest.get(br.sel as usize).filter(|x| x["forgettable"].as_bool().unwrap_or(false)).and_then(|x| x["url"].as_str().map(|s| s.to_string())) } else { None }
                     };
                     if let Some(u) = u {
-                        b.borrow_mut().history.retain(|h| h["url"].as_str() != Some(&u));
+                        data::forget_url(&b, &u);
                         schedule_save(&b);
                         let typed = b.borrow().typed.clone();
                         let ui = b.borrow().ui.clone();
@@ -4179,6 +4181,17 @@ fn main() {
     apply_theme(&b);
     build_toolbar(&b, 1);
     vault::init(&b);
+    // put the chosen program icon where the desktop looks for it (once, or when the AppImage moved)
+    {
+        let (root, kind) = { let br = b.borrow(); (br.root.clone(), s_str(&br.settings, "appearance.icon")) };
+        let home = std::env::var("HOME").unwrap_or_default();
+        let have = PathBuf::from(&home).join(".local/share/icons/hicolor/128x128/apps/mbrowser-gtk4.png").exists();
+        let entry = std::fs::read_to_string(PathBuf::from(&home).join(".local/share/applications/mbrowser-gtk4.desktop")).unwrap_or_default();
+        let moved = std::env::var("APPIMAGE").is_ok_and(|a| !entry.contains(&a));
+        if !have || moved {
+            extra::install_icon(&root, if kind.is_empty() { "white-m" } else { &kind });
+        }
+    }
     sync::init(&b);
     update::init(&b);
     extra::init_blocker(&b);
