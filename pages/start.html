@@ -477,6 +477,10 @@ function applyLook() {
   document.body.classList.toggle('m-narrow', SP.margins === 'narrow');
   document.body.classList.toggle('m-none', SP.margins === 'none');
   document.body.classList.toggle('hide-brand', SP.showBrand === false);
+  // start page logo: follows the program icon unless one is picked here (startPage.logo)
+  const logoSrc = SP.logo && SP.logo !== 'auto' ? 'my://assets/icon/' + SP.logo + '.png' : 'my://assets/logo.png';
+  const logoImg = document.querySelector('#brand img');
+  if (logoImg && logoImg.getAttribute('src') !== logoSrc) logoImg.src = logoSrc;
   document.body.classList.toggle('hide-search', SP.showSearch === false);
   document.body.classList.toggle('hide-titles', SP.showTitles === false);
   const g = SP.groups[activeIdx()];
@@ -1024,6 +1028,11 @@ function renderPanel() {
   ph('Display');
   row('Search bar',  tog(SP.showSearch  !== false, (v) => { SP.showSearch  = v; save(); applyLook(); }));
   row('Logo & name', tog(SP.showBrand   !== false, (v) => { SP.showBrand   = v; save(); applyLook(); }));
+  const logoSel = document.createElement('select');
+  [['auto', 'Same as program icon'], ['classic', 'Classic'], ['color', 'Logo (colour)'], ['blue', 'Logo (blue)'], ['white', 'Logo (white)'], ['blue-m', 'M (blue)'], ['white-m', 'M (white)']].forEach(([v, t]) => logoSel.add(new Option(t, v)));
+  logoSel.value = SP.logo || 'auto';
+  logoSel.onchange = () => { SP.logo = logoSel.value; save(); applyLook(); };
+  row('Logo', logoSel);
   row('Tile titles', tog(SP.showTitles  !== false, (v) => { SP.showTitles  = v; save(); applyLook(); }));
   row('Add button',  tog(SP.showAddButton !== false, (v) => { SP.showAddButton = v; save(); renderGrid(); }));
   if (SP.dialStyle !== 'icons') {

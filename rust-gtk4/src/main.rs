@@ -589,7 +589,13 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
                 return read(root.join("pages/common.css")).map(|d| (d, "text/css")).unwrap_or(nf);
             }
             if path == "/logo.png" {
-                return read(root.join("assets/icon.png")).map(|d| (d, "image/png")).unwrap_or(nf);
+                // the program icon, as in Electron; white ones would vanish on light themes, so blue there
+                let mut kind = s_str(&br.settings, "appearance.icon");
+                if !theme_vars(&br)["dark"].as_bool().unwrap_or(true) {
+                    kind = match kind.as_str() { "white" => "blue".into(), "white-m" => "blue-m".into(), _ => kind };
+                }
+                let f = if kind.is_empty() || kind == "classic" { "assets/icon.png".to_string() } else { format!("assets/icons/{kind}-128.png") };
+                return read(root.join(&f)).or_else(|| read(root.join("assets/icon.png"))).map(|d| (d, "image/png")).unwrap_or(nf);
             }
             if let Some(n) = path.strip_prefix("/icon/") {
                 let n = n.trim_end_matches(".png");
@@ -2328,6 +2334,9 @@ fn popup_menu_icons(parent: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, item
             bx.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
             continue;
         }
+        // a label starting with \u{1} is shown but cannot be clicked (a status line)
+        let disabled = label.starts_with('\u{1}');
+        let label = label.trim_start_matches('\u{1}').to_string();
         let (text, keys) = label.split_once('\t').unwrap_or((label.as_str(), ""));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         if any_icon {
@@ -2353,6 +2362,9 @@ fn popup_menu_icons(parent: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, item
         let btn = gtk::Button::new();
         btn.set_child(Some(&row));
         btn.add_css_class("flat");
+        if disabled {
+            btn.set_sensitive(false);
+        }
         let p = pop.clone();
         let f = Rc::new(f);
         btn.connect_clicked(move |_| {
@@ -2468,6 +2480,74 @@ fn engine_menu(b: &B, btn: &gtk::Button) {
             });
         });
     }
+}
+
+/// A filled circle in a colour, with an optional letter: profile avatars and the sync light in menus.
+fn dot_icon(color: &str, letter: &str, size: i32) -> gtk::Widget {
+    let rgba = gdk::RGBA::parse(color).unwrap_or(gdk::RGBA::new(0.36, 0.55, 1.0, 1.0));
+    let letter = letter.to_string();
+    let d = gtk::DrawingArea::new();
+    d.set_content_width(size);
+    d.set_content_height(size);
+    d.set_valign(gtk::Align::Center);
+    d.set_draw_func(move |_, cr, w, h| {
+        let r = w.min(h) as f64 / 2.0;
+        cr.set_source_rgba(rgba.red() as f64, rgba.green() as f64, rgba.blue() as f64, 1.0);
+        cr.arc(w as f64 / 2.0, h as f64 / 2.0, r, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        if !letter.is_empty() {
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
+            cr.set_font_size(r * 1.1);
+            if let Ok(e) = cr.text_extents(&letter) {
+                cr.move_to(w as f64 / 2.0 - e.width() / 2.0 - e.x_bearing(), h as f64 / 2.0 - e.height() / 2.0 - e.y_bearing());
+                let _ = cr.show_text(&letter);
+            }
+        }
+    });
+    d.upcast()
+}
+
+/// The profile button: sync state, the other profiles, manage profiles, sync settings, quit this profile.
+fn profile_menu(b: &B, btn: &gtk::Button) {
+    let cur = extra::profile_id();
+    let (signed_in, status) = {
+        let br = b.borrow();
+        let st = &br.settings;
+        (!s_str(st, "sync.server").is_empty() && !s_str(st, "sync.token").is_empty(), sync::status(b))
+    };
+    let ok = status.starts_with("Last synced");
+    let mut items: Vec<(Item, Option<gtk::Widget>)> = vec![];
+    if signed_in {
+        let label = if ok { status.clone() } else { format!("Sync: {status}") };
+        let b2 = b.clone();
+        // the status line itself syncs now
+        items.push((item(&format!("{label}\tSync now"), move || sync::start(&b2, None)), Some(dot_icon(if ok { "#4cc38a" } else { "#e5534b" }, "", 10))));
+    } else {
+        let b2 = b.clone();
+        items.push((item("Sync not signed in\tSet up…", move || wizard::open(&b2)), Some(dot_icon("#8a8f98", "", 10))));
+    }
+    items.push((item("-", || {}), None));
+    let list = extra::load_profiles();
+    for p in list["profiles"].as_array().cloned().unwrap_or_default() {
+        let id = p["id"].as_str().unwrap_or("").to_string();
+        let name = p["name"].as_str().unwrap_or("Profile").to_string();
+        let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        let icon = dot_icon(p["color"].as_str().unwrap_or("#5b8cff"), &letter, 18);
+        let locked = p["pw"].is_object();
+        if id == cur {
+            items.push((item(&format!("{name}\tthis window"), || {}), Some(icon)));
+        } else {
+            let label = if locked { format!("{name}\tpassword") } else { name };
+            items.push((item(&label, move || extra::spawn_self(&[format!("--profile={id}")], None)), Some(icon)));
+        }
+    }
+    items.push((item("-", || {}), None));
+    { let b = b.clone(); items.push((item("Manage profiles…", move || open_page(&b, "my://settings#profiles")), None)); }
+    { let b = b.clone(); items.push((item("Sync settings…", move || open_page(&b, "my://settings#sync")), None)); }
+    items.push((item("-", || {}), None));
+    { let b = b.clone(); items.push((item("Quit this profile\tCtrl+Q", move || { save_all(&b.borrow()); quit(); }), None)); }
+    popup_menu_icons(btn, None, items);
 }
 
 fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
@@ -3830,7 +3910,7 @@ fn wire_ui(b: &B, wid: u32) {
     }
     { let b = c(); ui.star.connect_clicked(move |_| open_bookmark_popup(&b)); }
     { let b = c(); ui.dl.connect_clicked(move |_| open_page(&b, "my://downloads")); }
-    { let b = c(); ui.profile.connect_clicked(move |_| open_page(&b, "my://profiles")); }
+    { let b = c(); ui.profile.connect_clicked(move |btn| { set_cur(&b, wid); profile_menu(&b, btn); }); }
     { let b = c(); ui.reader.connect_clicked(move |_| extra::toggle_reader(&b)); }
     if let Some(k) = named_button(ui.urlbox.upcast_ref(), "url-key") {
         let b = c();
