@@ -3073,6 +3073,9 @@ fn update_suggestions(b: &B) {
         ui.sug_pop.popdown();
         return;
     }
+    // roughly 8 px per character at the list's font size; the list is as wide as the address bar
+    let chars = (ui.urlbox.width().max(300) / 8).max(30);
+    let (cap_title, cap_detail) = (chars * 3 / 5, (chars * 2 / 5).min(48));
     for it in &items {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let icon = icons::icon(it["icon"].as_str().unwrap_or("globe"), 16);
@@ -3080,10 +3083,14 @@ fn update_suggestions(b: &B) {
         title.set_xalign(0.0);
         title.set_ellipsize(pango::EllipsizeMode::End);
         title.set_hexpand(true);
+        // an ellipsized label still asks for its whole text's width unless capped: long history entries made the list as wide as the screen
+        title.set_width_chars(8);
+        title.set_max_width_chars(cap_title);
         let detail = gtk::Label::new(it["detail"].as_str());
         detail.add_css_class("mb-dim");
         detail.set_ellipsize(pango::EllipsizeMode::Middle);
-        detail.set_max_width_chars(48);
+        detail.set_width_chars(4);
+        detail.set_max_width_chars(cap_detail);
         row.append(&icon);
         row.append(&title);
         row.append(&detail);
@@ -4495,10 +4502,10 @@ fn main() {
     if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
         std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1");
     }
-    // ...and pages are drawn without DMABuf buffers there too: with them, video still came out green (confirmed by the
-    // user on an RTX 3060, driver on CachyOS). Pages go through shared memory instead.
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    // Turning off the DMABuf renderer (WEBKIT_DISABLE_DMABUF_RENDERER=1) fixed the green video but made pages draw
+    // slowly (Hotmail, slideshows). Keep the fast renderer and hand video frames over without GL instead.
+    if std::env::var_os("WEBKIT_GST_DISABLE_GL_SINK").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
+        std::env::set_var("WEBKIT_GST_DISABLE_GL_SINK", "1");
     }
     glib::set_prgname(Some("mbrowser-gtk4"));
     glib::set_application_name("mbrowser");
