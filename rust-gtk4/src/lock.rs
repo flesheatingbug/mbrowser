@@ -38,7 +38,11 @@ pub fn check(stored: &Value, pw: &str) -> bool {
 
 /// The profile entry as the pages may see it (never the hash).
 pub fn public(p: &Value) -> Value {
-    json!({"id": p["id"], "name": p["name"], "color": p["color"], "avatar": p["avatar"].as_str().unwrap_or(""), "locked": p["pw"].is_object()})
+    // every field filled in, so one odd entry in profiles.json cannot stop the Profiles page drawing the list
+    let id = p["id"].as_str().unwrap_or("default");
+    let name = p["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(if id == "default" { "Default" } else { "Profile" });
+    let color = p["color"].as_str().filter(|c| c.len() == 7 && c.starts_with('#')).unwrap_or("#5b8cff");
+    json!({"id": id, "name": name, "color": color, "avatar": p["avatar"].as_str().unwrap_or(""), "locked": p["pw"].is_object()})
 }
 
 fn own_profile() -> Value {

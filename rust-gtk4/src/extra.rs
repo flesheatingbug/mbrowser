@@ -168,7 +168,11 @@ fn profiles_file() -> PathBuf {
 }
 
 fn load_profiles() -> Value {
-    let mut v = read_json(&profiles_file()).unwrap_or(json!({}));
+    let mut v = read_json(&profiles_file()).filter(|v| v.is_object()).unwrap_or(json!({}));
+    // drop entries that are not profiles (no id)
+    if let Some(a) = v["profiles"].as_array_mut() {
+        a.retain(|p| p["id"].as_str().is_some_and(|s| !s.is_empty()));
+    }
     if !v["profiles"].is_array() || v["profiles"].as_array().map_or(true, |a| a.is_empty()) {
         v["profiles"] = json!([{"id": "default", "name": "Default", "color": "#5b8cff", "avatar": ""}]);
     }
