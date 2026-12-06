@@ -83,7 +83,11 @@ not npm's. Browser version in package.json: 0.9.0. Server: 1.0.0 (stdlib-only Py
 - Split view (`split.rs`): `Win.split` ids; `rebuild` moves those WebViews out of the `Stack` into columns inside nested `gtk::Paned`s (stack page "split"); `show` replaces `set_visible_child_name` everywhere. Ctrl+Alt+S, tab menu, drop zone; saved as `tabs[].split`. Close/move of a tab calls `split::remove` first.
 - All Tabs / Recently closed (`tablist.rs`): popover on the title-bar button or Ctrl+Shift+A; open tabs per window, other synced devices (`x.remote_tabs`), recently closed (`Br.closed` = [{url,title}], `closed.json`, 50 kept); folded sections in `tablist.json`.
 - Mouse gestures (`gestures.rs`, `pages.mouseGestures`): capture-phase right-button `GestureDrag` on the content overlay claims the press (WebKit opens its menu on press), so a plain right click shows our own context menu; over editable fields/selections (`Tab.hit_edit`) the press goes to WebKit.
-- Not done yet: everything the GTK3 port lacks, plus status bar, command palette, vertical tabs, separate print preview, permission prompts, TLS error page.
+- Status bar (`appearance.statusBar`): settings, hover link / Loading…, downloads pill, zoom slider + reset, tab count, clock; the floating hover label only shows when it is off. Ctrl+wheel over the page zooms (capture-phase scroll controller on `over`).
+- Address bar: engine button (`Ui.eng`, `x.engine_temp` for the next search unless `search.rememberSwitched`), reader + key buttons inside the pill (`mb-inurl`), green lock (`mb-secure`). New tabs get the cursor back after the speed dial loads (`x.focus_url_tab`).
+- Downloads: response policy downloads unsupported MIME types / attachments; toolbar button hidden until something downloads and again once the list is cleared (`downloads:action` remove/removeAll/cancel/copyUrl/copyPath/restart); progress ring (`draw_dl_ring`) and the "whoosh" dot from the last pointer position (`whoosh`, `mb-fx` overlay over the whole window).
+- Cookies persist (`CookieManager::set_persistent_storage`, `<profile>/web/cookies.sqlite`); without it sign-ins were lost on every restart. Cookie pop-ups: `assets/cookiehide.js` run on Committed + Finished (`hide_cookie_banners`), shipped in the AppImage.
+- Not done yet: everything the GTK3 port lacks, plus command palette, vertical tabs, separate print preview, permission prompts, TLS error page.
 
 ## Open items
 - Google sign-in workaround. Translate on desktop (Android has it).

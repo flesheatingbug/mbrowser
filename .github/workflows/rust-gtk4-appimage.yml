@@ -2,7 +2,7 @@ name: Rust GTK4 AppImage
 on:
   workflow_dispatch:
   push:
-    paths: ['rust-gtk4/**', '.github/workflows/rust-gtk4-appimage.yml', 'page-preload.js', 'pages/**', 'assets/reader.js', 'assets/changelog.json']
+    paths: ['rust-gtk4/**', '.github/workflows/rust-gtk4-appimage.yml', 'page-preload.js', 'pages/**', 'assets/reader.js', 'assets/cookiehide.js', 'assets/changelog.json']
 permissions:
   contents: write
 jobs:
@@ -29,7 +29,7 @@ jobs:
           cp rust-gtk4/target/release/mbrowser-gtk4 AppDir/usr/bin/
           cp page-preload.js AppDir/usr/share/mbrowser/
           cp -r pages AppDir/usr/share/mbrowser/pages
-          cp assets/icon.png assets/reader.js assets/changelog.json AppDir/usr/share/mbrowser/assets/
+          cp assets/icon.png assets/reader.js assets/cookiehide.js assets/changelog.json AppDir/usr/share/mbrowser/assets/
           cp -r assets/icons assets/wallpapers AppDir/usr/share/mbrowser/assets/
           cp assets/icons/color-128.png AppDir/mbrowser-gtk4.png
           printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=mbrowser (GTK4)' 'Comment=mbrowser on GTK 4 and WebKitGTK 6' \

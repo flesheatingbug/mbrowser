@@ -108,6 +108,16 @@ struct Ext {
     filter: Option<String>,
     /// folded sections of the All Tabs list
     tl_fold: std::collections::HashSet<String>,
+    /// set while refresh moves the status-bar zoom slider
+    st_guard: bool,
+    /// running downloads, to cancel them
+    dl_objs: Vec<(u64, webkit6::Download)>,
+    /// last pointer position over the page (window coordinates), where the download "whoosh" starts
+    last_ptr: Option<(u32, f64, f64)>,
+    /// engine picked in the address bar for the next search only (unless search.rememberSwitched)
+    engine_temp: Option<String>,
+    /// a new tab whose speed dial should leave the cursor in the address bar once it has loaded
+    focus_url_tab: Option<u32>,
 }
 
 /// Handles to the native widgets (cheap to clone out of the state before touching them).
@@ -133,6 +143,7 @@ struct Ui {
     urlwrap: gtk::Overlay,
     url_prog: gtk::DrawingArea,
     sec: gtk::DrawingArea,
+    eng: gtk::Button,
     url: gtk::Entry,
     stack: gtk::Stack,
     over: gtk::Overlay,
@@ -151,6 +162,14 @@ struct Ui {
     bm_folder: gtk::DropDown,
     bm_folders: gtk::StringList,
     bm_new: gtk::Entry,
+    status: gtk::Box,
+    st_cog: gtk::Button,
+    st_text: gtk::Label,
+    st_dl: gtk::Button,
+    st_zoom: gtk::Scale,
+    st_pct: gtk::Button,
+    st_tabs: gtk::Label,
+    st_time: gtk::Label,
     upd_rev: gtk::Revealer,
     upd_label: gtk::Label,
     upd_go: gtk::Button,
@@ -660,6 +679,17 @@ const BASE_CSS: &str = r#"
 .mb-sug .mb-dim { opacity: 0.6; font-size: 0.92em; }
 .mb-progress, .mb-progress trough, .mb-progress progress { min-height: 2px; }
 .mb-progress trough { background: transparent; }
+.mb-status { padding: 0 8px; min-height: 24px; font-size: 0.85em; }
+.mb-status button { padding: 0 6px; min-height: 20px; min-width: 20px; }
+.mb-status scale { padding: 0; margin: 0; }
+.mb-status scale trough { min-height: 3px; }
+.mb-status scale slider { min-width: 10px; min-height: 10px; margin: -4px; }
+.mb-status .mb-pill { border-radius: 99px; border: 1px solid @mb_accent; color: @mb_accent; }
+.mb-inurl { min-width: 24px; min-height: 24px; padding: 2px; border-radius: 99px; }
+.mb-inurl.mb-on { color: @mb_accent; }
+.mb-url .mb-ico.mb-secure { color: #3fb950; opacity: 1; }
+.mb-eng { min-width: 22px; min-height: 22px; padding: 0; border-radius: 6px; font-weight: bold; font-size: 0.85em; background: alpha(@mb_accent, 0.18); color: @mb_accent; }
+.mb-dlring, .mb-fx { color: @mb_accent; }
 .mb-urlprog { margin: 0 4px; color: alpha(@mb_accent, 0.25); }
 .mb-menu button { padding: 6px 14px; }
 .mb-update { padding: 6px 12px; border-bottom: 1px solid alpha(currentColor, 0.15); }
@@ -683,6 +713,88 @@ fn draw_url_progress(a: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: i32, h: 
     let _ = cr.fill();
 }
 
+fn dl_ring(ui: &Ui) -> Option<gtk::DrawingArea> {
+    ui.dl.child()?.downcast::<gtk::Overlay>().ok()?.last_child()?.downcast::<gtk::DrawingArea>().ok()
+}
+
+/// The ring round the downloads button: the share received, or a turning arc when the size is unknown.
+fn draw_dl_ring(a: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: i32, h: i32) {
+    let name = a.widget_name();
+    let c = a.color();
+    let (cx, cy, r) = (w as f64 / 2.0, h as f64 / 2.0, (w.min(h) as f64) / 2.0 - 1.5);
+    let top = -std::f64::consts::FRAC_PI_2;
+    cr.set_line_width(2.0);
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+    cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 0.25);
+    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    let _ = cr.stroke();
+    cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, c.alpha() as f64);
+    if name == "indet" {
+        let t = (now_ms() % 1000) as f64 / 1000.0 * std::f64::consts::TAU;
+        cr.arc(cx, cy, r, top + t, top + t + 1.6);
+    } else {
+        let f: f64 = name.parse().unwrap_or(0.0);
+        if f <= 0.0 {
+            return;
+        }
+        cr.arc(cx, cy, r, top, top + f.max(0.02) * std::f64::consts::TAU);
+    }
+    let _ = cr.stroke();
+}
+
+/// A download started: a dot flies from where the mouse was on the page to the downloads button.
+fn whoosh(b: &B) {
+    let (ui, ptr) = {
+        let br = b.borrow();
+        (br.ui.clone(), br.x.last_ptr.filter(|p| p.0 == br.cur).map(|p| (p.1, p.2)))
+    };
+    let Some(top) = ui.win.child() else { return };
+    let Some(fx) = top.last_child().and_then(|w| w.downcast::<gtk::DrawingArea>().ok()) else { return };
+    if !ui.dl.is_visible() || !ui.toolbar.is_visible() {
+        return;
+    }
+    let Some(end) = ui.dl.compute_point(&top, &gtk::graphene::Point::new(ui.dl.width() as f32 / 2.0, ui.dl.height() as f32 / 2.0)) else { return };
+    let start = match ptr {
+        Some(p) => p,
+        None => {
+            let c = ui.over.compute_point(&top, &gtk::graphene::Point::new(ui.over.width() as f32 / 2.0, ui.over.height() as f32 / 2.0));
+            c.map(|p| (p.x() as f64, p.y() as f64)).unwrap_or((400.0, 400.0))
+        }
+    };
+    let (ex, ey) = (end.x() as f64, end.y() as f64);
+    let t0 = now_ms();
+    let dur = 650.0;
+    fx.set_visible(true);
+    fx.set_draw_func(move |a, cr, _, _| {
+        let t = ((now_ms() - t0) as f64 / dur).min(1.0);
+        let c = a.color();
+        let (sx, sy) = start;
+        // a curve that rises first, then drops into the button
+        let (qx, qy) = ((sx + ex) / 2.0, sy.min(ey) - 120.0);
+        let at = |t: f64| {
+            let u = 1.0 - t;
+            (u * u * sx + 2.0 * u * t * qx + t * t * ex, u * u * sy + 2.0 * u * t * qy + t * t * ey)
+        };
+        let e = 1.0 - (1.0 - t).powi(3);
+        for k in 0..10 {
+            let tk = (e - k as f64 * 0.035).max(0.0);
+            let (x, y) = at(tk);
+            let alpha = (1.0 - k as f64 / 10.0) * if t > 0.85 { (1.0 - t) / 0.15 } else { 1.0 };
+            cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, alpha * 0.9);
+            cr.arc(x, y, 7.0 - k as f64 * 0.55, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
+    });
+    fx.add_tick_callback(move |w, _| {
+        w.queue_draw();
+        if now_ms() - t0 > dur as u64 + 30 {
+            w.set_visible(false);
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
 fn system_css() -> String {
     format!(
         "@define-color mb_accent @theme_selected_bg_color;
@@ -695,6 +807,7 @@ fn system_css() -> String {
 .mb-toolbar {{ background: @theme_bg_color; border-bottom: 1px solid alpha(@theme_fg_color, 0.12); }}
 .mb-url {{ background: @theme_base_color; border: 1px solid alpha(@theme_fg_color, 0.15); }}
 .mb-url:focus-within {{ border-color: @theme_selected_bg_color; }}
+.mb-status {{ background: @theme_bg_color; color: alpha(@theme_fg_color, 0.7); border-top: 1px solid alpha(@theme_fg_color, 0.12); }}
 .mb-hover {{ background: @theme_bg_color; color: @theme_fg_color; border: 1px solid alpha(@theme_fg_color, 0.15); }}
 .mb-find {{ background: @theme_bg_color; }}
 "
@@ -721,6 +834,8 @@ fn themed_css(t: &Value) -> String {
 .mb-url:focus-within {{ border-color: {accent}; }}
 .mb-url .mb-ico {{ color: {muted}; }}
 .mb-url-entry {{ color: {fg}; }}
+.mb-status {{ background: {active}; color: {muted}; border-top: 1px solid {line}; }}
+.mb-status button {{ color: {muted}; }}
 .mb-hover {{ background: {active}; color: {fg}; border: 1px solid {line}; }}
 .mb-find {{ background: {active}; color: {fg}; }}
 .mb-content {{ background: {bg}; }}
@@ -1100,6 +1215,25 @@ fn refresh_win(b: &B, wid: u32) {
         ("search", "Search or enter address")
     };
     icons::set(&ui.sec, icon);
+    if icon == "lock" {
+        ui.sec.add_css_class("mb-secure");
+    } else {
+        ui.sec.remove_css_class("mb-secure");
+    }
+    {
+        let br = b.borrow();
+        let mut st = br.settings.clone();
+        if let Some(t) = &br.x.engine_temp {
+            st["search"]["default"] = json!(t);
+        }
+        let e = engine(&st, None);
+        let name = e["name"].as_str().unwrap_or("?").to_string();
+        let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        if ui.eng.label().as_deref() != Some(letter.as_str()) {
+            ui.eng.set_label(&letter);
+        }
+        ui.eng.set_tooltip_text(Some(&format!("Searching with {name} (click to change)")));
+    }
     ui.sec.set_tooltip_text(Some(tip));
     icons::set(&ui.star, if bookmarked { "star-on" } else { "star" });
     ui.star.set_sensitive(is_web(&url));
@@ -1121,6 +1255,23 @@ fn refresh_win(b: &B, wid: u32) {
         let br = b.borrow();
         (br.downloads.iter().filter(|d| d["state"] == "progressing").count(), br.downloads.len())
     };
+    // the downloads button only shows once something was downloaded (until the list is cleared)
+    ui.dl.set_visible(total > 0);
+    let ring = {
+        let br = b.borrow();
+        let (rec, tot, unknown) = br.downloads.iter().filter(|d| d["state"] == "progressing").fold((0f64, 0f64, false), |(r, t, u), d| {
+            let tt = d["total"].as_f64().unwrap_or(0.0);
+            (r + d["received"].as_f64().unwrap_or(0.0), t + tt, u || tt <= 0.0)
+        });
+        if busy == 0 { String::new() } else if unknown || tot <= 0.0 { "indet".to_string() } else { format!("{:.3}", (rec / tot).clamp(0.0, 1.0)) }
+    };
+    if let Some(r) = dl_ring(&ui) {
+        if r.widget_name() != ring {
+            r.set_widget_name(&ring);
+            r.queue_draw();
+        }
+        r.set_visible(!ring.is_empty());
+    }
     if busy > 0 {
         ui.dl.add_css_class("mb-busy");
         ui.dl.set_tooltip_text(Some(&format!("Downloads: {busy} in progress")));
@@ -1132,8 +1283,28 @@ fn refresh_win(b: &B, wid: u32) {
     ui.win.set_title(Some(&if title.is_empty() { suffix.to_string() } else { format!("{title} – {suffix}") }));
     let gest = b.borrow().gest.as_ref().filter(|g| !g.5.is_empty()).map(|g| format!("Gesture: {}", g.5.replace('L', "←").replace('R', "→").replace('U', "↑").replace('D', "↓")));
     let hover = if is_cur { gest.unwrap_or(hover) } else { hover };
-    ui.hover.set_text(&hover);
-    ui.hover.set_visible(!hover.is_empty());
+    let status_on = s_bool(&settings, "appearance.statusBar", true) && !ui.win.is_fullscreen();
+    ui.status.set_visible(status_on);
+    if status_on {
+        // the link under the mouse goes in the status bar instead of floating over the page
+        ui.hover.set_visible(false);
+        let text = if !hover.is_empty() { hover.clone() } else if loading { "Loading…".to_string() } else { String::new() };
+        ui.st_text.set_text(&text);
+        ui.st_dl.set_visible(busy > 0);
+        ui.st_dl.set_label(&format!("⬇ {busy} downloading"));
+        let pct = (view.zoom_level() * 100.0).round();
+        ui.st_pct.set_label(&format!("{pct}%"));
+        if (ui.st_zoom.value() - pct).abs() > 0.5 {
+            b.borrow_mut().x.st_guard = true;
+            ui.st_zoom.set_value(pct);
+            b.borrow_mut().x.st_guard = false;
+        }
+        let n = snaps.len();
+        ui.st_tabs.set_text(&format!("{n} {}", if n == 1 { "tab" } else { "tabs" }));
+    } else {
+        ui.hover.set_text(&hover);
+        ui.hover.set_visible(!hover.is_empty());
+    }
     let busy = loading && progress < 1.0;
     // in the address bar when it is shown, else the thin line over the page
     let in_bar = ui.urlwrap.is_visible() && ui.urlwrap.parent().is_some() && ui.toolbar.is_visible();
@@ -1198,9 +1369,7 @@ fn build_toolbar(b: &B, wid: u32) {
         };
         if let Some(w) = w {
             ui.toolbar.append(&w);
-            if k == "address" {
-                ui.toolbar.append(&ui.reader);
-            }
+
         }
     }
     let name = if prof.is_empty() { "Default" } else { prof.as_str() };
@@ -1617,6 +1786,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
                     let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
                     with_tab(&b, id, |t| t.url = u.clone());
                     apply_zoom(&b, v, &u);
+                    hide_cookie_banners(&b, v);
                     let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
                     if is_web(&u) && !private {
                         b.borrow_mut().history.push(json!({"url": u, "title": "", "time": now_ms()}));
@@ -1630,6 +1800,21 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
                         t.reader_on = false;
                     });
                     extra::detect_reader(&b, id);
+                    hide_cookie_banners(&b, v);
+                    // the page took the keyboard while loading: give it back to the address bar
+                    let refocus = {
+                        let mut br = b.borrow_mut();
+                        let hit = br.x.focus_url_tab == Some(id);
+                        if hit {
+                            br.x.focus_url_tab = None;
+                        }
+                        hit && br.wins.iter().any(|w| w.active == id) && !br.url_dirty
+                    };
+                    if refocus {
+                        if let Some(ui) = tab_ui(&b, id) {
+                            ui.url.grab_focus();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1665,6 +1850,17 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
     {
         let b = b.clone();
         view.connect_decide_policy(move |_, d, kind| {
+            // files the page cannot show (or sent as attachments) are downloaded
+            if kind == webkit6::PolicyDecisionType::Response {
+                if let Some(rd) = d.downcast_ref::<webkit6::ResponsePolicyDecision>() {
+                    let attachment = rd.response().and_then(|r| r.http_headers()).and_then(|h| h.one("Content-Disposition")).is_some_and(|v| v.to_lowercase().starts_with("attachment"));
+                    if (!rd.is_mime_type_supported() || attachment) && rd.is_main_frame_main_resource() {
+                        d.download();
+                        return true;
+                    }
+                }
+                return false;
+            }
             if kind != webkit6::PolicyDecisionType::NavigationAction && kind != webkit6::PolicyDecisionType::NewWindowAction {
                 return false;
             }
@@ -1758,6 +1954,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
     // a new blank tab puts the cursor in the address bar (tabs.newTabFocus = address)
     let focus_addr = s_str(&b.borrow().settings, "tabs.newTabFocus") != "page";
     if target.starts_with("my://start") && !background && focus_addr {
+        b.borrow_mut().x.focus_url_tab = Some(id);
         let u = ui.url.clone();
         glib::idle_add_local_once(move || {
             u.grab_focus();
@@ -1899,7 +2096,11 @@ fn go_back(b: &B) {
 }
 
 fn go(b: &B, text: &str) {
-    let url = normalize(&b.borrow().settings, text);
+    let mut st = b.borrow().settings.clone();
+    if let Some(t) = b.borrow_mut().x.engine_temp.take() {
+        st["search"]["default"] = json!(t);
+    }
+    let url = normalize(&st, text);
     b.borrow_mut().url_dirty = false;
     if let Some(v) = active_view(b) {
         v.load_uri(&url);
@@ -1956,6 +2157,40 @@ fn apply_zoom(b: &B, v: &WebView, url: &str) {
     if (v.zoom_level() - z).abs() > 0.001 {
         v.set_zoom_level(z);
     }
+}
+
+/// Cookie pop-ups (privacy.hideCookieBanners, on by default): the same script as the Electron and Android
+/// versions, run when a page starts and again when it has loaded (it only runs once per page).
+fn hide_cookie_banners(b: &B, v: &WebView) {
+    let (on, root) = {
+        let br = b.borrow();
+        (s_bool(&br.settings, "privacy.hideCookieBanners", true), br.root.clone())
+    };
+    let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
+    if !on || !(u.starts_with("http://") || u.starts_with("https://")) {
+        return;
+    }
+    if let Ok(js) = std::fs::read_to_string(root.join("assets/cookiehide.js")) {
+        v.run_js(&js);
+    }
+}
+
+/// Set the active tab's zoom (1.0 = 100 %), remembered for its site.
+fn zoom_to(b: &B, z: f64) {
+    let Some((v, url)) = ({
+        let br = b.borrow();
+        br.tabs.iter().find(|t| t.id == br.active).map(|t| (t.view.clone(), t.url.clone()))
+    }) else {
+        return;
+    };
+    let z = (z * 100.0).round() / 100.0;
+    if (v.zoom_level() - z).abs() < 0.001 {
+        return;
+    }
+    b.borrow_mut().zooms.insert(host_of(&url), z.clamp(0.25, 5.0));
+    v.set_zoom_level(z.clamp(0.25, 5.0));
+    schedule_save(b);
+    push(b);
 }
 
 fn zoom(b: &B, dir: i32) {
@@ -2098,6 +2333,35 @@ fn main_menu(b: &B) {
         { let b = c(); item("Quit\tCtrl+Q", move || { save_all(&b.borrow()); quit(); }) },
     ];
     popup_menu(&ui.menu, None, items);
+}
+
+/// The address bar's engine button: pick the engine for the next search (or for good with search.rememberSwitched).
+fn engine_menu(b: &B, btn: &gtk::Button) {
+    let (list, cur) = {
+        let br = b.borrow();
+        let cur = br.x.engine_temp.clone().unwrap_or_else(|| s_str(&br.settings, "search.default"));
+        (br.settings["search"]["engines"].as_array().cloned().unwrap_or_default(), cur)
+    };
+    let mut items = vec![];
+    for e in list {
+        let id = e["id"].as_str().unwrap_or("").to_string();
+        let nick = e["nick"].as_str().unwrap_or("");
+        let label = format!("{}{}{}", if id == cur { "✓ " } else { "    " }, e["name"].as_str().unwrap_or(&id), if nick.is_empty() { String::new() } else { format!("\t{nick}") });
+        let b = b.clone();
+        items.push(item(&label, move || {
+            let remember = s_bool(&b.borrow().settings, "search.rememberSwitched", false);
+            if remember {
+                b.borrow_mut().x.engine_temp = None;
+                data::apply_setting(&b, "search.default", json!(id));
+            } else {
+                let dflt = s_str(&b.borrow().settings, "search.default");
+                b.borrow_mut().x.engine_temp = if id == dflt { None } else { Some(id.clone()) };
+            }
+            push(&b);
+            focus_url(&b);
+        }));
+    }
+    popup_menu(btn, None, items);
 }
 
 fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
@@ -2781,11 +3045,40 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
         "downloads:action" => {
             let id = a.first().and_then(|v| v.as_u64()).unwrap_or(0);
             let act = arg_str(a, 1);
-            let path = b.borrow().downloads.iter().find(|d| d["id"].as_u64() == Some(id)).and_then(|d| d["path"].as_str().map(|s| s.to_string()));
-            if let (Some(p), true) = (path, act == "open" || act == "show") {
-                let target = if act == "show" { PathBuf::from(&p).parent().map(|x| x.to_path_buf()).unwrap_or_default() } else { PathBuf::from(&p) };
-                let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+            let (path, url) = {
+                let br = b.borrow();
+                let d = br.downloads.iter().find(|d| d["id"].as_u64() == Some(id));
+                (d.and_then(|d| d["path"].as_str().map(|s| s.to_string())), d.and_then(|d| d["url"].as_str().map(|s| s.to_string())).unwrap_or_default())
+            };
+            let clip = || b.borrow().ui.win.clipboard();
+            match act.as_str() {
+                "open" | "show" => {
+                    if let Some(p) = path {
+                        let target = if act == "show" { PathBuf::from(&p).parent().map(|x| x.to_path_buf()).unwrap_or_default() } else { PathBuf::from(&p) };
+                        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                    }
+                }
+                "copyUrl" => clip().set_text(&url),
+                "copyPath" => clip().set_text(&path.unwrap_or_default()),
+                "cancel" => {
+                    let d = b.borrow().x.dl_objs.iter().find(|(i, _)| *i == id).map(|(_, d)| d.clone());
+                    if let Some(d) = d {
+                        d.cancel();
+                    }
+                }
+                "restart" => {
+                    if is_web(&url) {
+                        let ns = b.borrow().ns.clone();
+                        b.borrow_mut().downloads.retain(|d| d["id"].as_u64() != Some(id));
+                        ns.download_uri(&url);
+                    }
+                }
+                // the toolbar button disappears once the list is empty
+                "remove" => b.borrow_mut().downloads.retain(|d| d["id"].as_u64() != Some(id) || d["state"] == "progressing"),
+                "removeAll" => b.borrow_mut().downloads.retain(|d| d["state"] == "progressing"),
+                _ => {}
             }
+            push(b);
             json!(true)
         }
         "app:versions" => json!({"app": "rust-gtk4", "version": env!("CARGO_PKG_VERSION")}),
@@ -2816,9 +3109,13 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
             br.dl_next
         };
         let url = dl.request().and_then(|r| r.uri()).map(|s| s.to_string()).unwrap_or_default();
+        b.borrow_mut().x.dl_objs.push((id, dl.clone()));
         {
             let b = b.clone();
             dl.connect_decide_destination(move |d, name| {
+                // no name from the server: take the last part of the address
+                let fallback = d.request().and_then(|r| r.uri()).map(|u| u.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "download".into());
+                let name = if name.trim().is_empty() { fallback.as_str() } else { name };
                 let dir = downloads_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 let mut path = PathBuf::from(&dir).join(name);
@@ -2834,6 +3131,9 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
                 d.set_destination(&path.to_string_lossy());
                 b.borrow_mut().downloads.push(json!({"id": id, "name": path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), "url": url, "total": 0, "received": 0, "state": "progressing", "path": path.to_string_lossy(), "started": now_ms()}));
                 push(&b);
+                // after the button has appeared: fly a dot from the page to it
+                let b2 = b.clone();
+                glib::timeout_add_local_once(Duration::from_millis(80), move || whoosh(&b2));
                 true
             });
         }
@@ -2852,6 +3152,7 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
         {
             let b = b.clone();
             dl.connect_finished(move |_| {
+                b.borrow_mut().x.dl_objs.retain(|(i, _)| *i != id);
                 for x in b.borrow_mut().downloads.iter_mut().filter(|x| x["id"].as_u64() == Some(id) && x["state"] == "progressing") {
                     x["state"] = json!("completed");
                 }
@@ -2861,6 +3162,7 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
         {
             let b = b.clone();
             dl.connect_failed(move |_, _| {
+                b.borrow_mut().x.dl_objs.retain(|(i, _)| *i != id);
                 for x in b.borrow_mut().downloads.iter_mut().filter(|x| x["id"].as_u64() == Some(id)) {
                     x["state"] = json!("cancelled");
                 }
@@ -2950,6 +3252,30 @@ fn build_ui(root: &std::path::Path) -> Ui {
     let shield = icon_button("shield-on", "Tracker blocker");
     let star = icon_button("star", "Bookmark this page (Ctrl+D)");
     let dl = icon_button("download", "Downloads");
+    {
+        // a progress ring round the icon while something downloads
+        let ic = dl.child().unwrap();
+        dl.set_child(None::<&gtk::Widget>);
+        let ov = gtk::Overlay::new();
+        ov.set_child(Some(&ic));
+        let ring = gtk::DrawingArea::new();
+        ring.add_css_class("mb-dlring");
+        ring.set_can_target(false);
+        ring.set_size_request(26, 26);
+        ring.set_halign(gtk::Align::Center);
+        ring.set_valign(gtk::Align::Center);
+        ring.set_visible(false);
+        ring.set_draw_func(draw_dl_ring);
+        ring.add_tick_callback(|w, _| {
+            if w.widget_name() == "indet" {
+                w.queue_draw();
+            }
+            glib::ControlFlow::Continue
+        });
+        ov.add_overlay(&ring);
+        dl.set_child(Some(&ov));
+        dl.set_visible(false);
+    }
     let profile = gtk::Button::with_label("D");
     profile.add_css_class("flat");
     profile.add_css_class("mb-avatar");
@@ -2967,8 +3293,21 @@ fn build_ui(root: &std::path::Path) -> Ui {
     let urlbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     urlbox.add_css_class("mb-url");
     urlbox.set_hexpand(true);
+    // search engine for what is typed here (click to pick another)
+    let eng = gtk::Button::with_label("D");
+    eng.add_css_class("flat");
+    eng.add_css_class("mb-eng");
+    eng.set_valign(gtk::Align::Center);
     urlbox.append(&sec);
+    urlbox.append(&eng);
     urlbox.append(&url);
+    // page buttons at the right end of the address bar: reader view, saved passwords
+    reader.add_css_class("mb-inurl");
+    urlbox.append(&reader);
+    let key = icon_button("key", "Passwords");
+    key.add_css_class("mb-inurl");
+    key.set_widget_name("url-key");
+    urlbox.append(&key);
     // page loading fills the address bar from the left
     let url_prog = gtk::DrawingArea::new();
     url_prog.add_css_class("mb-urlprog");
@@ -3123,11 +3462,62 @@ fn build_ui(root: &std::path::Path) -> Ui {
     column.append(&toolbar);
     column.append(&upd_rev);
     column.append(&over.clone());
-    win.set_child(Some(&column));
+
+    // status bar (appearance.statusBar): settings, link under the mouse / loading, downloads, zoom, tabs, clock
+    let status = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    status.add_css_class("mb-status");
+    let st_cog = icon_button("settings", "Settings");
+    let st_text = gtk::Label::new(None);
+    st_text.set_hexpand(true);
+    st_text.set_xalign(0.0);
+    st_text.set_ellipsize(pango::EllipsizeMode::Middle);
+    let st_dl = gtk::Button::with_label("");
+    st_dl.add_css_class("flat");
+    st_dl.add_css_class("mb-pill");
+    st_dl.set_tooltip_text(Some("Downloads"));
+    st_dl.set_visible(false);
+    let st_zoom = gtk::Scale::with_range(gtk::Orientation::Horizontal, 30.0, 300.0, 10.0);
+    st_zoom.set_draw_value(false);
+    st_zoom.set_size_request(110, -1);
+    st_zoom.set_tooltip_text(Some("Zoom (Ctrl+scroll on the page)"));
+    let st_pct = gtk::Button::with_label("100%");
+    st_pct.add_css_class("flat");
+    st_pct.set_tooltip_text(Some("Reset zoom"));
+    let st_tabs = gtk::Label::new(None);
+    let st_time = gtk::Label::new(None);
+    for w in [st_cog.upcast_ref::<gtk::Widget>(), st_text.upcast_ref(), st_dl.upcast_ref(), st_zoom.upcast_ref(), st_pct.upcast_ref(), st_tabs.upcast_ref(), st_time.upcast_ref()] {
+        status.append(w);
+    }
+    {
+        let t = st_time.clone();
+        let tick = move || {
+            let now = glib::DateTime::now_local().ok().and_then(|d| d.format("%a %e %b  %H:%M").ok()).map(|s| s.to_string()).unwrap_or_default();
+            t.set_text(&now);
+        };
+        tick();
+        let t2 = st_time.downgrade();
+        glib::timeout_add_seconds_local(15, move || {
+            if t2.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            tick();
+            glib::ControlFlow::Continue
+        });
+    }
+    column.append(&status);
+    // effects over the whole window (the download "whoosh")
+    let fx = gtk::DrawingArea::new();
+    fx.add_css_class("mb-fx");
+    fx.set_can_target(false);
+    fx.set_visible(false);
+    let top = gtk::Overlay::new();
+    top.set_child(Some(&column));
+    top.add_overlay(&fx);
+    win.set_child(Some(&top));
 
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
@@ -3219,8 +3609,58 @@ fn wire_ui(b: &B, wid: u32) {
         col.add_controller(dt);
     }
     split::wire_drop_zone(b, wid, &ui);
+    {
+        let m = gtk::EventControllerMotion::new();
+        let b = c();
+        let over = ui.over.clone();
+        let win = ui.win.clone();
+        m.connect_motion(move |_, x, y| {
+            if let Some(top) = win.child() {
+                if let Some(p) = over.compute_point(&top, &gtk::graphene::Point::new(x as f32, y as f32)) {
+                    b.borrow_mut().x.last_ptr = Some((wid, p.x() as f64, p.y() as f64));
+                }
+            }
+        });
+        ui.over.add_controller(m);
+    }
     gestures::wire(b, wid, &ui);
     { let b = c(); ui.tl_btn.connect_clicked(move |btn| tablist::open(&b, btn)); }
+    { let b = c(); ui.eng.connect_clicked(move |btn| { set_cur(&b, wid); engine_menu(&b, btn); }); }
+    { let b = c(); ui.st_cog.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://settings"); }); }
+    { let b = c(); ui.st_dl.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://downloads"); }); }
+    { let b = c(); ui.st_pct.connect_clicked(move |_| { set_cur(&b, wid); zoom(&b, 0); }); }
+    {
+        let b = c();
+        ui.st_zoom.connect_value_changed(move |sc| {
+            if b.borrow().x.st_guard {
+                return;
+            }
+            set_cur(&b, wid);
+            zoom_to(&b, sc.value() / 100.0);
+        });
+    }
+    // Ctrl + mouse wheel over the page zooms
+    {
+        let sc = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        sc.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let b = c();
+        let acc = std::cell::Cell::new(0.0f64);
+        sc.connect_scroll(move |ctl, _, dy| {
+            if !ctl.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let v = acc.get() + dy;
+            let steps = v.trunc() as i32;
+            acc.set(v - steps as f64);
+            if steps != 0 {
+                set_cur(&b, wid);
+                // wheel up = bigger
+                zoom(&b, -steps.signum());
+            }
+            glib::Propagation::Stop
+        });
+        ui.over.add_controller(sc);
+    }
 
     { let b = c(); ui.plus.connect_clicked(move |_| { new_tab(&b, None, false, false); }); }
     { let b = c(); ui.back.connect_clicked(move |_| go_back(&b)); }
@@ -3245,6 +3685,11 @@ fn wire_ui(b: &B, wid: u32) {
     { let b = c(); ui.dl.connect_clicked(move |_| open_page(&b, "my://downloads")); }
     { let b = c(); ui.profile.connect_clicked(move |_| open_page(&b, "my://profiles")); }
     { let b = c(); ui.reader.connect_clicked(move |_| extra::toggle_reader(&b)); }
+    if let Some(k) = named_button(ui.urlbox.upcast_ref(), "url-key") {
+        let b = c();
+        k.set_visible(s_bool(&b.borrow().settings, "appearance.toolbar.key", true));
+        k.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://passwords"); });
+    }
     { let b = c(); ui.menu.connect_clicked(move |_| main_menu(&b)); }
 
     // update bar
@@ -3561,6 +4006,11 @@ fn main() {
     let cache_dir = cache.to_string_lossy().to_string();
     let ns = NetworkSession::new(Some(web_dir.as_str()), Some(cache_dir.as_str()));
     let pns = NetworkSession::new_ephemeral();
+    // keep cookies (and so sign-ins) across restarts and updates: WebKit keeps them in memory only unless told where to store them
+    let _ = std::fs::create_dir_all(data.join("web"));
+    if let Some(cm) = ns.cookie_manager() {
+        cm.set_persistent_storage(&data.join("web").join("cookies.sqlite").to_string_lossy(), webkit6::CookiePersistentStorage::Sqlite);
+    }
     for s in [&ns, &pns] {
         if let Some(m) = s.website_data_manager() {
             m.set_favicons_enabled(true);

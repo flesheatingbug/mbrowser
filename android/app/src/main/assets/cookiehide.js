@@ -25,6 +25,7 @@
     '#consent-banner', '.consent-banner', '#cookie-consent', '#cookie_consent', '#cookies-notice', '.cookies-notice',
     '#moove_gdpr_cookie_info_bar', '.moove-gdpr-cookie-info-bar', '#cookie-consent-banner', '.cookie-consent-banner',
     '#cookiescript_injected', '#cookiescript_injected_wrapper', '#hs-eu-cookie-confirmation', '#cookieChoiceInfo',
+    '#data-protection-consent-dialog', '[bundlename=reddit_cookie_banner]', 'reddit-cookie-banner',
     '#sd-cmp', '.fc-consent-root', '.fc-dialog-overlay', '[aria-label="Cookie banner"]', '[aria-label="Cookie consent"]'
   ];
   var css = SEL.join(',') + '{display:none!important;visibility:hidden!important;pointer-events:none!important}' +
@@ -40,9 +41,10 @@
     '.qc-cmp2-summary-buttons button[mode="secondary"]',
     '.cky-btn-reject', '.cmplz-deny', '.cmplz-btn.cmplz-deny', '#cookie_action_close_header_reject', '.osano-cm-denyAll',
     '.iubenda-cs-reject-btn', '#iubFooterBtn', '.sp_choice_type_REJECT_ALL', 'button[title="Reject All"]',
+    '#data-protection-consent-dialog rpl-modal-card > button.button-secondary',
     '#truste-consent-required', '.fc-cta-do-not-consent', '#BorlabsCookieBox ._brlbs-refuse-btn a', '.cc-deny', '.cc-btn.cc-deny'
   ];
-  var WORDS = /^\s*(reject all|reject|decline all|decline|refuse all|refuse|deny all|deny|only (necessary|essential)( cookies)?|necessary( cookies)? only|essential( cookies)? only|use necessary cookies only|continue without accepting|disagree|no thanks|no, thanks)\s*$/i;
+  var WORDS = /^\s*(reject all|reject|decline all|decline|refuse all|refuse|deny all|deny|only (necessary|essential)( cookies)?|reject (optional|non-essential|unnecessary)( cookies)?|necessary( cookies)? only|essential( cookies)? only|use necessary cookies only|continue without accepting|disagree|no thanks|no, thanks)\s*$/i;
 
   function visible(e) { var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
   // a "reject" click can make a site reload; if the choice is not remembered the banner would come back and be clicked again, forever.
@@ -55,12 +57,27 @@
     } catch (e) { /* storage unavailable: fall through and click */ }
     return true;
   }
+  // buttons inside a banner, including ones inside its web components' shadow roots (Reddit draws its banner that way)
+  function buttonsIn(root) {
+    var out = [], stack = [root], n = 0;
+    while (stack.length && n++ < 400) {
+      var r = stack.pop();
+      var bs = r.querySelectorAll('button,a[role=button],[role=button]');
+      for (var k = 0; k < bs.length; k++) out.push(bs[k]);
+      var all = r.querySelectorAll('*');
+      for (k = 0; k < all.length; k++) if (all[k].shadowRoot) stack.push(all[k].shadowRoot);
+      if (r.shadowRoot) stack.push(r.shadowRoot);
+    }
+    return out;
+  }
+  var SELS = SEL.join(',');
   function tryReject() {
     var i, el;
-    for (i = 0; i < REJECT.length; i++) { try { el = document.querySelector(REJECT[i]); } catch (e) { el = null; } if (el && visible(el)) { if (!clickBudget()) return false; el.click(); return true; } }
-    var roots = document.querySelectorAll(SEL.join(','));
+    // a reject button inside a banner we hid is not visible any more, but clicking it still records the choice
+    for (i = 0; i < REJECT.length; i++) { try { el = document.querySelector(REJECT[i]); } catch (e) { el = null; } if (el && (visible(el) || el.closest(SELS))) { if (!clickBudget()) return false; el.click(); return true; } }
+    var roots = document.querySelectorAll(SELS);
     for (i = 0; i < roots.length; i++) {
-      var bs = roots[i].querySelectorAll('button,a[role=button],[role=button]');
+      var bs = buttonsIn(roots[i]);
       for (var j = 0; j < bs.length; j++) { var t = (bs[j].innerText || bs[j].textContent || bs[j].getAttribute('aria-label') || '').trim(); if (t.length < 40 && WORDS.test(t)) { if (!clickBudget()) return false; bs[j].click(); return true; } }
     }
     return false;
