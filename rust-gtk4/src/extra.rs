@@ -418,20 +418,6 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
     if ch.starts_with("profiles:") {
         return profiles_invoke(b, ch, a);
     }
-    if ch.starts_with("addprofile:") {
-        return Some(match ch {
-            "addprofile:info" => json!({"connected": false, "server": "", "user": "", "profile": "", "hasAccount": false}),
-            "addprofile:local" => {
-                let o = a.get(0).cloned().unwrap_or(json!({}));
-                let r = profiles_invoke(b, "profiles:create", &[json!({"name": o["name"]})]).unwrap_or(json!({}));
-                if let (Some(id), true) = (r["id"].as_str(), o["open"].as_bool().unwrap_or(false)) {
-                    spawn_self(&[format!("--profile={id}")], None);
-                }
-                r
-            }
-            _ => json!({"error": "Adding a profile from a server is not in this build yet. Add a local profile, then connect it in Settings > Sync."}),
-        });
-    }
     Some(match ch {
         "blocker:status" => json!({"enabled": wanted(&b.borrow()), "ready": b.borrow().x.filter.is_some(), "hosts": BUILTIN.split_whitespace().count(), "lists": [], "updated": 0}),
         "blocker:update" => json!({"ok": true}),
@@ -456,15 +442,21 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
                 None => json!({"error": "unknown icon"}),
             }
         }
-        "thumb:refresh" => json!(false),
+        "thumb:refresh" => crate::thumbs::refresh(b, a.get(0).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])),
         "app:relaunch" => {
             spawn_self(&[format!("--profile={}", profile_id())], None);
             save_all(&b.borrow());
             quit();
             json!(true)
         }
-        "app:check-updates" | "app:install-update" | "app:auto-install" => json!({"ok": true}),
-        "app:update-info" => json!({"upToDate": true, "build": 0}),
+        "app:check-updates" => {
+            crate::update::check(b, true);
+            json!({"ok": true})
+        }
+        "app:install-update" | "app:auto-install" => {
+            crate::update::install(b);
+            json!({"ok": true})
+        }
         "cloud:info" => json!({"provider": "", "connected": false, "hasKey": false, "ready": false, "account": "", "backend": "server",
             "gClientId": "", "gClientSecret": "", "msClientId": "", "builtin": {"gdrive": {"id": false, "secret": false}, "onedrive": {"id": false, "secret": false}}}),
         "cloud:backend" | "cloud:connect" | "cloud:passphrase" | "cloud:disconnect" => json!({"error": "Google Drive and OneDrive sync are not part of the Rust build yet. Use your own server."}),

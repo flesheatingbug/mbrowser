@@ -2,6 +2,8 @@
 //! The network work runs on a thread; the results are merged on the GTK thread.
 
 use super::*;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64W;
 use std::sync::mpsc;
 
 pub fn agent() -> ureq::Agent {
@@ -115,6 +117,8 @@ struct Job {
     settings: bool,
     groups: Vec<(String, u64, Value)>,
     vault: Option<vault::VJob>,
+    /// your own start-page photo (`wallpaper-custom`), synced through /api/wallpaper like the Android app
+    wp_file: PathBuf,
 }
 
 struct Outcome {
@@ -128,6 +132,35 @@ struct Outcome {
     applied: Vec<(String, Value, u64)>,
     note: String,
     vault: Option<(Option<String>, Result<vault::VOut, String>)>,
+    /// a newer photo came from the server
+    wp_new: bool,
+}
+
+/// The newer copy of your own wallpaper photo wins, in either direction. Returns true when it was downloaded.
+fn sync_wallpaper(j: &Job) -> Result<bool, String> {
+    let ms = |m: std::fs::Metadata| m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let local = std::fs::metadata(&j.wp_file).map(ms).unwrap_or(0);
+    let r = call(&j.server, &j.token, "GET", "/api/wallpaper", None, false)?;
+    let ru = r["updated"].as_u64().unwrap_or(0);
+    if local > ru {
+        let bytes = std::fs::read(&j.wp_file).map_err(|e| e.to_string())?;
+        let data = B64W.encode(&bytes);
+        if data.len() <= 3_000_000 {
+            call(&j.server, &j.token, "PUT", "/api/wallpaper", Some(&json!({"updated": local, "data": data})), false)?;
+        }
+        return Ok(false);
+    }
+    if ru > local {
+        if let Some(d) = r["data"].as_str().filter(|d| !d.is_empty()) {
+            let bytes = B64W.decode(d.trim()).map_err(|e| e.to_string())?;
+            std::fs::write(&j.wp_file, &bytes).map_err(|e| e.to_string())?;
+            if let Ok(f) = std::fs::File::options().write(true).open(&j.wp_file) {
+                let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(ru));
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn run(j: Job) -> Result<Outcome, String> {
@@ -157,7 +190,9 @@ fn run(j: Job) -> Result<Outcome, String> {
     }
     // the password vault (only ciphertext goes to the server)
     let vault = j.vault.as_ref().map(|v| (v.local.clone(), vault::sync_worker(&j.server, &j.token, v)));
-    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, del_sent: j.del_sent, remote_tabs, applied, note, vault })
+    // a server without the wallpaper endpoint, or a failed transfer, must not fail the rest
+    let wp_new = sync_wallpaper(&j).unwrap_or(false);
+    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, del_sent: j.del_sent, remote_tabs, applied, note, vault, wp_new })
 }
 
 fn sync_settings(j: &Job) -> Result<(Vec<(String, Value, u64)>, String), String> {
@@ -277,7 +312,7 @@ pub fn start(b: &B, reply: Option<(String, u64)>) {
         br.x.sync_status = "Syncing…".into();
         Job {
             server: s_str(&br.settings, "sync.server"), token: s_str(&br.settings, "sync.token"), device: device_name(&br.settings),
-            items, b_rev: br.x.b_rev, pending, del_sent, h_rev: br.x.h_rev, tabs, settings: !groups.is_empty(), groups,
+            items, b_rev: br.x.b_rev, pending, del_sent, h_rev: br.x.h_rev, tabs, settings: !groups.is_empty(), groups, wp_file: br.data.join("wallpaper-custom"),
             vault: s_bool(&br.settings, "passwords.sync", true).then(|| vault::VJob {
                 local: br.x.vault.file_text(),
                 ver: br.x.vault_ver.clone(),
@@ -389,6 +424,12 @@ fn finish(b: &B, res: Result<Outcome, String>) {
             }
             if dials {
                 data::migrate_dials(b);
+            }
+            super::apply_profile_meta(b, o.applied.iter().any(|a| a.0 == "profileMeta"));
+            if o.wp_new {
+                // open start pages reload the picture (wallpaperRev is part of the synced startPage group,
+                // so it is set without marking the group changed)
+                data::set_local(b, "startPage.wallpaperRev", json!(now_ms()));
             }
             {
                 let mut br = b.borrow_mut();

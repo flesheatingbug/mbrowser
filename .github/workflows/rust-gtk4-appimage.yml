@@ -58,14 +58,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "{\"build\": ${{ github.run_number }}, \"commit\": \"${GITHUB_SHA::7}\"}" > gtk4-build.json
-          NOTES="Rolling build of the GTK4 Rust port (build ${{ github.run_number }}, commit \`${GITHUB_SHA::7}\`). Needs webkitgtk-6.0 and gtk4. The browser updates itself from here."
+          NOTES="**mbrowser Rust for Linux** (GTK 4 + WebKitGTK) — build ${{ github.run_number }}, commit \`${GITHUB_SHA::7}\`. Download mbrowser-gtk4-x86_64.AppImage. Needs webkitgtk-6.0 and gtk4 (on Arch/CachyOS: sudo pacman -S webkitgtk-6.0 gtk4). The browser updates itself from here. The Electron version for Linux and Windows is in the latest-desktop release."
           if gh release view gtk4-latest > /dev/null 2>&1; then
             # never replace a newer build that is already published
             CUR=$(gh release download gtk4-latest -p gtk4-build.json -O - 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("build",0))' 2>/dev/null || echo 0)
             if [ "${CUR:-0}" -gt "${{ github.run_number }}" ]; then echo "build $CUR is already published"; exit 0; fi
             gh release upload gtk4-latest mbrowser-gtk4-x86_64.AppImage gtk4-build.json --clobber
-            gh release edit gtk4-latest --title "mbrowser GTK4 (build ${{ github.run_number }})" --notes "$NOTES"
+            gh release edit gtk4-latest --title "mbrowser Rust for Linux (build ${{ github.run_number }})" --notes "$NOTES" --prerelease=false --latest=false
           else
-            gh release create gtk4-latest mbrowser-gtk4-x86_64.AppImage gtk4-build.json --prerelease --latest=false \
-              --target "$GITHUB_SHA" --title "mbrowser GTK4 (build ${{ github.run_number }})" --notes "$NOTES"
+            gh release create gtk4-latest mbrowser-gtk4-x86_64.AppImage gtk4-build.json --latest=false \
+              --target "$GITHUB_SHA" --title "mbrowser Rust for Linux (build ${{ github.run_number }})" --notes "$NOTES"
           fi

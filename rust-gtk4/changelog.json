@@ -1,0 +1,20 @@
+[
+  {
+    "date": "2026-12-06",
+    "items": [
+      "Add a profile: use an existing profile from your server, make a new one on it, or sign in to another server.",
+      "Your profile photo shows on the profile button and in its menu, and syncs to your other devices.",
+      "Your own start-page picture syncs between devices, and open start pages change with it.",
+      "Settings > Start page: \"Upload your own picture…\" is always there; Browse online wallpapers has a Wikimedia search box.",
+      "Speed dial thumbnails and big site icons; right-click the start page for Add speed dial, New folder and Refresh thumbnails.",
+      "Profile button menu: sync status, your other profiles, Manage profiles, Sync settings and Quit this profile.",
+      "Setup wizard and Reset all data work; the search engine button only shows while you type in the address bar.",
+      "Pick the start page logo, or keep it the same as the program icon.",
+      "Online wallpapers, the site information popup, drag the site icon to the desktop for a shortcut, search engine icons.",
+      "History you delete is removed on your other devices too; program icon setting; clear browsing data.",
+      "Profile passwords, the profile chooser at start and the lock screen; right-click the tab bar to reopen a closed tab.",
+      "Password vault with sync, right-click menu extras, Paste and Go.",
+      "Tab stacks, split view, the All Tabs panel, status bar, page zoom, downloads and kept sign-ins."
+    ]
+  }
+]

@@ -23,6 +23,8 @@ mod wallpaper;
 mod siteinfo;
 mod favicons;
 mod wizard;
+mod addprofile;
+mod thumbs;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -234,6 +236,8 @@ pub struct Br {
     hook: Hook,
     css_key: String,
     prof_name: String,
+    /// this profile's colour and avatar (photo data URL or emoji)
+    prof_av: (String, String),
     upd: update::Upd,
     x: Ext,
 }
@@ -607,6 +611,10 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
             }
             nf
         }
+        "thumb" => {
+            drop(br);
+            thumbs::serve_thumb(b, uri).map(|d| (d, "image/jpeg")).unwrap_or(nf)
+        }
         "wallpaper" => {
             let id = path.trim_start_matches('/').to_string();
             drop(br);
@@ -626,6 +634,10 @@ fn register_scheme(ctx: &WebContext, hook: &Hook) {
     ctx.register_uri_scheme("my", move |req| {
         let uri = req.uri().map(|s| s.to_string()).unwrap_or_default();
         let b = hook.borrow().clone();
+        if let (Some(b), true) = (&b, uri.starts_with("my://dialicon")) {
+            thumbs::dialicon(b, req, &uri);
+            return;
+        }
         let (data, mime) = match b {
             Some(b) => serve_my(&b, &uri),
             None => (b"starting".to_vec(), "text/plain"),
@@ -925,6 +937,26 @@ pub fn push(b: &B) {
     glib::timeout_add_local_once(Duration::from_millis(30), move || {
         b.borrow_mut().push_pending = false;
         refresh(&b);
+    });
+}
+
+/// Open my:// pages (start page, settings, ...) pick up theme and wallpaper changes without a refresh, as in Electron.
+pub fn notify_pages(b: &B, p: &str) {
+    if !p.is_empty() && !(p.starts_with("appearance") || p.starts_with("startPage.wallpaper") || p == "startPage") {
+        return;
+    }
+    thread_local! { static GEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    let g = GEN.with(|c| { c.set(c.get() + 1); c.get() });
+    let b = b.clone();
+    let p = p.to_string();
+    glib::timeout_add_local_once(Duration::from_millis(150), move || {
+        if GEN.with(|c| c.get()) != g {
+            return;
+        }
+        let views: Vec<WebView> = b.borrow().tabs.iter().filter(|t| t.url.starts_with("my:")).map(|t| t.view.clone()).collect();
+        for v in views {
+            emit(&v, "settings:changed", json!([p]));
+        }
     });
 }
 
@@ -1412,7 +1444,7 @@ fn build_toolbar(b: &B, wid: u32) {
             "color" | "blue" | "white" | "blue-m" | "white-m" => br.root.join(format!("assets/icons/{kind}.png")),
             _ => br.root.join("assets/icon.png"),
         };
-        let key = format!("{}|{}|{}", shown.join(","), prof, kind);
+        let key = format!("{}|{}|{}|{}|{}", shown.join(","), prof, kind, br.prof_av.0, br.prof_av.1.len() ^ br.prof_av.1.chars().rev().take(64).map(|c| c as usize).sum::<usize>());
         br.wins.iter().find(|w| w.id == wid).filter(|w| w.tool_key != key).map(|w| (w.ui.clone(), shown, key, prof, logo))
     }) else {
         return;
@@ -1447,7 +1479,9 @@ fn build_toolbar(b: &B, wid: u32) {
     }
     let name = if prof.is_empty() { "Default" } else { prof.as_str() };
     let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "D".into());
-    ui.profile.set_label(&initial);
+    let _ = initial;
+    let (pcolor, pavatar) = b.borrow().prof_av.clone();
+    ui.profile.set_child(Some(&avatar_chip(&pcolor, &pavatar, name, 26)));
     ui.profile.set_tooltip_text(Some(&format!("Profile: {name}")));
 }
 
@@ -1880,6 +1914,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
                     });
                     extra::detect_reader(&b, id);
                     hide_cookie_banners(&b, v);
+                    thumbs::page_loaded(&b, id);
                     // the page took the keyboard while loading: give it back to the address bar
                     let refocus = {
                         let mut br = b.borrow_mut();
@@ -2482,6 +2517,84 @@ fn engine_menu(b: &B, btn: &gtk::Button) {
     }
 }
 
+/// Decode a data: URL picture (profile photos are WebP from the Electron build) into a cairo surface.
+fn data_url_surface(url: &str) -> Option<gtk::cairo::ImageSurface> {
+    let b64 = url.split_once(",")?.1;
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let mut surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).ok()?;
+    let stride = surf.stride() as usize;
+    {
+        let mut data = surf.data().ok()?;
+        for (y, row) in img.rows().enumerate() {
+            for (x, p) in row.enumerate() {
+                let a = p[3] as u32;
+                let o = y * stride + x * 4;
+                // cairo wants premultiplied BGRA (native-endian ARGB32)
+                data[o] = (p[2] as u32 * a / 255) as u8;
+                data[o + 1] = (p[1] as u32 * a / 255) as u8;
+                data[o + 2] = (p[0] as u32 * a / 255) as u8;
+                data[o + 3] = a as u8;
+            }
+        }
+    }
+    Some(surf)
+}
+
+/// A profile's round picture: its photo, else its emoji on a tint of its colour, else its initial on its colour.
+fn avatar_chip(color: &str, avatar: &str, name: &str, size: i32) -> gtk::Widget {
+    let color = if color.is_empty() { "#5b8cff" } else { color };
+    let rgba = gdk::RGBA::parse(color).unwrap_or(gdk::RGBA::new(0.36, 0.55, 1.0, 1.0));
+    let photo = if avatar.starts_with("data:") { data_url_surface(avatar) } else { None };
+    let emoji = !avatar.is_empty() && !avatar.starts_with("data:");
+    let d = gtk::DrawingArea::new();
+    d.set_content_width(size);
+    d.set_content_height(size);
+    d.set_draw_func(move |_, cr, w, h| {
+        let (w, h) = (w as f64, h as f64);
+        let r = w.min(h) / 2.0;
+        cr.arc(w / 2.0, h / 2.0, r, 0.0, std::f64::consts::TAU);
+        cr.clip();
+        cr.set_source_rgba(rgba.red() as f64, rgba.green() as f64, rgba.blue() as f64, if emoji { 0.33 } else { 1.0 });
+        let _ = cr.paint();
+        if let Some(p) = &photo {
+            // cover: fill the circle, centred
+            let (pw, ph) = (p.width() as f64, p.height() as f64);
+            let sc = (w / pw).max(h / ph);
+            cr.translate((w - pw * sc) / 2.0, (h - ph * sc) / 2.0);
+            cr.scale(sc, sc);
+            let _ = cr.set_source_surface(p, 0.0, 0.0);
+            cr.source().set_filter(gtk::cairo::Filter::Good);
+            let _ = cr.paint();
+        }
+    });
+    let o = gtk::Overlay::new();
+    o.set_child(Some(&d));
+    o.set_halign(gtk::Align::Center);
+    o.set_valign(gtk::Align::Center);
+    if !avatar.starts_with("data:") || d.width() < 0 {
+        let text = if emoji { avatar.to_string() } else { name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into()) };
+        let l = gtk::Label::new(Some(&text));
+        l.add_css_class(if emoji { "mb-av-emoji" } else { "mb-av-letter" });
+        if !emoji {
+            let px = (size as f64 * 0.5).round() as i32;
+            let attrs = pango::AttrList::new();
+            attrs.insert(pango::AttrSize::new_size_absolute(px * pango::SCALE));
+            attrs.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
+            attrs.insert(pango::AttrColor::new_foreground(65535, 65535, 65535));
+            l.set_attributes(Some(&attrs));
+        } else {
+            let attrs = pango::AttrList::new();
+            attrs.insert(pango::AttrSize::new_size_absolute(((size as f64 * 0.6) as i32) * pango::SCALE));
+            l.set_attributes(Some(&attrs));
+        }
+        o.add_overlay(&l);
+    }
+    o.upcast()
+}
+
 /// A filled circle in a colour, with an optional letter: profile avatars and the sync light in menus.
 fn dot_icon(color: &str, letter: &str, size: i32) -> gtk::Widget {
     let rgba = gdk::RGBA::parse(color).unwrap_or(gdk::RGBA::new(0.36, 0.55, 1.0, 1.0));
@@ -2508,6 +2621,47 @@ fn dot_icon(color: &str, letter: &str, size: i32) -> gtk::Widget {
     d.upcast()
 }
 
+/// Synced settings brought another device's colour/picture for this profile (profileMeta): use them.
+/// A picture chosen before sync existed was never sent: send it once.
+pub fn apply_profile_meta(b: &B, applied: bool) {
+    let id = extra::profile_id();
+    let (m, upd) = {
+        let br = b.borrow();
+        (br.settings["profileMeta"].clone(), br.settings["_updated"]["profileMeta"].as_u64().unwrap_or(0))
+    };
+    let p = extra::profile_info(&id);
+    if applied {
+        let color = m["color"].as_str().unwrap_or("");
+        let avatar = m["avatar"].as_str();
+        if color.is_empty() && avatar.map_or(true, |a| a.is_empty()) {
+            return;
+        }
+        let mut o = json!({});
+        if !color.is_empty() {
+            o["color"] = json!(color);
+        }
+        if let Some(a) = avatar {
+            o["avatar"] = json!(a);
+        }
+        let _ = extra::profiles_invoke(b, "profiles:update", &[json!(id), o]);
+        refresh_profile(b);
+    } else if upd == 0 && (p["avatar"].as_str().is_some_and(|a| !a.is_empty()) || p["color"].as_str().is_some_and(|c| !c.is_empty())) {
+        data::apply_setting(b, "profileMeta.color", json!(p["color"].as_str().unwrap_or("")));
+        data::apply_setting(b, "profileMeta.avatar", json!(p["avatar"].as_str().unwrap_or("")));
+    }
+}
+
+/// Read this profile's name, colour and picture again (after the Profiles page or a sync changed them).
+pub fn refresh_profile(b: &B) {
+    let p = extra::profile_info(&extra::profile_id());
+    {
+        let mut br = b.borrow_mut();
+        br.prof_name = p["name"].as_str().unwrap_or("Default").to_string();
+        br.prof_av = (p["color"].as_str().unwrap_or("").to_string(), p["avatar"].as_str().unwrap_or("").to_string());
+    }
+    push(b);
+}
+
 /// The profile button: sync state, the other profiles, manage profiles, sync settings, quit this profile.
 fn profile_menu(b: &B, btn: &gtk::Button) {
     let cur = extra::profile_id();
@@ -2519,7 +2673,11 @@ fn profile_menu(b: &B, btn: &gtk::Button) {
     let ok = status.starts_with("Last synced");
     let mut items: Vec<(Item, Option<gtk::Widget>)> = vec![];
     if signed_in {
-        let label = if ok { status.clone() } else { format!("Sync: {status}") };
+        let mut label = if ok { status.clone() } else { format!("Sync: {status}") };
+        // a long error would make the menu as wide as the screen; the full text is in Settings > Sync
+        if label.chars().count() > 46 {
+            label = label.chars().take(45).collect::<String>() + "…";
+        }
         let b2 = b.clone();
         // the status line itself syncs now
         items.push((item(&format!("{label}\tSync now"), move || sync::start(&b2, None)), Some(dot_icon(if ok { "#4cc38a" } else { "#e5534b" }, "", 10))));
@@ -2533,7 +2691,8 @@ fn profile_menu(b: &B, btn: &gtk::Button) {
         let id = p["id"].as_str().unwrap_or("").to_string();
         let name = p["name"].as_str().unwrap_or("Profile").to_string();
         let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-        let icon = dot_icon(p["color"].as_str().unwrap_or("#5b8cff"), &letter, 18);
+        let _ = &letter;
+        let icon = avatar_chip(p["color"].as_str().unwrap_or("#5b8cff"), p["avatar"].as_str().unwrap_or(""), &name, 20);
         let locked = p["pw"].is_object();
         if id == cur {
             items.push((item(&format!("{name}\tthis window"), || {}), Some(icon)));
@@ -2548,6 +2707,12 @@ fn profile_menu(b: &B, btn: &gtk::Button) {
     items.push((item("-", || {}), None));
     { let b = b.clone(); items.push((item("Quit this profile\tCtrl+Q", move || { save_all(&b.borrow()); quit(); }), None)); }
     popup_menu_icons(btn, None, items);
+    // the button's tooltip would sit on top of the first row
+    btn.set_has_tooltip(false);
+    if let Some(pop) = std::iter::successors(btn.first_child(), |w| w.next_sibling()).filter_map(|w| w.downcast::<gtk::Popover>().ok()).last() {
+        let btn = btn.clone();
+        pop.connect_closed(move |_| btn.set_has_tooltip(true));
+    }
 }
 
 fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
@@ -3118,7 +3283,11 @@ fn ipc(b: &B, tab: u32, text: &str) {
     }
     if m["k"] == "i" {
         let id = m["id"].as_u64().unwrap_or(0);
-        if sync::async_invoke(b, &ch, &args, &src, id) || wizard::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) || wallpaper::async_invoke(b, &ch, &args, &src, id) {
+        if sync::async_invoke(b, &ch, &args, &src, id) || wizard::async_invoke(b, &ch, &args, &src, id) || addprofile::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) || wallpaper::async_invoke(b, &ch, &args, &src, id) {
+            return;
+        }
+        if ch == "app:update-info" {
+            update::update_info(b, &src, id);
             return;
         }
         if ch == "folder:pick" {
@@ -3126,10 +3295,19 @@ fn ipc(b: &B, tab: u32, text: &str) {
             return;
         }
         let r = invoke(b, &ch, &args);
+        if ch == "profiles:update" && arg_str(&args, 0) == extra::profile_id() && r["ok"].as_bool().unwrap_or(false) {
+            // this profile's colour and picture travel with the synced settings (profileMeta), as in Electron
+            let o = args.get(1).cloned().unwrap_or(json!({}));
+            let p = extra::profile_info(&extra::profile_id());
+            if o.get("color").is_some() {
+                data::apply_setting(b, "profileMeta.color", p["color"].clone());
+            }
+            if o.get("avatar").is_some() {
+                data::apply_setting(b, "profileMeta.avatar", json!(p["avatar"].as_str().unwrap_or("")));
+            }
+        }
         if ch.starts_with("profiles:") {
-            let name = extra::profile_info(&extra::profile_id())["name"].as_str().unwrap_or("Default").to_string();
-            b.borrow_mut().prof_name = name;
-            push(b);
+            refresh_profile(b);
         }
         if let Some(v) = view_for(b, &src) {
             v.run_js(&format!("window.__res({id},{});", r));
@@ -3214,6 +3392,9 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
     if let Some(v) = wizard::invoke(b, ch, a) {
         return v;
     }
+    if let Some(v) = addprofile::invoke(b, ch, a) {
+        return v;
+    }
     if let Some(v) = vault::invoke(b, ch, a) {
         return v;
     }
@@ -3285,12 +3466,16 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             push(b);
             json!(true)
         }
-        "app:versions" => json!({"app": "rust-gtk4", "version": env!("CARGO_PKG_VERSION")}),
+        "app:versions" => json!({
+            "app": "rust-gtk4", "version": env!("CARGO_PKG_VERSION"), "build": update::build(),
+            "gtk": format!("{}.{}.{}", gtk::major_version(), gtk::minor_version(), gtk::micro_version()),
+            "webkit": format!("{}.{}.{}", webkit6::functions::major_version(), webkit6::functions::minor_version(), webkit6::functions::micro_version()),
+            "appimage": std::env::var("APPIMAGE").is_ok(),
+            "data": b.borrow().data.to_string_lossy(),
+        }),
         "app:build-number" => json!(update::build()),
-        "app:changelog" => {
-            let root = b.borrow().root.clone();
-            read_json(&root.join("assets/changelog.json")).unwrap_or(json!([]))
-        }
+        // this build's own list of changes (the Electron one is assets/changelog.json)
+        "app:changelog" => serde_json::from_str(include_str!("../changelog.json")).unwrap_or(json!([])),
         "panel:state" => json!({"open": false}),
         "extensions:list" => json!([]),
         _ => Value::Null,
@@ -4322,7 +4507,7 @@ fn main() {
         closed: read_json(&data.join("closed.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().filter(|c| c["url"].is_string()).collect(),
         root, data: data.clone(), drag: DragSt::default(), gest: None, suggest: vec![], sel: -1, typed: String::new(), url_focus: false, url_dirty: false, url_guard: false, push_pending: false,
         save_pending: false, dl_next: 0, hook: hook.clone(), css_key: String::new(),
-        prof_name: extra::profile_info(&profile)["name"].as_str().unwrap_or("Default").to_string(), upd: update::Upd::default(), x: Ext::default(),
+        prof_name: extra::profile_info(&profile)["name"].as_str().unwrap_or("Default").to_string(), prof_av: { let p = extra::profile_info(&profile); (p["color"].as_str().unwrap_or("").to_string(), p["avatar"].as_str().unwrap_or("").to_string()) }, upd: update::Upd::default(), x: Ext::default(),
     };
     let b: B = Rc::new(RefCell::new(br));
     *hook.borrow_mut() = Some(b.clone());

@@ -673,6 +673,15 @@ function fillGrid(grid, items, inFolder) {
     grid.append(add);
   }
   grid.oncontextmenu = (e) => { if (e.target === grid) showCtx(e, 'blank', {}); };
+  // anywhere else on the page (background, empty space): the same short menu instead of the browser's own
+  if (!document.body.dataset.ctxAll) {
+    document.body.dataset.ctxAll = '1';
+    document.addEventListener('contextmenu', (e) => {
+      if (e.defaultPrevented || e.target.closest('input, textarea, select, a[href], [contenteditable], .modal, #ctx')) return;
+      if (window.getSelection && String(window.getSelection()).trim()) return;
+      showCtx(e, 'blank', {});
+    });
+  }
 }
 
 function renderGrid() {

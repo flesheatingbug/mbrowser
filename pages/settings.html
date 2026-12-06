@@ -373,6 +373,10 @@
         grid.append(b);
       }
       row.append(grid);
+      // your own picture: always possible, also when one is already set
+      const up = el('button', 'btn', 'Upload your own picture…'); up.type = 'button'; up.style.marginTop = '10px';
+      up.onclick = async () => { const r = await browser.wallpaperPick(); if (r && r.error) alert(r.error); S = await browser.getSettings(); render(); };
+      row.append(up);
       // pictures you have picked or downloaded before, newest first
       const saved = el('div'); saved.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;margin-top:12px';
       browser.wallpaperSavedList().then((ids) => {
@@ -398,6 +402,9 @@
       const src = el('select'); for (const [v, n] of [['bing', 'Bing daily pictures'], ['wiki', 'Wikimedia featured photos'], ['picsum', 'Picsum photo library']]) { const o = el('option', null, n); o.value = v; src.append(o); }
       const cat = el('select'); for (const n of ['Nature', 'Landscapes', 'Mountains', 'Ocean', 'Space', 'Cities', 'Animals', 'Flowers', 'Abstract']) { const o = el('option', null, n); o.value = n.toLowerCase(); cat.append(o); }
       cat.style.display = 'none';
+      // Wikimedia: search any topic (letters and spaces); empty = the chosen category
+      const q = el('input'); q.type = 'search'; q.placeholder = 'Search Wikimedia…'; q.style.cssText = 'display:none;width:180px';
+      q.onkeydown = (e) => { if (e.key === 'Enter') load(true); };
       const note = el('span', null, ''); note.style.cssText = 'color:var(--muted);font-size:12px';
       const tiles = el('div'); tiles.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;margin-top:10px';
       const next = el('button', 'btn', 'Load more'); next.type = 'button'; next.style.marginTop = '10px';
@@ -414,9 +421,9 @@
       async function load(reset = true) {
         if (reset) { pg = 0; tiles.textContent = ''; }
         note.textContent = 'Loading…';
-        const r = await browser.wallpaperOnlineList(src.value, pg, cat.value);
+        const r = await browser.wallpaperOnlineList(src.value, pg, (src.value === 'wiki' && q.value.trim()) || cat.value);
         if (r.error) { note.textContent = r.error; next.style.display = 'none'; return; }
-        note.textContent = 'Click a picture to use it. It is saved on this computer and sized for this screen.';
+        note.textContent = r.items.length ? 'Click a picture to use it. It is saved on this computer and sized for this screen.' : 'Nothing found. Try another word.';
         for (const it of r.items) {
           const b = el('button'); b.type = 'button'; b.title = it.label;
           b.style.cssText = 'width:160px;height:92px;padding:0;border-radius:10px;overflow:hidden;position:relative;cursor:pointer;border:1px solid var(--line);background:var(--tab)';
@@ -428,10 +435,10 @@
         }
         next.style.display = r.more && r.items.length ? '' : 'none';
       }
-      src.onchange = () => { cat.style.display = src.value === 'wiki' ? '' : 'none'; load(true); };
+      src.onchange = () => { cat.style.display = q.style.display = src.value === 'wiki' ? '' : 'none'; load(true); };
       cat.onchange = () => load(true);
       next.onclick = () => { pg++; load(false); };
-      bar.append(src, cat, note); panel.append(bar, tiles, next);
+      bar.append(src, cat, q, note); panel.append(bar, tiles, next);
       row.append(more, panel);
       return row;
     } else if (def.type === 'lines') {
@@ -870,15 +877,19 @@
       logo.src = 'my://assets/icon/color.png';
       logo.style.cssText = 'width:64px;height:64px;border-radius:16px;display:block;margin:0 0 16px;';
       m.append(logo);
-      const title = el('h2', null, 'mbrowser');
+      const rust = vers.app === 'rust-gtk4';   // the Rust / GTK 4 build
+      const title = el('h2', null, rust ? 'mbrowser for Linux (Rust)' : 'mbrowser');
       title.style.cssText = 'font-size:24px;margin:0 0 4px;font-weight:700;';
       m.append(title);
-      const verLine = el('p', 'muted', `Version 0.9.0 Build ${build > 0 ? build : 'dev'} · Electron ${vers.electron || '?'} · Chromium ${vers.chrome || '?'}`);
+      const verLine = el('p', 'muted', rust ? `Build ${build > 0 ? build : 'dev'} · Rust · GTK ${vers.gtk || '?'} · WebKitGTK ${vers.webkit || '?'}${vers.appimage ? ' · AppImage' : ''}` : `Version 0.9.0 Build ${build > 0 ? build : 'dev'} · Electron ${vers.electron || '?'} · Chromium ${vers.chrome || '?'}`);
       verLine.style.marginBottom = '16px';
       m.append(verLine);
-      const tagline = el('p', null, 'A Chromium-based browser with self-hosted sync. Your data, your server.');
+      const tagline = el('p', null, rust
+        ? 'The Rust version of mbrowser for Linux: GTK 4 with a native toolbar and tabs, the WebKit engine, and the same self-hosted sync as the other versions.'
+        : 'A Chromium-based browser with self-hosted sync. Your data, your server.');
       tagline.style.marginBottom = '16px';
       m.append(tagline);
+      if (rust && vers.data) { const dl = el('p', 'muted', 'Your data: ' + vers.data); dl.style.cssText = 'font-size:12px;margin:-8px 0 16px'; m.append(dl); }
       const ghLink = document.createElement('a');
       ghLink.href = 'https://github.com/flesheatingbug/mbrowser';
       ghLink.textContent = 'github.com/flesheatingbug/mbrowser →';

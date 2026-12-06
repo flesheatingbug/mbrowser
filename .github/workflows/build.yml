@@ -109,7 +109,7 @@ jobs:
           CHANGES=$(git log $RANGE --pretty='format:- %s (%h)')
           NL=$'\n'
 
-          NOTES="**Download mbrowser Desktop** — Build ${{ github.run_number }}
+          NOTES="**Download mbrowser Electron (Linux and Windows)** — Build ${{ github.run_number }}
 
           | Platform | File |
           |----------|------|
@@ -126,7 +126,7 @@ jobs:
             gh release delete pre-desktop --yes --cleanup-tag 2>/dev/null || true
             gh release create pre-desktop release-assets/mbrowser-linux.AppImage release-assets/mbrowser-windows-setup.exe \
               --prerelease --latest=false --target "$GITHUB_SHA" \
-              --title "mbrowser Desktop PRE-RELEASE (build ${{ github.run_number }})" \
+              --title "mbrowser Electron PRE-RELEASE (build ${{ github.run_number }})" \
               --notes "Pre-release build ${{ github.run_number }} from branch next, commit \`${GITHUB_SHA::7}\`. Not used for automatic updates.${NL}${NL}**Changes**${NL}${CHANGES}"
             exit 0
           fi
@@ -165,7 +165,7 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             PREV_NOTES=$(gh release view "$TAG" --json body -q .body 2>/dev/null || true)
             PREV_BUILD=$(echo "$PREV_NOTES" | grep -oP 'Build \K[0-9]+' | head -1 || true)
-            PREV_TITLE="mbrowser Desktop${PREV_BUILD:+ Build ${PREV_BUILD}}"
+            PREV_TITLE="mbrowser Electron${PREV_BUILD:+ Build ${PREV_BUILD}}"
             mkdir -p "_dl_desktop-backup-1"
             gh release download "$TAG" --dir "_dl_desktop-backup-1" --clobber 2>/dev/null || true
             gh release delete "desktop-backup-1" --yes --cleanup-tag 2>/dev/null || true
@@ -178,6 +178,6 @@ jobs:
 
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" release-assets/* \
-            --title "mbrowser Desktop" \
+            --title "mbrowser Electron (Linux and Windows)" \
             --notes "$NOTES" \
             --latest

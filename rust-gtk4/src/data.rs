@@ -176,6 +176,7 @@ pub fn apply_setting(b: &B, path: &str, value: Value) {
     }
     schedule_save(b);
     push(b);
+    super::notify_pages(b, path);
     super::sync::sync_soon(b);
     super::extra::settings_changed(b, path);
 }
@@ -220,6 +221,16 @@ pub fn apply_group(b: &B, key: &str, value: &Value, updated: u64) {
     merge(&mut base, &over);
     br.settings[key] = base;
     set_path(&mut br.settings, &format!("_updated.{key}"), json!(updated));
+    drop(br);
+    super::notify_pages(b, key);
+}
+
+/// Change a setting on this computer only: the group is not marked changed, so it is not sent to the server.
+pub fn set_local(b: &B, path: &str, value: Value) {
+    set_path(&mut b.borrow_mut().settings, path, value);
+    schedule_save(b);
+    push(b);
+    super::notify_pages(b, path);
 }
 
 // ---------------------------------------------------------------- speed dials (they live in the bookmarks)

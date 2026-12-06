@@ -101,6 +101,27 @@ pub fn check(b: &B, manual: bool) {
     );
 }
 
+/// The About page's "Check for updates": answered when the release has been asked.
+pub fn update_info(b: &B, src: &str, id: u64) {
+    let src = src.to_string();
+    sync::job(b, src, id, || {
+        let r = agent().get(&format!("{BASE}/gtk4-build.json")).call().map_err(|e| e.to_string()).and_then(|r| r.into_string().map_err(|e| e.to_string()));
+        match r.and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string())) {
+            Ok(v) => {
+                let n = v["build"].as_u64().unwrap_or(0) as u32;
+                json!({"upToDate": n <= build(), "build": if n > build() { n } else { build() }, "canInstall": std::env::var("APPIMAGE").is_ok(), "releaseUrl": RELEASE_PAGE})
+            }
+            Err(e) => json!({"error": e}),
+        }
+    }, |b, v| {
+        if let Some(n) = v["build"].as_u64() {
+            if !v["upToDate"].as_bool().unwrap_or(true) {
+                b.borrow_mut().upd.available = n as u32;
+            }
+        }
+    });
+}
+
 #[derive(Default)]
 pub struct Upd {
     pub busy: bool,

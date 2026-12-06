@@ -96,7 +96,7 @@ label.chk { display: flex; align-items: center; gap: 8px; color: var(--fg); marg
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-const views = ['menu', 'pick', 'name', 'server', 'done'];
+const views = ['menu', 'confirm', 'pick', 'name', 'server', 'done'];
 function show(v) { views.forEach((x) => $('v-' + x).classList.toggle('hide', x !== v)); }
 let info = {}, mode = '', creds = null;
 

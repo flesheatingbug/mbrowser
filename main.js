@@ -2581,6 +2581,23 @@ async function syncAll() {
       } catch (e) { settingsSyncNote = /HTTP 404/.test(e.message) ? ' (update the sync server to sync settings)' : ' (settings: ' + e.message + ')'; }
     }
 
+    // your own start-page photo: the newer copy wins, in either direction (same as Android and the GTK4 build)
+    try {
+      const wf = file('wallpaper-custom');
+      const local = fs.existsSync(wf) ? Math.floor(fs.statSync(wf).mtimeMs) : 0;
+      const r = await call('GET', '/api/wallpaper');
+      const ru = Number(r.updated) || 0;
+      if (local > ru) {
+        const data = fs.readFileSync(wf).toString('base64');
+        if (data.length <= 3000000) await call('PUT', '/api/wallpaper', { updated: local, data });
+      } else if (ru > local && r.data) {
+        fs.writeFileSync(wf, Buffer.from(r.data, 'base64'));
+        fs.utimesSync(wf, new Date(ru), new Date(ru));
+        store.set('startPage.wallpaperRev', Date.now());   // open start pages reload the picture
+        notifyPages('startPage.wallpaper');
+      }
+    } catch { /* an older server without the endpoint */ }
+
     save('bookmarks.json', bookmarks);
     save('history.json', history);
     save('syncstate.json', syncState);
@@ -4207,7 +4224,7 @@ function setupIpc() {
   // pictures from the internet, sized for this screen: Bing's daily pictures and Picsum's photo library (no account or key)
   const WP_HOSTS = ['www.bing.com', 'picsum.photos', 'fastly.picsum.photos', 'upload.wikimedia.org'];
   const WP_UA = 'mbrowser/1.0 (https://github.com/flesheatingbug/mbrowser)';
-  const WIKI_STEPS = [330, 500, 960, 1280, 1920, 2560, 3840];
+  const WIKI_STEPS = [330, 500, 960, 1280, 1920, 3840];   // Wikimedia only serves its standard thumbnail widths
   const wikiThumb = (url, w) => { const m = /^(https:\/\/upload\.wikimedia\.org\/wikipedia\/commons)\/(.+)\/([^/]+)$/.exec(url); return m ? `${m[1]}/thumb/${m[2]}/${m[3]}/${w}px-${m[3]}${/\.(svg|tif|tiff)$/i.test(m[3]) ? '.png' : ''}` : null; };
   const wpOk = (u) => { try { const x = new URL(u); return x.protocol === 'https:' && WP_HOSTS.includes(x.hostname); } catch { return false; } };
   const wpScreen = () => { try { const d = screen.getPrimaryDisplay(); return { w: Math.round(d.size.width * d.scaleFactor), h: Math.round(d.size.height * d.scaleFactor) }; } catch { return { w: 1920, h: 1080 }; } };

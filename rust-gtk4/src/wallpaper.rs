@@ -9,7 +9,8 @@ use sha2::Digest;
 
 const HOSTS: &[&str] = &["www.bing.com", "picsum.photos", "fastly.picsum.photos", "upload.wikimedia.org", "commons.wikimedia.org"];
 const UA: &str = "mbrowser/1.0 (https://github.com/flesheatingbug/mbrowser)";
-const WIKI_STEPS: &[u32] = &[330, 500, 960, 1280, 1920, 2560, 3840];
+/// Wikimedia only serves its standard thumbnail widths (others get HTTP 429)
+const WIKI_STEPS: &[u32] = &[330, 500, 960, 1280, 1920, 3840];
 
 fn dir(b: &B) -> PathBuf {
     let d = b.borrow().data.join("wallpapers");
@@ -106,11 +107,34 @@ fn allowed(u: &str) -> bool {
     u.strip_prefix("https://").and_then(|r| r.split('/').next()).is_some_and(|h| HOSTS.contains(&h))
 }
 
+/// The original file behind a Wikimedia thumbnail address (…/thumb/a/ab/Name.jpg/1920px-Name.jpg).
+fn wiki_original(u: &str) -> Option<String> {
+    let rest = u.strip_prefix("https://upload.wikimedia.org/wikipedia/commons/thumb/")?;
+    let (orig, _) = rest.rsplit_once('/')?;
+    Some(format!("https://upload.wikimedia.org/wikipedia/commons/{orig}"))
+}
+
 fn fetch(u: &str, max: usize) -> Result<Vec<u8>, String> {
-    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build().get(u).set("user-agent", UA).call().map_err(|e| match e {
-        ureq::Error::Status(c, _) => format!("The picture service answered HTTP {c}."),
-        e => format!("Could not reach the picture service: {e}"),
-    })?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
+    // Wikimedia answers a burst of requests with 429: wait and try again a few times
+    let mut tries = 0;
+    let r = loop {
+        match agent.get(u).set("user-agent", UA).call() {
+            Ok(r) => break r,
+            Err(ureq::Error::Status(c, _)) if (c == 429 || c == 503) && tries < 3 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(1200 * tries));
+            }
+            Err(ureq::Error::Status(c, _)) => {
+                // a thumbnail size Wikimedia will not make: the original picture instead
+                if let Some(o) = wiki_original(u).filter(|_| c == 429 || c == 400 || c == 404) {
+                    return fetch(&o, max);
+                }
+                return Err(format!("The picture service answered HTTP {c}."));
+            }
+            Err(e) => return Err(format!("Could not reach the picture service: {e}")),
+        }
+    };
     let mut buf = vec![];
     use std::io::Read;
     r.into_reader().take(max as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;

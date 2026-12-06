@@ -3,6 +3,10 @@
     "date": "2026-12-06",
     "items": [
       "Start page: the \"Background (this page)\" section (colour, upload image, clear background) is gone from the customise panel; the wallpaper picker stays.",
+      "Desktop: your own start-page picture syncs with your other devices (and with Android).",
+      "Desktop settings: \"Upload your own picture…\" is always available for the start page, and Browse online wallpapers has a Wikimedia search box.",
+      "Desktop start page: right-click empty space for Add speed dial, New folder and Refresh thumbnails.",
+      "Desktop: Add a profile from your server asks for your account password again instead of showing a blank page.",
       "Desktop start page: pick the logo under Customise > Display > Logo (for example the white one), or keep it the same as the program icon.",
       "Settings: the section list on the left scrolls when the window is short, so every section can be reached.",
       "Desktop: right-click the tab bar (a tab, the empty space or the + button) for Reopen Closed Tab, which shows the tab it will bring back.",
