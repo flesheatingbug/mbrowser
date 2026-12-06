@@ -178,6 +178,7 @@ struct Ui {
     status: gtk::Box,
     st_cog: gtk::Button,
     st_lock: gtk::Button,
+    drag_area: gtk::WindowHandle,
     st_text: gtk::Label,
     st_dl: gtk::Button,
     st_zoom: gtk::Scale,
@@ -3556,7 +3557,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
 
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_lock, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_lock, drag_area, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
@@ -3597,6 +3598,24 @@ fn wire_ui(b: &B, wid: u32) {
         let b = c();
         press.connect_pressed(move |_, _, _, _| set_cur(&b, wid));
         ui.win.add_controller(press);
+    }
+    // right-click on the empty tab bar: new tab, reopen the last closed tab, all tabs
+    {
+        let rc = gtk::GestureClick::new();
+        rc.set_button(gdk::BUTTON_SECONDARY);
+        rc.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let b = c();
+        let area = ui.drag_area.clone();
+        rc.connect_pressed(move |g, _, x, y| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            set_cur(&b, wid);
+            let c = || b.clone();
+            let mut items = vec![{ let b = c(); item("New tab\tCtrl+T", move || { new_tab(&b, None, false, false); }) }];
+            items.push({ let b = c(); item("Reopen closed tab\tCtrl+Shift+T", move || reopen_closed(&b)) });
+            items.push({ let b = c(); item("All tabs and recently closed\tCtrl+Shift+A", move || { let btn = b.borrow().ui.tl_btn.clone(); tablist::open(&b, &btn); }) });
+            popup_menu(&area, Some((x, y)), items);
+        });
+        ui.drag_area.add_controller(rc);
     }
     // the mouse wheel over the tab strip switches tabs, wrapping round from the last to the first (tabs.wheelScrolls)
     {
