@@ -66,6 +66,16 @@ not npm's. Browser version in package.json: 0.9.0. Server: 1.0.0 (stdlib-only Py
 - The content-filter API is not in the Rust bindings, so the blocker is a user script that refuses fetch/XHR/beacon/script/img/iframe requests to listed third-party hosts (applies to tabs opened after a setting change).
 - Build: CI only (`.github/workflows/rust-appimage.yml` makes an AppImage; the sandbox cannot fetch crates). Keep `use` of `RefCell` borrows short and never across GTK calls. Everything is untested on real hardware beyond the user's first look at the UI.
 
+## Rust GTK4 port (`rust-gtk4/`, the direction going forward)
+- GTK 4 + WebKitGTK 6 (`gtk4` 0.11 with `v4_14`, `webkit6` 0.6). Chosen over the GTK3 port: GPU rendering, better Wayland/fractional scaling, WebKitGTK 6 is where new WebKit work lands.
+- **Native chrome**: tab strip in the title bar (`WindowHandle` + `WindowControls`, drag to reorder, pin/mute/rename via right-click, middle-click close), toolbar in the `appearance.toolbar.order` order, address bar `gtk::Entry` with a non-grabbing `Popover` + `ListBox` for suggestions, find bar (`Revealer` over the page), bookmark `Popover` on the star, popup menus built from flat buttons (`popup_menu`). No `ui.html` / `overlay.html` / `preload.js` any more.
+- Internal pages stay HTML (`my://` scheme, `page-preload.js` inside the same shim). IPC trust: the tab id comes from the tab's own `UserContentManager`, and messages from non-`my://` pages are dropped except `reader:*`.
+- `data.rs`, `sync.rs`, `extra.rs` are copies of the GTK3 ones (only `run_js` and the async `gtk::FileDialog` folder picker changed); keep fixes in both until `rust/` is retired.
+- Theme "system" (default) = GTK theme colours (`@theme_*`); any other theme writes its colours into the chrome CSS (`themed_css`). Pages still use `theme_vars` (system -> mbrowser).
+- Data in `~/.config/mbrowser-rs` (shared with the GTK3 port), per profile `profiles/<id>` (`--profile=<id>`); web data in `<profile>/web`, private tabs use an ephemeral `NetworkSession`. Popups use `related_view` (required by WebKitGTK 6).
+- Build: `.github/workflows/rust-gtk4-appimage.yml` (Ubuntu 24.04, `libwebkitgtk-6.0-dev`), artifact `mbrowser-gtk4-appimage`; needs `webkitgtk-6.0` + `gtk4` on the machine. Untested on real hardware.
+- Not done yet: everything the GTK3 port lacks, plus status bar, command palette, tab stacks, vertical tabs, session restore of private tabs, permission prompts, TLS error page.
+
 ## Open items
 - Google sign-in workaround. Translate on desktop (Android has it).
 - Re-test Amazon/eBay; redeploy the server for the backup/restore endpoints.
