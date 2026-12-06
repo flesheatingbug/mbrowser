@@ -817,11 +817,13 @@ dependencies = [
  "gio",
  "gtk4",
  "image",
+ "rustls",
  "scrypt",
  "serde_json",
  "sha2",
  "ureq",
  "webkit6",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

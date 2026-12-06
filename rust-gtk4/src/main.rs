@@ -25,6 +25,7 @@ mod favicons;
 mod wizard;
 mod addprofile;
 mod thumbs;
+mod homenet;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -139,6 +140,8 @@ struct Ext {
     pw_pending: Option<pwui::Pending>,
     /// no fill list until then (ms), right after filling
     pw_suppress: u64,
+    /// home network mode (proxy port, on/off, set up)
+    home: homenet::Home,
 }
 
 /// Handles to the native widgets (cheap to clone out of the state before touching them).
@@ -186,6 +189,7 @@ struct Ui {
     status: gtk::Box,
     st_cog: gtk::Button,
     st_lock: gtk::Button,
+    st_home: gtk::Button,
     drag_area: gtk::WindowHandle,
     st_text: gtk::Label,
     st_dl: gtk::Button,
@@ -745,6 +749,8 @@ const BASE_CSS: &str = r#"
 .mb-status scale trough { min-height: 3px; }
 .mb-status scale slider { min-width: 10px; min-height: 10px; margin: -4px; }
 .mb-status .mb-pill { border-radius: 99px; border: 1px solid @mb_accent; color: @mb_accent; }
+.mb-status .mb-home { border-radius: 9px; padding: 0 9px; font-size: 0.92em; font-weight: 600; border: 1px solid alpha(currentColor, 0.3); }
+.mb-status .mb-home.on { background: #f5a524; color: #1b1200; border-color: #f5a524; }
 .mb-inurl { min-width: 24px; min-height: 24px; padding: 2px; border-radius: 99px; }
 .mb-inurl.mb-on { color: @mb_accent; }
 .mb-url .mb-ico.mb-secure { color: #3fb950; opacity: 1; }
@@ -1404,6 +1410,11 @@ fn refresh_win(b: &B, wid: u32) {
             ui.st_zoom.set_value(pct);
             b.borrow_mut().x.st_guard = false;
         }
+        let (h_avail, h_on) = homenet::chip(b);
+        ui.st_home.set_visible(h_avail);
+        if h_on { ui.st_home.add_css_class("on") } else { ui.st_home.remove_css_class("on") }
+        ui.st_home.set_label(if h_on { "Home network" } else { "Home network: off" });
+        ui.st_home.set_tooltip_text(Some(if h_on { "Home network mode is ON: addresses like 192.168.1.1 open on your HOME network, not this computer\u{2019}s. Click to turn off." } else { "Turn on home network mode" }));
         let n = snaps.len();
         ui.st_tabs.set_text(&format!("{n} {}", if n == 1 { "tab" } else { "tabs" }));
     } else {
@@ -3283,7 +3294,7 @@ fn ipc(b: &B, tab: u32, text: &str) {
     }
     if m["k"] == "i" {
         let id = m["id"].as_u64().unwrap_or(0);
-        if sync::async_invoke(b, &ch, &args, &src, id) || wizard::async_invoke(b, &ch, &args, &src, id) || addprofile::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) || wallpaper::async_invoke(b, &ch, &args, &src, id) {
+        if sync::async_invoke(b, &ch, &args, &src, id) || wizard::async_invoke(b, &ch, &args, &src, id) || addprofile::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) || wallpaper::async_invoke(b, &ch, &args, &src, id) || homenet::async_invoke(b, &ch, &args, &src, id) {
             return;
         }
         if ch == "app:update-info" {
@@ -3402,6 +3413,9 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
         return v;
     }
     if let Some(v) = wallpaper::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = homenet::invoke(b, ch, a) {
         return v;
     }
     if let Some(v) = data::invoke(b, ch, a) {
@@ -3877,7 +3891,11 @@ fn build_ui(root: &std::path::Path) -> Ui {
     st_pct.set_tooltip_text(Some("Reset zoom"));
     let st_tabs = gtk::Label::new(None);
     let st_time = gtk::Label::new(None);
-    for w in [st_cog.upcast_ref::<gtk::Widget>(), st_lock.upcast_ref(), st_text.upcast_ref(), st_dl.upcast_ref(), st_zoom.upcast_ref(), st_pct.upcast_ref(), st_tabs.upcast_ref(), st_time.upcast_ref()] {
+    let st_home = gtk::Button::with_label("Home network: off");
+    st_home.add_css_class("flat");
+    st_home.add_css_class("mb-home");
+    st_home.set_visible(false);
+    for w in [st_cog.upcast_ref::<gtk::Widget>(), st_lock.upcast_ref(), st_text.upcast_ref(), st_home.upcast_ref(), st_dl.upcast_ref(), st_zoom.upcast_ref(), st_pct.upcast_ref(), st_tabs.upcast_ref(), st_time.upcast_ref()] {
         status.append(w);
     }
     {
@@ -3909,7 +3927,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
 
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_lock, drag_area, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_lock, st_home, drag_area, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
@@ -4039,6 +4057,7 @@ fn wire_ui(b: &B, wid: u32) {
     { let b = c(); ui.eng.connect_clicked(move |btn| { set_cur(&b, wid); engine_menu(&b, btn); }); }
     { let b = c(); ui.st_cog.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://settings"); }); }
     { let b = c(); ui.st_lock.connect_clicked(move |_| lock::lock_now(&b)); }
+    { let b = c(); ui.st_home.connect_clicked(move |_| { set_cur(&b, wid); homenet::toggle(&b); }); }
     { let b = c(); ui.st_dl.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://downloads"); }); }
     { let b = c(); ui.st_pct.connect_clicked(move |_| { set_cur(&b, wid); zoom(&b, 0); }); }
     {
@@ -4534,6 +4553,7 @@ fn main() {
         }
     }
     sync::init(&b);
+    homenet::init(&b);
     update::init(&b);
     extra::init_blocker(&b);
     hook_downloads(&ns, &b);

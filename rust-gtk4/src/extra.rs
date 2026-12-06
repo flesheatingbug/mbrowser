@@ -159,6 +159,9 @@ pub fn settings_changed(b: &B, path: &str) {
     if path.starts_with("privacy.customBlocklist") {
         init_blocker(b);
     }
+    if path == "general.homeNetwork" {
+        crate::homenet::apply(b, false);
+    }
 }
 
 // ---------------------------------------------------------------- profiles
@@ -460,7 +463,6 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
         "cloud:info" => json!({"provider": "", "connected": false, "hasKey": false, "ready": false, "account": "", "backend": "server",
             "gClientId": "", "gClientSecret": "", "msClientId": "", "builtin": {"gdrive": {"id": false, "secret": false}, "onedrive": {"id": false, "secret": false}}}),
         "cloud:backend" | "cloud:connect" | "cloud:passphrase" | "cloud:disconnect" => json!({"error": "Google Drive and OneDrive sync are not part of the Rust build yet. Use your own server."}),
-        "homenet:list" => json!({"servers": [], "active": ""}),
         "import:detect" => json!([]),
         _ => return None,
     })

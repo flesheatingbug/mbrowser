@@ -2,6 +2,7 @@
   {
     "date": "2026-12-06",
     "items": [
+      "Home network mode: sign in under Settings > Home network, then the status-bar chip opens 192.168.x.x, router.lan and similar addresses on your home network through your server.",
       "Add a profile: use an existing profile from your server, make a new one on it, or sign in to another server.",
       "Your profile photo shows on the profile button and in its menu, and syncs to your other devices.",
       "Your own start-page picture syncs between devices, and open start pages change with it.",
