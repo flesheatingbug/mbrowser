@@ -393,9 +393,7 @@ pub fn gate() -> bool {
                 result.set(Some(true));
             } else {
                 // start the chosen profile (its password was just typed) and end this one
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg(format!("--profile={id}")).env("MB_UNLOCKED", &id).spawn();
-                }
+                extra::spawn_self(&[format!("--profile={id}")], Some(&id));
                 result.set(Some(false));
             }
             win.close();

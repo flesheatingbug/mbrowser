@@ -521,8 +521,10 @@ function require(){{return {{contextBridge:{{exposeInMainWorld:function(k,o){{wi
 
 fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let ucm = UserContentManager::new();
-    let pre = std::fs::read_to_string(root.join("page-preload.js")).unwrap_or_default();
-    let code = shim(&format!("tab:{id}"), &pre);
+    // read once: an AppImage started by another one can lose its files when the first one quits
+    static PRE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let pre = PRE.get_or_init(|| std::fs::read_to_string(root.join("page-preload.js")).unwrap_or_default());
+    let code = shim(&format!("tab:{id}"), pre);
     ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
     ucm.register_script_message_handler("ipc", None);
     pwui::attach(hook, id, &ucm);
@@ -611,7 +613,13 @@ fn register_scheme(ctx: &WebContext, hook: &Hook) {
         };
         let len = data.len() as i64;
         let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data));
-        req.finish(&stream, len, Some(mime));
+        // my://start fetches my://dialicon (another host, so another origin): allow it
+        let resp = webkit6::URISchemeResponse::new(&stream, len);
+        resp.set_content_type(mime);
+        let h = webkit6::soup::MessageHeaders::new(webkit6::soup::MessageHeadersType::Response);
+        h.append("Access-Control-Allow-Origin", "*");
+        resp.set_http_headers(h);
+        req.finish_with_response(&resp);
     });
 }
 
@@ -3005,6 +3013,12 @@ fn pick_folder(b: &B, src: String, id: u64) {
 
 fn send(b: &B, ch: &str, a: &[Value]) {
     match ch {
+        "addprofile:close" => {
+            let id = b.borrow().tabs.iter().find(|t| t.url.starts_with("my://addprofile")).map(|t| t.id);
+            if let Some(id) = id {
+                close_tab(b, id);
+            }
+        }
         "tab:new" => {
             let u = arg_str(a, 0);
             new_tab(b, if u.is_empty() { None } else { Some(&u) }, false, false);

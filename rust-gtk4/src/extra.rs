@@ -194,6 +194,19 @@ pub fn profile_dir(id: &str) -> PathBuf {
     if id == "default" { base_dir() } else { base_dir().join("profiles").join(id) }
 }
 
+/// Start another copy of the browser. From an AppImage this must be the AppImage file itself: the
+/// binary inside it lives in a mount that disappears when this copy quits.
+pub fn spawn_self(args: &[String], unlocked: Option<&str>) {
+    let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok());
+    let Some(exe) = exe else { return };
+    let mut c = std::process::Command::new(exe);
+    c.args(args);
+    if let Some(id) = unlocked {
+        c.env("MB_UNLOCKED", id);
+    }
+    let _ = c.spawn();
+}
+
 const RESET_FILES: &[&str] = &[
     "bookmarks.json", "bookmark-folders.json", "history.json", "history-bin.json", "history-del.json", "notes.json", "settings.json",
     "vault.json", "session.json", "closed.json", "syncstate.json", "vault-remember.key.plain", "vault-device.key.plain", "dialicons",
@@ -216,7 +229,9 @@ fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             }
             let slug: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(16).collect();
             let id = format!("{}-{:x}", if slug.is_empty() { "p".to_string() } else { slug }, now_ms() % 0xfffff);
-            let color = o["color"].as_str().unwrap_or("#5b8cff");
+            const COLORS: [&str; 8] = ["#5b8cff", "#2ec4b6", "#f4a261", "#e76f51", "#c77dff", "#ef476f", "#8ac926", "#ffd166"];
+            let n = v["profiles"].as_array().map_or(0, |a| a.len());
+            let color = o["color"].as_str().filter(|c| c.len() == 7 && c.starts_with('#')).unwrap_or(COLORS[n % COLORS.len()]);
             if v["profiles"].as_array().is_some_and(|a| a.iter().any(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name)))) {
                 return Some(json!({"error": "A profile with that name already exists."}));
             }
@@ -281,11 +296,16 @@ fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             let _ = std::fs::remove_dir_all(profile_dir(&id));
             json!({"ok": true})
         }
-        "profiles:open" | "profiles:addWindow" => {
-            let id = if ch == "profiles:open" { arg_str(a, 0) } else { cur.clone() };
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).arg(format!("--profile={id}")).spawn();
+        "profiles:open" => {
+            let id = arg_str(a, 0);
+            if !v["profiles"].as_array().is_some_and(|a| a.iter().any(|p| p["id"].as_str() == Some(&id))) {
+                return Some(json!(false));
             }
+            spawn_self(&[format!("--profile={id}")], None);
+            json!(true)
+        }
+        "profiles:addWindow" => {
+            open_page(b, "my://addprofile");
             json!(true)
         }
         "profiles:askAtStart" => {
@@ -334,9 +354,7 @@ fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             }
             if id == cur {
                 // start again from scratch: nothing of this run may be written back
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg(format!("--profile={id}")).env("MB_UNLOCKED", &id).spawn();
-                }
+                spawn_self(&[format!("--profile={id}")], Some(&id));
                 std::process::exit(0);
             }
             json!({"ok": true})
@@ -350,6 +368,20 @@ fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
 pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
     if ch.starts_with("profiles:") {
         return profiles_invoke(b, ch, a);
+    }
+    if ch.starts_with("addprofile:") {
+        return Some(match ch {
+            "addprofile:info" => json!({"connected": false, "server": "", "user": "", "profile": "", "hasAccount": false}),
+            "addprofile:local" => {
+                let o = a.get(0).cloned().unwrap_or(json!({}));
+                let r = profiles_invoke(b, "profiles:create", &[json!({"name": o["name"]})]).unwrap_or(json!({}));
+                if let (Some(id), true) = (r["id"].as_str(), o["open"].as_bool().unwrap_or(false)) {
+                    spawn_self(&[format!("--profile={id}")], None);
+                }
+                r
+            }
+            _ => json!({"error": "Adding a profile from a server is not in this build yet. Add a local profile, then connect it in Settings > Sync."}),
+        });
     }
     Some(match ch {
         "blocker:status" => json!({"enabled": wanted(&b.borrow()), "ready": b.borrow().x.filter.is_some(), "hosts": BUILTIN.split_whitespace().count(), "lists": [], "updated": 0}),
@@ -370,9 +402,7 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
         }
         "thumb:refresh" | "icon:apply" | "wallpaper:pick" => json!(false),
         "app:relaunch" => {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).arg(format!("--profile={}", profile_id())).spawn();
-            }
+            spawn_self(&[format!("--profile={}", profile_id())], None);
             save_all(&b.borrow());
             quit();
             json!(true)
