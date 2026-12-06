@@ -1216,7 +1216,7 @@ fn answer(b: &B, src: &str, id: u64, v: Value) {
 }
 
 /// Run `work` on a thread, then `then` on the GTK thread.
-fn fetch_then<W, T>(_b: &B, work: W, then: T)
+pub fn fetch_then<W, T>(_b: &B, work: W, then: T)
 where
     W: FnOnce() -> Result<Value, String> + Send + 'static,
     T: FnOnce(Result<Value, String>) + 'static,

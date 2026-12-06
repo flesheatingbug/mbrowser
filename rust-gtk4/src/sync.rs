@@ -4,7 +4,7 @@
 use super::*;
 use std::sync::mpsc;
 
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build()
 }
 
@@ -37,7 +37,7 @@ pub fn call(server: &str, token: &str, method: &str, path: &str, body: Option<&V
     }
 }
 
-fn device_name(s: &Value) -> String {
+pub fn device_name(s: &Value) -> String {
     let d = s_str(s, "sync.device");
     if !d.is_empty() {
         return d;
@@ -471,12 +471,12 @@ pub fn async_invoke(b: &B, ch: &str, a: &[Value], src: &str, id: u64) -> bool {
     }
 }
 
-fn login(server: &str, device: &str, o: &Value) -> Value {
+pub fn login(server: &str, device: &str, o: &Value) -> Value {
     if server.is_empty() {
         return json!({"error": "Enter the server address first."});
     }
     let url = format!("{}/api/auth/device-login", server.trim_end_matches('/'));
-    let body = json!({"username": o["username"], "password": o["password"], "totp": o["totp"], "profile": o["profile"], "device": device});
+    let body = json!({"username": o["username"], "password": o["password"], "totp": o["totp"], "profile": o["profile"], "create": o["create"].as_bool().unwrap_or(false), "list": o["list"].as_bool().unwrap_or(false), "device": device});
     let res = agent().post(&url).set("content-type", "application/json").send_string(&body.to_string());
     let (code, text) = match res {
         Ok(r) => (r.status(), r.into_string().unwrap_or_default()),

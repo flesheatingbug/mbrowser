@@ -22,6 +22,7 @@ mod lock;
 mod wallpaper;
 mod siteinfo;
 mod favicons;
+mod wizard;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -1256,8 +1257,11 @@ fn refresh_win(b: &B, wid: u32) {
         ("warn", "Not secure: this page does not use HTTPS")
     } else if private {
         ("private", "Private tab")
-    } else {
+    } else if is_cur && focus {
+        // the magnifier only while typing a search, as in the Electron build
         ("search", "Search or enter address")
+    } else {
+        ("info", "Page information")
     };
     icons::set(&ui.sec, icon);
     if icon == "lock" {
@@ -2452,6 +2456,18 @@ fn engine_menu(b: &B, btn: &gtk::Button) {
         }), icon));
     }
     popup_menu_icons(btn, None, items);
+    // closed without a pick while the address bar is not focused: the button goes away again
+    if let Some(pop) = std::iter::successors(btn.first_child(), |w| w.next_sibling()).filter_map(|w| w.downcast::<gtk::Popover>().ok()).last() {
+        let (b, btn) = (b.clone(), btn.clone());
+        pop.connect_closed(move |_| {
+            let (b, btn) = (b.clone(), btn.clone());
+            glib::timeout_add_local_once(Duration::from_millis(200), move || {
+                if !b.borrow().url_focus {
+                    btn.set_visible(false);
+                }
+            });
+        });
+    }
 }
 
 fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
@@ -3022,7 +3038,7 @@ fn ipc(b: &B, tab: u32, text: &str) {
     }
     if m["k"] == "i" {
         let id = m["id"].as_u64().unwrap_or(0);
-        if sync::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) || wallpaper::async_invoke(b, &ch, &args, &src, id) {
+        if sync::async_invoke(b, &ch, &args, &src, id) || wizard::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) || wallpaper::async_invoke(b, &ch, &args, &src, id) {
             return;
         }
         if ch == "folder:pick" {
@@ -3115,6 +3131,9 @@ fn send(b: &B, ch: &str, a: &[Value]) {
 }
 
 fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
+    if let Some(v) = wizard::invoke(b, ch, a) {
+        return v;
+    }
     if let Some(v) = vault::invoke(b, ch, a) {
         return v;
     }
@@ -3402,6 +3421,9 @@ fn build_ui(root: &std::path::Path) -> Ui {
     eng.add_css_class("flat");
     eng.add_css_class("mb-eng");
     eng.set_valign(gtk::Align::Center);
+    // only while typing in the address bar, as in the Electron build; clicking it keeps the cursor there
+    eng.set_visible(false);
+    eng.set_focus_on_click(false);
     urlbox.append(&sec);
     urlbox.append(&eng);
     urlbox.append(&url);
@@ -3945,18 +3967,28 @@ fn wire_ui(b: &B, wid: u32) {
     {
         let focus = gtk::EventControllerFocus::new();
         let b1 = c();
+        let eng1 = ui.eng.clone();
         focus.connect_enter(move |_| {
+            eng1.set_visible(true);
             b1.borrow_mut().url_focus = true;
+            push(&b1);
             let u = b1.borrow().ui.url.clone();
             glib::idle_add_local_once(move || u.select_region(0, -1));
         });
         let b2 = c();
+        let eng2 = ui.eng.clone();
         focus.connect_leave(move |_| {
             b2.borrow_mut().url_focus = false;
             let b = b2.clone();
+            let eng = eng2.clone();
             glib::timeout_add_local_once(Duration::from_millis(180), move || {
                 if b.borrow().url_focus {
                     return;
+                }
+                // the engine button hides again, unless its menu is what took the focus
+                let menu_open = std::iter::successors(eng.first_child(), |w| w.next_sibling()).any(|w| w.is::<gtk::Popover>() && w.is_visible());
+                if !menu_open {
+                    eng.set_visible(false);
                 }
                 let ui = b.borrow().ui.clone();
                 ui.sug_pop.popdown();
@@ -4301,6 +4333,10 @@ fn main() {
         } else {
             new_tab(&b, None, false, false);
         }
+    }
+    // after Reset all data: start with the setup wizard
+    if std::env::args().any(|a| a == "--welcome") {
+        wizard::open(&b);
     }
 
     let main_loop = glib::MainLoop::new(None, false);

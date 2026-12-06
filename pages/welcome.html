@@ -331,7 +331,8 @@ function renderStep2() {
   };
 
   cards.append(cardServer, cardStandalone);
-  for (const prov of ['gdrive', 'onedrive']) cards.append(cloudCard(prov, cardServer, cardStandalone));
+  // builds without Drive/OneDrive sync (the GTK4 port) say so with cloud.unavailable
+  if (!(status.cloud && status.cloud.unavailable)) for (const prov of ['gdrive', 'onedrive']) cards.append(cloudCard(prov, cardServer, cardStandalone));
   c.append(cards);
 
   const f = $('footer');

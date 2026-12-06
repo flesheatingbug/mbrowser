@@ -167,7 +167,7 @@ fn profiles_file() -> PathBuf {
     base_dir().join("profiles.json")
 }
 
-fn load_profiles() -> Value {
+pub fn load_profiles() -> Value {
     let mut v = read_json(&profiles_file()).filter(|v| v.is_object()).unwrap_or(json!({}));
     // drop entries that are not profiles (no id)
     if let Some(a) = v["profiles"].as_array_mut() {
@@ -179,7 +179,7 @@ fn load_profiles() -> Value {
     v
 }
 
-fn save_profiles(v: &Value) {
+pub fn save_profiles(v: &Value) {
     let _ = std::fs::create_dir_all(base_dir());
     // holds the password hashes, so only this user may read it
     lock::write_private(&profiles_file(), &serde_json::to_string_pretty(v).unwrap_or_default());
@@ -262,7 +262,7 @@ const RESET_FILES: &[&str] = &[
     "zoom.json", "site-identity.json", "lock.json", "tablist.json", "web",
 ];
 
-fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
+pub fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
     let cur = profile_id();
     let mut v = load_profiles();
     Some(match ch {
@@ -470,7 +470,6 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
         "cloud:backend" | "cloud:connect" | "cloud:passphrase" | "cloud:disconnect" => json!({"error": "Google Drive and OneDrive sync are not part of the Rust build yet. Use your own server."}),
         "homenet:list" => json!({"servers": [], "active": ""}),
         "import:detect" => json!([]),
-        "wizard:status" => Value::Null,
         _ => return None,
     })
 }
