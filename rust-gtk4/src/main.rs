@@ -53,7 +53,23 @@ struct Tab {
     group: Option<String>,
     readable: bool,
     reader_on: bool,
+    /// the window the tab is in
+    win: u32,
+    /// the tab a link was opened from: Back on the first page closes this tab and returns there
+    opener: Option<u32>,
+    /// restored in the background and not loaded yet (tabs.lazyBackground)
+    pending: Option<String>,
     w: TabW,
+}
+
+/// One browser window. `Br.ui` / `Br.active` mirror the focused one (`Br.cur`).
+struct Win {
+    id: u32,
+    ui: Rc<Ui>,
+    active: u32,
+    strip_order: Vec<u32>,
+    tool_key: String,
+    private: bool,
 }
 
 #[derive(Default)]
@@ -107,7 +123,6 @@ struct Ui {
     bm_folder: gtk::DropDown,
     bm_folders: gtk::StringList,
     bm_new: gtk::Entry,
-    css: gtk::CssProvider,
     upd_rev: gtk::Revealer,
     upd_label: gtk::Label,
     upd_go: gtk::Button,
@@ -116,6 +131,11 @@ struct Ui {
 
 pub struct Br {
     ui: Rc<Ui>,
+    wins: Vec<Win>,
+    cur: u32,
+    next_win: u32,
+    css: gtk::CssProvider,
+    zooms: std::collections::HashMap<String, f64>,
     ctx: WebContext,
     ns: NetworkSession,
     pns: NetworkSession,
@@ -140,9 +160,7 @@ pub struct Br {
     save_pending: bool,
     dl_next: u64,
     hook: Hook,
-    strip_order: Vec<u32>,
     css_key: String,
-    tool_key: String,
     prof_name: String,
     upd: update::Upd,
     x: Ext,
@@ -264,14 +282,29 @@ fn save_all(br: &Br) {
     write_json(&br.data.join("bookmarks.json"), &Value::Array(br.bookmarks.clone()));
     let h = br.history.len().saturating_sub(20000);
     write_json(&br.data.join("history.json"), &Value::Array(br.history[h..].to_vec()));
-    let tabs: Vec<Value> = br
-        .tabs
+    let zooms: Map<String, Value> = br.zooms.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    write_json(&br.data.join("zoom.json"), &Value::Object(zooms));
+    // every regular window with its tabs (private windows and tabs are never saved)
+    let wins: Vec<Value> = br
+        .wins
         .iter()
-        .filter(|t| !t.private && is_web(&t.url))
-        .map(|t| json!({"url": t.url, "pinned": t.pinned, "title": t.custom, "active": t.id == br.active}))
+        .filter(|w| !w.private)
+        .map(|w| {
+            let tabs: Vec<Value> = br
+                .tabs
+                .iter()
+                .filter(|t| t.win == w.id && !t.private && (is_web(&t.url) || t.pending.is_some()))
+                .map(|t| {
+                    let url = t.pending.clone().unwrap_or_else(|| t.url.clone());
+                    json!({"url": url, "pinned": t.pinned, "title": t.custom, "t": t.title, "active": t.id == w.active})
+                })
+                .collect();
+            json!({"tabs": tabs})
+        })
+        .filter(|w| w["tabs"].as_array().is_some_and(|a| !a.is_empty()))
         .collect();
-    if !tabs.is_empty() {
-        write_json(&br.data.join("session.json"), &json!({"tabs": tabs}));
+    if let Some(first) = wins.first() {
+        write_json(&br.data.join("session.json"), &json!({"tabs": first["tabs"], "windows": wins}));
     }
 }
 
@@ -541,6 +574,8 @@ const BASE_CSS: &str = r#"
 .mb-tab.pinned { padding: 0; }
 .mb-tab label { font-size: 0.93em; }
 .mb-tab.private label { color: #b48cff; }
+.mb-tab.loading:not(.active) { box-shadow: inset 0 -2px @mb_accent; }
+.mb-private-win .mb-titlebar { background-image: linear-gradient(rgba(140, 80, 220, 0.22), rgba(140, 80, 220, 0.22)); }
 .mb-x { min-width: 22px; min-height: 22px; padding: 0; margin: 0; border-radius: 99px; }
 .mb-plus { min-width: 28px; min-height: 28px; padding: 0; margin: 3px 4px; border-radius: 99px; }
 .mb-toolbar { padding: 5px 6px; }
@@ -618,10 +653,10 @@ fn apply_theme(b: &B) {
         if key == br.css_key {
             return;
         }
-        (br.ui.clone(), css, if system { None } else { Some(t["dark"].as_bool().unwrap_or(true)) }, key)
+        (br.css.clone(), css, if system { None } else { Some(t["dark"].as_bool().unwrap_or(true)) }, key)
     };
     b.borrow_mut().css_key = key;
-    ui.css.load_from_string(&css);
+    ui.load_from_string(&css);
     if let (Some(d), Some(s)) = (dark, gtk::Settings::default()) {
         s.set_gtk_application_prefer_dark_theme(d);
     }
@@ -654,8 +689,7 @@ fn display_url(u: &str) -> String {
     }
 }
 
-fn set_url_text(b: &B, text: &str) {
-    let ui = b.borrow().ui.clone();
+fn set_url_text(b: &B, ui: &Ui, text: &str) {
     if ui.url.text() == text {
         return;
     }
@@ -664,7 +698,166 @@ fn set_url_text(b: &B, text: &str) {
     b.borrow_mut().url_guard = false;
 }
 
+// ---------------------------------------------------------------- windows
+
+fn win_ui(br: &Br, wid: u32) -> Option<Rc<Ui>> {
+    br.wins.iter().find(|w| w.id == wid).map(|w| w.ui.clone())
+}
+
+fn tab_win(br: &Br, tid: u32) -> Option<u32> {
+    br.tabs.iter().find(|t| t.id == tid).map(|t| t.win)
+}
+
+/// The window a tab is in.
+fn tab_ui(b: &B, tid: u32) -> Option<Rc<Ui>> {
+    let br = b.borrow();
+    tab_win(&br, tid).and_then(|w| win_ui(&br, w))
+}
+
+fn set_win_active(br: &mut Br, wid: u32, tid: u32) {
+    if let Some(w) = br.wins.iter_mut().find(|w| w.id == wid) {
+        w.active = tid;
+    }
+    if br.cur == wid {
+        br.active = tid;
+    }
+}
+
+/// Make `wid` the window the menus, shortcuts and address-bar logic act on.
+fn set_cur(b: &B, wid: u32) {
+    let mut br = b.borrow_mut();
+    if br.cur == wid {
+        return;
+    }
+    let Some((ui, act)) = br.wins.iter().find(|w| w.id == wid).map(|w| (w.ui.clone(), w.active)) else { return };
+    br.cur = wid;
+    br.ui = ui;
+    br.active = act;
+    br.suggest.clear();
+    br.sel = -1;
+    br.url_dirty = false;
+}
+
+/// Open a new window (empty: the caller adds tabs). Returns its id.
+fn new_window(b: &B, private: bool) -> u32 {
+    let (root, wid) = {
+        let mut br = b.borrow_mut();
+        let wid = br.next_win;
+        br.next_win += 1;
+        (br.root.clone(), wid)
+    };
+    let ui = Rc::new(build_ui(&root));
+    if private {
+        ui.win.add_css_class("mb-private-win");
+    }
+    b.borrow_mut().wins.push(Win { id: wid, ui: ui.clone(), active: 0, strip_order: vec![], tool_key: String::new(), private });
+    wire_ui(b, wid);
+    ui.win.present();
+    set_cur(b, wid);
+    push(b);
+    wid
+}
+
+/// A window was closed: drop its tabs. The last window closing quits the browser.
+fn window_closed(b: &B, wid: u32) {
+    let last = b.borrow().wins.len() <= 1;
+    if last {
+        save_all(&b.borrow());
+        quit();
+        return;
+    }
+    let views: Vec<WebView> = {
+        let mut br = b.borrow_mut();
+        let gone: Vec<Tab> = {
+            let (keep, gone): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut br.tabs).into_iter().partition(|t| t.win != wid);
+            br.tabs = keep;
+            gone
+        };
+        for t in &gone {
+            if is_web(&t.url) && !t.private {
+                br.closed.push(t.url.clone());
+            }
+        }
+        br.wins.retain(|w| w.id != wid);
+        gone.into_iter().map(|t| t.view).collect()
+    };
+    for v in views {
+        v.try_close();
+    }
+    let other = b.borrow().wins.first().map(|w| w.id);
+    if b.borrow().cur == wid {
+        if let Some(o) = other {
+            // force the switch even though `cur` still names the closed window
+            b.borrow_mut().cur = 0;
+            set_cur(b, o);
+        }
+    }
+    push(b);
+    schedule_save(b);
+}
+
+/// Move a tab to another window (or a new one when `to` is None), optionally next to another tab there.
+fn move_to_window(b: &B, tid: u32, to: Option<u32>, near: Option<(u32, bool)>) {
+    let Some(src) = tab_win(&b.borrow(), tid) else { return };
+    let dst = match to {
+        Some(w) => w,
+        None => {
+            // a window's only tab stays where it is
+            if b.borrow().tabs.iter().filter(|t| t.win == src).count() < 2 {
+                return;
+            }
+            let private = b.borrow().tabs.iter().find(|t| t.id == tid).is_some_and(|t| t.private);
+            new_window(b, private)
+        }
+    };
+    if dst == src {
+        if let Some((target, after)) = near {
+            move_tab(b, tid, target, after);
+        }
+        return;
+    }
+    let (src_ui, dst_ui, view, root, was_active, src_left) = {
+        let mut br = b.borrow_mut();
+        let Some(pos) = br.tabs.iter().position(|t| t.id == tid) else { return };
+        let mut t = br.tabs.remove(pos);
+        t.win = dst;
+        t.opener = None;
+        let (view, root) = (t.view.clone(), t.w.root.clone());
+        let at = match near {
+            Some((target, after)) => br.tabs.iter().position(|x| x.id == target).map(|i| if after { i + 1 } else { i }).unwrap_or(br.tabs.len()),
+            None => br.tabs.len(),
+        };
+        br.tabs.insert(at, t);
+        let was_active = br.wins.iter().any(|w| w.id == src && w.active == tid);
+        let src_left: Vec<u32> = br.tabs.iter().filter(|t| t.win == src).map(|t| t.id).collect();
+        (win_ui(&br, src), win_ui(&br, dst), view, root, was_active, src_left)
+    };
+    let (Some(src_ui), Some(dst_ui)) = (src_ui, dst_ui) else { return };
+    if let Some(p) = root.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) {
+        p.remove(&root);
+    }
+    src_ui.stack.remove(&view);
+    dst_ui.stack.add_named(&view, Some(&tid.to_string()));
+    if src_left.is_empty() {
+        src_ui.win.close();
+    } else if was_active {
+        switch_tab(b, src_left[0]);
+    }
+    switch_tab(b, tid);
+    dst_ui.win.present();
+    push(b);
+    schedule_save(b);
+}
+
 fn refresh(b: &B) {
+    apply_theme(b);
+    let ids: Vec<u32> = b.borrow().wins.iter().map(|w| w.id).collect();
+    for wid in ids {
+        refresh_win(b, wid);
+    }
+}
+
+fn refresh_win(b: &B, wid: u32) {
     struct Snap {
         w: TabW,
         title: String,
@@ -677,36 +870,41 @@ fn refresh(b: &B) {
         active: bool,
         fav: Option<gdk::Texture>,
     }
-    apply_theme(b);
-    build_toolbar(b);
-    let (ui, snaps, order, reorder, act) = {
+    build_toolbar(b, wid);
+    let Some((ui, snaps, order, reorder, act, is_cur, private_win)) = ({
         let br = b.borrow();
-        let snaps: Vec<Snap> = br
-            .tabs
-            .iter()
-            .map(|t| {
-                let title = t.custom.clone().unwrap_or_else(|| if t.title.is_empty() { if t.url.starts_with("my://start") { "New Tab".to_string() } else { t.url.clone() } } else { t.title.clone() });
-                Snap {
-                    w: t.w.clone(),
-                    tip: format!("{title}\n{}", t.url),
-                    title,
-                    loading: t.loading,
-                    pinned: t.pinned,
-                    private: t.private,
-                    muted: t.muted,
-                    audio: t.view.is_playing_audio(),
-                    active: t.id == br.active,
-                    fav: if is_web(&t.url) { t.view.favicon() } else { None },
-                }
-            })
-            .collect();
-        let order: Vec<u32> = br.tabs.iter().map(|t| t.id).collect();
-        let reorder = order != br.strip_order;
-        let act = br.tabs.iter().find(|t| t.id == br.active).map(|t| {
-            let bookmarked = br.bookmarks.iter().any(|x| x["url"].as_str() == Some(t.url.as_str()) && data::live(x));
-            (t.view.clone(), t.url.clone(), t.title.clone(), t.loading, t.progress, t.hover.clone(), t.readable, t.reader_on, bookmarked, t.private)
-        });
-        (br.ui.clone(), snaps, order, reorder, act)
+        br.wins.iter().find(|w| w.id == wid).map(|win| {
+            let snaps: Vec<Snap> = br
+                .tabs
+                .iter()
+                .filter(|t| t.win == wid)
+                .map(|t| {
+                    let title = t.custom.clone().unwrap_or_else(|| if t.title.is_empty() { if t.url.starts_with("my://start") { "New Tab".to_string() } else { t.url.clone() } } else { t.title.clone() });
+                    Snap {
+                        w: t.w.clone(),
+                        tip: format!("{title}\n{}", t.pending.as_deref().unwrap_or(&t.url)),
+                        title,
+                        loading: t.loading,
+                        pinned: t.pinned,
+                        private: t.private,
+                        muted: t.muted,
+                        audio: t.view.is_playing_audio(),
+                        active: t.id == win.active,
+                        fav: if is_web(&t.url) { t.view.favicon() } else { None },
+                    }
+                })
+                .collect();
+            let order: Vec<u32> = br.tabs.iter().filter(|t| t.win == wid).map(|t| t.id).collect();
+            let reorder = order != win.strip_order;
+            let act = br.tabs.iter().find(|t| t.id == win.active).map(|t| {
+                let bookmarked = br.bookmarks.iter().any(|x| x["url"].as_str() == Some(t.url.as_str()) && data::live(x));
+                let back = t.view.can_go_back() || t.opener.is_some_and(|o| br.tabs.iter().any(|x| x.id == o && x.win == wid));
+                (t.view.clone(), t.url.clone(), t.title.clone(), t.loading, t.progress, t.hover.clone(), t.readable, t.reader_on, bookmarked, t.private, back)
+            });
+            (win.ui.clone(), snaps, order, reorder, act, br.cur == wid, win.private)
+        })
+    }) else {
+        return;
     };
 
     // tab strip
@@ -715,10 +913,16 @@ fn refresh(b: &B) {
             ui.strip.remove(&c);
         }
         for s in &snaps {
+            // a tab that came from another window is still in that window's strip
+            if let Some(p) = s.w.root.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) {
+                p.remove(&s.w.root);
+            }
             ui.strip.append(&s.w.root);
         }
         ui.strip.append(&ui.plus);
-        b.borrow_mut().strip_order = order;
+        if let Some(w) = b.borrow_mut().wins.iter_mut().find(|w| w.id == wid) {
+            w.strip_order = order;
+        }
     }
     // the room left beside the logo, the drag space and the window buttons
     let avail = (ui.win.width() - 280).max(200);
@@ -732,7 +936,7 @@ fn refresh(b: &B) {
             w.label.set_text(&s.title);
         }
         w.root.set_tooltip_text(Some(&s.tip));
-        for (cls, on) in [("active", s.active), ("pinned", s.pinned), ("private", s.private)] {
+        for (cls, on) in [("active", s.active), ("pinned", s.pinned), ("private", s.private), ("loading", s.loading)] {
             if on {
                 w.root.add_css_class(cls);
             } else {
@@ -762,8 +966,8 @@ fn refresh(b: &B) {
 
     // toolbar
     let settings = b.borrow().settings.clone();
-    let Some((view, url, title, loading, progress, hover, readable, reader_on, bookmarked, private)) = act else { return };
-    ui.back.set_sensitive(view.can_go_back());
+    let Some((view, url, title, loading, progress, hover, readable, reader_on, bookmarked, private, back)) = act else { return };
+    ui.back.set_sensitive(back);
     ui.fwd.set_sensitive(view.can_go_forward());
     icons::set(&ui.reload, if loading { "stop" } else { "reload" });
     ui.reload.set_tooltip_text(Some(if loading { "Stop (Esc)" } else { "Reload (Ctrl+R)" }));
@@ -771,8 +975,8 @@ fn refresh(b: &B) {
         let br = b.borrow();
         (br.url_dirty, br.url_focus)
     };
-    if !(editing && focus) {
-        set_url_text(b, &display_url(&url));
+    if !(is_cur && editing && focus) {
+        set_url_text(b, &ui, &display_url(&url));
     }
     let (icon, tip) = if url.starts_with("https://") {
         ("lock", "Connection is secure")
@@ -812,7 +1016,8 @@ fn refresh(b: &B) {
         ui.dl.remove_css_class("mb-busy");
         ui.dl.set_tooltip_text(Some(&format!("Downloads ({total})")));
     }
-    ui.win.set_title(Some(&if title.is_empty() { "mbrowser".to_string() } else { format!("{title} – mbrowser") }));
+    let suffix = if private_win { "mbrowser (Private)" } else { "mbrowser" };
+    ui.win.set_title(Some(&if title.is_empty() { suffix.to_string() } else { format!("{title} – {suffix}") }));
     ui.hover.set_text(&hover);
     ui.hover.set_visible(!hover.is_empty());
     ui.progress.set_visible(loading && progress < 1.0);
@@ -820,8 +1025,8 @@ fn refresh(b: &B) {
 }
 
 /// Put the toolbar buttons in the order the settings ask for.
-fn build_toolbar(b: &B) {
-    let (ui, order, key, prof) = {
+fn build_toolbar(b: &B, wid: u32) {
+    let Some((ui, order, key, prof)) = ({
         let br = b.borrow();
         let tb = &br.settings["appearance"]["toolbar"];
         let mut order: Vec<String> = tb["order"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
@@ -834,12 +1039,13 @@ fn build_toolbar(b: &B) {
         let shown: Vec<String> = order.into_iter().filter(|k| k == "address" || tb[k.as_str()].as_bool().unwrap_or(k == "home")).collect();
         let prof = br.prof_name.clone();
         let key = format!("{}|{}", shown.join(","), prof);
-        if key == br.tool_key {
-            return;
-        }
-        (br.ui.clone(), shown, key, prof)
+        br.wins.iter().find(|w| w.id == wid).filter(|w| w.tool_key != key).map(|w| (w.ui.clone(), shown, key, prof))
+    }) else {
+        return;
     };
-    b.borrow_mut().tool_key = key;
+    if let Some(w) = b.borrow_mut().wins.iter_mut().find(|w| w.id == wid) {
+        w.tool_key = key;
+    }
     while let Some(c) = ui.toolbar.first_child() {
         ui.toolbar.remove(&c);
     }
@@ -977,6 +1183,18 @@ fn make_tab_widget(b: &B, id: u32) -> TabW {
             src.set_icon(Some(&p), 20, 16);
         });
     }
+    {
+        // dropped where nothing takes it (outside every window, or on a page): the tab gets its own window
+        let b = b.clone();
+        ds.connect_drag_cancel(move |_, _, reason| {
+            if reason == gdk::DragCancelReason::NoTarget {
+                let b = b.clone();
+                glib::idle_add_local_once(move || move_to_window(&b, id, None, None));
+                return true;
+            }
+            false
+        });
+    }
     root.add_controller(ds);
     let dt = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
     {
@@ -984,7 +1202,9 @@ fn make_tab_widget(b: &B, id: u32) -> TabW {
         dt.connect_drop(move |t, v, x, _| {
             let Ok(from) = v.get::<u32>() else { return false };
             let after = t.widget().is_some_and(|w| x > w.width() as f64 / 2.0);
-            move_tab(&b, from, id, after);
+            let dst = tab_win(&b.borrow(), id);
+            let b = b.clone();
+            glib::idle_add_local_once(move || move_to_window(&b, from, dst, Some((id, after))));
             true
         });
     }
@@ -1008,16 +1228,42 @@ fn move_tab(b: &B, from: u32, to: u32, after: bool) {
 }
 
 fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> WebView {
-    new_tab_full(b, url, private, background, None)
+    open_tab(b, NewTab { url, private, background, ..Default::default() })
 }
 
-fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, related: Option<&WebView>) -> WebView {
-    let (id, ctx, ns, hook, root, ui, target) = {
+#[derive(Default)]
+struct NewTab<'a> {
+    url: Option<&'a str>,
+    private: bool,
+    background: bool,
+    /// opened by a page (window.open / target=_blank): shares its web process
+    related: Option<&'a WebView>,
+    /// window to open in (default: the focused one)
+    win: Option<u32>,
+    opener: Option<u32>,
+    /// restore without loading until the tab is first shown
+    lazy: bool,
+    title: Option<String>,
+    /// always append (session restore)
+    at_end: bool,
+}
+
+fn open_tab(b: &B, o: NewTab) -> WebView {
+    let NewTab { url, background, related, opener, lazy, title, at_end, .. } = o;
+    let Some((id, ctx, ns, hook, root, ui, target, wid, private)) = ({
         let mut br = b.borrow_mut();
-        let id = br.next;
-        br.next += 1;
-        let target = url.map(|u| u.to_string()).unwrap_or_else(|| new_tab_url(&br));
-        (id, br.ctx.clone(), if private { br.pns.clone() } else { br.ns.clone() }, br.hook.clone(), br.root.clone(), br.ui.clone(), target)
+        let wid = o.win.unwrap_or(br.cur);
+        let win_private = br.wins.iter().find(|w| w.id == wid).map(|w| w.private);
+        win_private.map(|wp| {
+            let private = o.private || wp;
+            let id = br.next;
+            br.next += 1;
+            let target = url.map(|u| u.to_string()).unwrap_or_else(|| new_tab_url(&br));
+            let ui = win_ui(&br, wid).unwrap();
+            (id, br.ctx.clone(), if private { br.pns.clone() } else { br.ns.clone() }, br.hook.clone(), br.root.clone(), ui, target, wid, private)
+        })
+    }) else {
+        return WebView::new();
     };
     let view = match related {
         // pages opened by window.open / target=_blank must share the opener's web process
@@ -1067,7 +1313,13 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
     }
     {
         let b = b.clone();
-        view.connect_is_playing_audio_notify(move |_| push(&b));
+        view.connect_is_playing_audio_notify(move |v| {
+            let background = !b.borrow().wins.iter().any(|w| w.active == id);
+            if background && v.is_playing_audio() && s_bool(&b.borrow().settings, "tabs.pauseBackgroundVideo", false) {
+                v.run_js(PAUSE_VIDEO_JS);
+            }
+            push(&b);
+        });
     }
     {
         let b = b.clone();
@@ -1085,6 +1337,7 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
                 LoadEvent::Committed => {
                     let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
                     with_tab(&b, id, |t| t.url = u.clone());
+                    apply_zoom(&b, v, &u);
                     let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
                     if is_web(&u) && !private {
                         b.borrow_mut().history.push(json!({"url": u, "title": "", "time": now_ms()}));
@@ -1115,8 +1368,8 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
     {
         let b = b.clone();
         view.connect_create(move |v, _| {
-            let p = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
-            let nv = new_tab_full(&b, None, p, false, Some(v));
+            let (p, w) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.private, t.win)).unwrap_or((false, 0));
+            let nv = open_tab(&b, NewTab { private: p, related: Some(v), win: Some(w), opener: Some(id), ..Default::default() });
             Some(nv.upcast::<gtk::Widget>())
         });
     }
@@ -1126,50 +1379,70 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
     }
     {
         let b = b.clone();
+        view.connect_decide_policy(move |_, d, kind| {
+            if kind != webkit6::PolicyDecisionType::NavigationAction && kind != webkit6::PolicyDecisionType::NewWindowAction {
+                return false;
+            }
+            let Some(nd) = d.downcast_ref::<webkit6::NavigationPolicyDecision>() else { return false };
+            let uri = nd.navigation_action().and_then(|mut a| a.request()).and_then(|r| r.uri()).map(|s| s.to_string()).unwrap_or_default();
+            let scheme = uri.split(':').next().unwrap_or("").to_lowercase();
+            if uri.is_empty() || INTERNAL_SCHEMES.contains(&scheme.as_str()) {
+                return false;
+            }
+            d.ignore();
+            external_link(&b, &uri);
+            true
+        });
+    }
+    {
+        let b = b.clone();
         view.connect_enter_fullscreen(move |_| {
-            let ui = b.borrow().ui.clone();
-            ui.toolbar.set_visible(false);
-            ui.win.fullscreen();
+            if let Some(ui) = tab_ui(&b, id) {
+                ui.toolbar.set_visible(false);
+                ui.win.fullscreen();
+            }
             false
         });
     }
     {
         let b = b.clone();
         view.connect_leave_fullscreen(move |_| {
-            let ui = b.borrow().ui.clone();
-            ui.toolbar.set_visible(true);
-            ui.win.unfullscreen();
+            if let Some(ui) = tab_ui(&b, id) {
+                ui.toolbar.set_visible(true);
+                ui.win.unfullscreen();
+            }
             false
         });
     }
     if let Some(fc) = view.find_controller() {
         let b1 = b.clone();
         fc.connect_counted_matches(move |_, n| {
-            let ui = b1.borrow().ui.clone();
+            let Some(ui) = tab_ui(&b1, id) else { return };
             ui.find_count.set_text(&if n == 1 { "1 match".to_string() } else { format!("{n} matches") });
         });
         let b2 = b.clone();
         fc.connect_failed_to_find_text(move |_| {
-            let ui = b2.borrow().ui.clone();
+            let Some(ui) = tab_ui(&b2, id) else { return };
             ui.find_count.set_text("No matches");
         });
     }
 
     let w = make_tab_widget(b, id);
     ui.stack.add_named(&view, Some(&id.to_string()));
+    let lazy = lazy && related.is_none();
     b.borrow_mut().tabs.push(Tab {
-        id, view: view.clone(), title: String::new(), url: target.clone(), loading: false, progress: 0.0, pinned: false, private, muted: false,
-        hover: String::new(), custom: None, group: None, readable: false, reader_on: false, w,
+        id, view: view.clone(), title: title.unwrap_or_default(), url: target.clone(), loading: false, progress: 0.0, pinned: false, private, muted: false,
+        hover: String::new(), custom: None, group: None, readable: false, reader_on: false, win: wid, opener, pending: if lazy { Some(target.clone()) } else { None }, w,
     });
-    // a new tab opens next to the one it came from
-    if related.is_some() || url.is_some() {
-        let act = b.borrow().active;
-        let pos = b.borrow().tabs.iter().position(|t| t.id == act);
-        if let Some(p) = pos {
-            let mut br = b.borrow_mut();
+    // where it goes: after the tab it came from for links (and with tabs.newTabPosition = afterCurrent), else at the end
+    if !at_end {
+        let mut br = b.borrow_mut();
+        let after_current = s_str(&br.settings, "tabs.newTabPosition") == "afterCurrent";
+        let anchor = opener.or(if after_current { br.wins.iter().find(|w| w.id == wid).map(|w| w.active) } else { None });
+        if let Some(p) = anchor.and_then(|a| br.tabs.iter().position(|t| t.id == a)) {
             let t = br.tabs.pop().unwrap();
             let mut at = p + 1;
-            while at < br.tabs.len() && br.tabs[at].pinned {
+            while at < br.tabs.len() && br.tabs[at].pinned && br.tabs[at].win == wid {
                 at += 1;
             }
             let n = br.tabs.len();
@@ -1179,10 +1452,12 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
     if !background {
         switch_tab(b, id);
     }
-    if related.is_none() {
+    if related.is_none() && !lazy {
         view.load_uri(&target);
     }
-    if target.starts_with("my://start") && !background {
+    // a new blank tab puts the cursor in the address bar (tabs.newTabFocus = address)
+    let focus_addr = s_str(&b.borrow().settings, "tabs.newTabFocus") != "page";
+    if target.starts_with("my://start") && !background && focus_addr {
         let u = ui.url.clone();
         glib::idle_add_local_once(move || {
             u.grab_focus();
@@ -1192,22 +1467,41 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
     view
 }
 
+const PAUSE_VIDEO_JS: &str = "(()=>{document.querySelectorAll('video').forEach(v=>{if(!v.paused&&!v.ended){v.__mbPaused=true;v.pause();}});})()";
+const RESUME_VIDEO_JS: &str = "(()=>{document.querySelectorAll('video').forEach(v=>{if(v.__mbPaused){v.__mbPaused=false;v.play().catch(()=>{});}});})()";
+
 fn switch_tab(b: &B, id: u32) {
-    let (ui, ok) = {
-        let br = b.borrow();
-        (br.ui.clone(), br.tabs.iter().any(|t| t.id == id))
-    };
-    if !ok {
+    let Some((wid, ui, prev, pending, is_cur)) = ({
+        let mut br = b.borrow_mut();
+        let found = br.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.win, t.pending.take()));
+        found.and_then(|(wid, pending)| {
+            let prev = br.wins.iter().find(|w| w.id == wid).map(|w| w.active).unwrap_or(0);
+            win_ui(&br, wid).map(|ui| (wid, ui, prev, pending, br.cur == wid))
+        })
+    }) else {
         return;
-    }
-    b.borrow_mut().active = id;
+    };
     {
         let mut br = b.borrow_mut();
-        br.url_dirty = false;
+        set_win_active(&mut br, wid, id);
+        if is_cur {
+            br.url_dirty = false;
+        }
+    }
+    if prev != id && s_bool(&b.borrow().settings, "tabs.pauseBackgroundVideo", false) {
+        if let Some(v) = tab_view(b, prev) {
+            v.run_js(PAUSE_VIDEO_JS);
+        }
+        if let Some(v) = tab_view(b, id) {
+            v.run_js(RESUME_VIDEO_JS);
+        }
+    }
+    if let (Some(u), Some(v)) = (pending, tab_view(b, id)) {
+        v.load_uri(&u);
     }
     ui.stack.set_visible_child_name(&id.to_string());
     ui.sug_pop.popdown();
-    if ui.find_rev.reveals_child() {
+    if is_cur && ui.find_rev.reveals_child() {
         close_find(b, false);
     }
     if let Some(v) = tab_view(b, id) {
@@ -1222,9 +1516,9 @@ fn scroll_to_tab(b: &B, id: u32) {
     glib::idle_add_local_once(move || {
         let (ui, w) = {
             let br = b.borrow();
-            (br.ui.clone(), br.tabs.iter().find(|t| t.id == id).map(|t| t.w.root.clone()))
+            (tab_win(&br, id).and_then(|w| win_ui(&br, w)), br.tabs.iter().find(|t| t.id == id).map(|t| t.w.root.clone()))
         };
-        let Some(w) = w else { return };
+        let (Some(ui), Some(w)) = (ui, w) else { return };
         let adj = ui.strip_scroll.hadjustment();
         if let Some(p) = w.compute_point(&ui.strip, &gtk::graphene::Point::new(0.0, 0.0)) {
             let (x, ww) = (p.x() as f64, w.width() as f64);
@@ -1238,36 +1532,67 @@ fn scroll_to_tab(b: &B, id: u32) {
 }
 
 fn close_tab(b: &B, id: u32) {
-    // closing the last tab leaves a fresh speed dial instead of closing the browser
-    let last = {
+    let Some(wid) = tab_win(&b.borrow(), id) else { return };
+    let (alone, windows) = {
         let br = b.borrow();
-        br.tabs.len() == 1 && br.tabs[0].id == id
+        (br.tabs.iter().filter(|t| t.win == wid).count() == 1, br.wins.len())
     };
-    if last {
-        new_tab(b, None, false, false);
+    if alone {
+        if windows > 1 {
+            // the last tab of one of several windows closes that window
+            if let Some(ui) = tab_ui(b, id) {
+                ui.win.close();
+            }
+            return;
+        }
+        // the last tab of the last window leaves a fresh speed dial instead of closing the browser
+        open_tab(b, NewTab { win: Some(wid), ..Default::default() });
     }
-    let (ui, view, next, empty) = {
+    let (ui, view, next) = {
         let mut br = b.borrow_mut();
         let Some(pos) = br.tabs.iter().position(|t| t.id == id) else { return };
+        let siblings: Vec<u32> = br.tabs.iter().filter(|t| t.win == wid).map(|t| t.id).collect();
         let t = br.tabs.remove(pos);
         if is_web(&t.url) && !t.private {
             br.closed.push(t.url.clone());
         }
-        let next = if br.active == id { br.tabs.get(pos.min(br.tabs.len().saturating_sub(1))).map(|t| t.id) } else { None };
-        (br.ui.clone(), t.view.clone(), next, br.tabs.is_empty())
+        let was_active = br.wins.iter().any(|w| w.id == wid && w.active == id);
+        // back to the tab it was opened from, else the neighbour on the right (left at the end)
+        let next = if was_active {
+            let i = siblings.iter().position(|x| *x == id).unwrap_or(0);
+            t.opener.filter(|o| siblings.contains(o)).or_else(|| siblings.get(i + 1).copied()).or_else(|| if i > 0 { siblings.get(i - 1).copied() } else { None })
+        } else {
+            None
+        };
+        (win_ui(&br, wid), t.view.clone(), next)
     };
-    if empty {
-        save_all(&b.borrow());
-        quit();
-        return;
-    }
     if let Some(n) = next {
         switch_tab(b, n);
     }
-    ui.stack.remove(&view);
+    if let Some(ui) = ui {
+        ui.stack.remove(&view);
+    }
     view.try_close();
     push(b);
     schedule_save(b);
+}
+
+/// Back, or for a tab opened from a link with nowhere to go back to: close it and return to its opener.
+fn go_back(b: &B) {
+    let Some((v, opener, id)) = ({
+        let br = b.borrow();
+        br.tabs.iter().find(|t| t.id == br.active).map(|t| (t.view.clone(), t.opener, t.id))
+    }) else {
+        return;
+    };
+    if v.can_go_back() {
+        v.go_back();
+    } else if let Some(o) = opener {
+        if b.borrow().tabs.iter().any(|t| t.id == o) {
+            close_tab(b, id);
+            switch_tab(b, o);
+        }
+    }
 }
 
 fn go(b: &B, text: &str) {
@@ -1289,22 +1614,52 @@ fn reopen_closed(b: &B) {
 fn cycle(b: &B, dir: i32) {
     let target = {
         let br = b.borrow();
-        let n = br.tabs.len() as i32;
+        let ids: Vec<u32> = br.tabs.iter().filter(|t| t.win == br.cur).map(|t| t.id).collect();
+        let n = ids.len() as i32;
         if n < 2 {
             return;
         }
-        let i = br.tabs.iter().position(|t| t.id == br.active).unwrap_or(0) as i32;
-        br.tabs[((i + dir + n) % n) as usize].id
+        let i = ids.iter().position(|t| *t == br.active).unwrap_or(0) as i32;
+        ids[((i + dir + n) % n) as usize]
     };
     switch_tab(b, target);
 }
 
-fn zoom(b: &B, dir: i32) {
-    if let Some(v) = active_view(b) {
-        let z = if dir == 0 { 1.0 } else { (v.zoom_level() + 0.1 * dir as f64).clamp(0.3, 3.0) };
+fn default_zoom(br: &Br) -> f64 {
+    br.settings["pages"]["defaultZoom"].as_f64().unwrap_or(100.0).clamp(25.0, 500.0) / 100.0
+}
+
+/// Each site keeps its own zoom (pages.defaultZoom for the rest).
+fn apply_zoom(b: &B, v: &WebView, url: &str) {
+    let z = {
+        let br = b.borrow();
+        br.zooms.get(&host_of(url)).copied().unwrap_or_else(|| default_zoom(&br))
+    };
+    if (v.zoom_level() - z).abs() > 0.001 {
         v.set_zoom_level(z);
-        push(b);
     }
+}
+
+fn zoom(b: &B, dir: i32) {
+    let Some((v, url)) = ({
+        let br = b.borrow();
+        br.tabs.iter().find(|t| t.id == br.active).map(|t| (t.view.clone(), t.url.clone()))
+    }) else {
+        return;
+    };
+    let host = host_of(&url);
+    let z = if dir == 0 {
+        b.borrow_mut().zooms.remove(&host);
+        default_zoom(&b.borrow())
+    } else {
+        let z = ((v.zoom_level() + 0.1 * dir as f64) * 100.0).round() / 100.0;
+        let z = z.clamp(0.25, 5.0);
+        b.borrow_mut().zooms.insert(host, z);
+        z
+    };
+    v.set_zoom_level(z);
+    schedule_save(b);
+    push(b);
 }
 
 fn mute_tab(b: &B, id: u32) {
@@ -1377,7 +1732,10 @@ fn popup_menu(parent: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, items: Vec
 
 fn open_page(b: &B, url: &str) {
     // reuse a tab that already shows this page
-    let found = b.borrow().tabs.iter().find(|t| t.url.starts_with(url)).map(|t| t.id);
+    let found = {
+        let br = b.borrow();
+        br.tabs.iter().find(|t| t.win == br.cur && t.url.starts_with(url)).map(|t| t.id)
+    };
     match found {
         Some(id) => switch_tab(b, id),
         None => {
@@ -1394,7 +1752,9 @@ fn main_menu(b: &B) {
     let c = || b.clone();
     let items = vec![
         { let b = c(); item("New tab\tCtrl+T", move || { new_tab(&b, None, false, false); }) },
-        { let b = c(); item("New private tab\tCtrl+Shift+N", move || { new_tab(&b, None, true, false); }) },
+        { let b = c(); item("New window\tCtrl+N", move || open_window(&b, false)) },
+        { let b = c(); item("New private window\tCtrl+Shift+N", move || open_window(&b, true)) },
+        { let b = c(); item("New private tab", move || { new_tab(&b, None, true, false); }) },
         { let b = c(); item("Reopen closed tab\tCtrl+Shift+T", move || reopen_closed(&b)) },
         item("-", || {}),
         { let b = c(); item("Bookmarks", move || open_page(&b, "my://bookmarks")) },
@@ -1407,6 +1767,9 @@ fn main_menu(b: &B) {
         { let b = c(); item("Zoom out\tCtrl+-", move || zoom(&b, -1)) },
         { let b = c(); item(&format!("Reset zoom ({zoom_pct}%)\tCtrl+0"), move || zoom(&b, 0)) },
         { let b = c(); item("Print…\tCtrl+P", move || print(&b)) },
+        { let b = c(); item("Capture page screenshot\tCtrl+Shift+S", move || screenshot(&b)) },
+        { let b = c(); item("Full screen\tF11", move || toggle_fullscreen(&b)) },
+        { let b = c(); item("View page source\tCtrl+U", move || view_source(&b)) },
         { let b = c(); item("Developer tools\tF12", move || dev_tools(&b)) },
         item("-", || {}),
         { let b = c(); item("Profiles", move || open_page(&b, "my://profiles")) },
@@ -1418,26 +1781,58 @@ fn main_menu(b: &B) {
 }
 
 fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
-    let Some((root, pinned, muted, url)) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.w.root.clone(), t.pinned, t.muted, t.url.clone())) else { return };
+    let Some((root, pinned, muted, url, custom, wid)) =
+        b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.w.root.clone(), t.pinned, t.muted, t.url.clone(), t.custom.is_some(), t.win))
+    else {
+        return;
+    };
+    // other windows, named after their active tab
+    let others: Vec<(u32, String)> = {
+        let br = b.borrow();
+        br.wins
+            .iter()
+            .filter(|w| w.id != wid)
+            .map(|w| (w.id, br.tabs.iter().find(|t| t.id == w.active).map(|t| t.custom.clone().unwrap_or_else(|| t.title.clone())).unwrap_or_default()))
+            .collect()
+    };
     let c = || b.clone();
-    let items = vec![
+    let mut items = vec![
         { let b = c(); item("New tab", move || { new_tab(&b, None, false, false); }) },
         { let b = c(); item("Reload", move || { if let Some(v) = tab_view(&b, id) { v.reload(); } }) },
         { let b = c(); let u = url.clone(); item("Duplicate", move || { new_tab(&b, Some(&u), false, false); }) },
         { let b = c(); item(if pinned { "Unpin tab" } else { "Pin tab" }, move || pin_tab(&b, id)) },
         { let b = c(); item(if muted { "Unmute tab" } else { "Mute tab" }, move || mute_tab(&b, id)) },
         { let b = c(); item("Rename tab…", move || rename_tab(&b, id)) },
-        item("-", || {}),
-        { let b = c(); item("Close tabs to the right", move || {
-            let ids: Vec<u32> = { let br = b.borrow(); let p = br.tabs.iter().position(|t| t.id == id).unwrap_or(0); br.tabs.iter().skip(p + 1).filter(|t| !t.pinned).map(|t| t.id).collect() };
-            for i in ids { close_tab(&b, i); }
-        }) },
-        { let b = c(); item("Close other tabs", move || {
-            let ids: Vec<u32> = b.borrow().tabs.iter().filter(|t| t.id != id && !t.pinned).map(|t| t.id).collect();
-            for i in ids { close_tab(&b, i); }
-        }) },
-        { let b = c(); item("Close tab", move || close_tab(&b, id)) },
     ];
+    if custom {
+        let b = c();
+        items.push(item("Reset tab name", move || {
+            with_tab(&b, id, |t| t.custom = None);
+            push(&b);
+            schedule_save(&b);
+        }));
+    }
+    items.push(item("-", || {}));
+    {
+        let b = c();
+        items.push(item("Move to new window", move || move_to_window(&b, id, None, None)));
+    }
+    for (w, title) in others {
+        let b = c();
+        let short: String = title.chars().take(40).collect();
+        items.push(item(&format!("Move to window: {}", if short.is_empty() { "New Tab".into() } else { short }), move || move_to_window(&b, id, Some(w), None)));
+    }
+    items.push(item("-", || {}));
+    items.push({ let b = c(); item("Close tabs to the right", move || {
+        let ids: Vec<u32> = { let br = b.borrow(); let mine: Vec<&Tab> = br.tabs.iter().filter(|t| t.win == wid).collect(); let p = mine.iter().position(|t| t.id == id).unwrap_or(0); mine.iter().skip(p + 1).filter(|t| !t.pinned).map(|t| t.id).collect() };
+        for i in ids { close_tab(&b, i); }
+    }) });
+    items.push({ let b = c(); item("Close other tabs", move || {
+        let ids: Vec<u32> = b.borrow().tabs.iter().filter(|t| t.win == wid && t.id != id && !t.pinned).map(|t| t.id).collect();
+        for i in ids { close_tab(&b, i); }
+    }) });
+    items.push({ let b = c(); item("Reopen closed tab", move || reopen_closed(&b)) });
+    items.push({ let b = c(); item("Close tab", move || close_tab(&b, id)) });
     popup_menu(&root, Some((x, y)), items);
 }
 
@@ -1447,13 +1842,122 @@ fn pin_tab(b: &B, id: u32) {
         let Some(pos) = br.tabs.iter().position(|t| t.id == id) else { return };
         let mut t = br.tabs.remove(pos);
         t.pinned = !t.pinned;
-        // pinned tabs sit together at the start
-        let at = br.tabs.iter().position(|x| !x.pinned).unwrap_or(br.tabs.len());
+        // pinned tabs sit together at the start of their window
+        let wid = t.win;
+        let at = br.tabs.iter().position(|x| x.win == wid && !x.pinned).unwrap_or(br.tabs.len());
         br.tabs.insert(at, t);
     }
     push(b);
     schedule_save(b);
 }
+
+fn open_window(b: &B, private: bool) {
+    let wid = new_window(b, private);
+    open_tab(b, NewTab { win: Some(wid), private, ..Default::default() });
+}
+
+fn toggle_fullscreen(b: &B) {
+    let ui = b.borrow().ui.clone();
+    if ui.win.is_fullscreen() {
+        ui.win.unfullscreen();
+    } else {
+        ui.win.fullscreen();
+    }
+}
+
+/// A short message in the bar under the toolbar.
+fn toast(b: &B, text: &str) {
+    let ui = b.borrow().ui.clone();
+    ui.upd_label.set_text(text);
+    ui.upd_go.set_visible(false);
+    ui.upd_rev.set_reveal_child(true);
+    let r = ui.upd_rev.clone();
+    let t = text.to_string();
+    let l = ui.upd_label.clone();
+    glib::timeout_add_local_once(Duration::from_secs(5), move || {
+        if l.text() == t {
+            r.set_reveal_child(false);
+        }
+    });
+}
+
+/// Save the visible part of the page as a PNG in the downloads folder.
+fn screenshot(b: &B) {
+    let Some(v) = active_view(b) else { return };
+    let url = v.uri().map(|s| s.to_string()).unwrap_or_default();
+    let b = b.clone();
+    v.snapshot(webkit6::SnapshotRegion::Visible, webkit6::SnapshotOptions::NONE, None::<&gio::Cancellable>, move |r| {
+        let Ok(tex) = r else {
+            toast(&b, "Couldn't capture the page.");
+            return;
+        };
+        let dir = PathBuf::from(downloads_dir());
+        let _ = std::fs::create_dir_all(&dir);
+        let name = format!("screenshot-{}.png", now_ms());
+        let path = dir.join(&name);
+        if tex.save_to_png(&path).is_err() {
+            toast(&b, "Couldn't save the screenshot.");
+            return;
+        }
+        let id = {
+            let mut br = b.borrow_mut();
+            br.dl_next += 1;
+            br.dl_next
+        };
+        b.borrow_mut().downloads.push(json!({"id": id, "name": name, "url": url, "total": 0, "received": 0, "state": "completed", "path": path.to_string_lossy(), "started": now_ms()}));
+        toast(&b, &format!("Screenshot saved to {}", path.display()));
+        push(&b);
+    });
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Show the page's HTML in a new tab.
+fn view_source(b: &B) {
+    let Some(v) = active_view(b) else { return };
+    let url = v.uri().map(|s| s.to_string()).unwrap_or_default();
+    let Some(res) = v.main_resource() else { return };
+    let b = b.clone();
+    res.data(None::<&gio::Cancellable>, move |r| {
+        let Ok(bytes) = r else { return };
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let html = format!(
+            "<!doctype html><meta charset=utf-8><title>Source of {u}</title><style>body{{margin:0;background:#1b1e24;color:#d8dee9}}pre{{margin:0;padding:14px 18px;font:13px/1.45 monospace;white-space:pre-wrap;word-break:break-all}}</style><pre>{src}</pre>",
+            u = html_escape(&url),
+            src = html_escape(&text)
+        );
+        let nv = open_tab(&b, NewTab { url: Some("about:blank"), ..Default::default() });
+        nv.load_html(&html, None);
+        let id = b.borrow().tabs.iter().find(|t| t.view == nv).map(|t| t.id);
+        if let Some(id) = id {
+            with_tab(&b, id, |t| t.custom = Some(format!("Source: {}", host_of(&url))));
+        }
+        push(&b);
+    });
+}
+
+/// Links to other programs (mailto:, magnet:, steam: ...) ask first, then open in the desktop's handler.
+fn external_link(b: &B, uri: &str) {
+    let win = b.borrow().ui.win.clone();
+    let scheme = uri.split(':').next().unwrap_or("").to_string();
+    let d = gtk::AlertDialog::builder()
+        .message(format!("Open this {scheme}: link in another app?"))
+        .detail(uri.chars().take(200).collect::<String>())
+        .buttons(["Cancel", "Open"])
+        .cancel_button(0)
+        .default_button(1)
+        .build();
+    let uri = uri.to_string();
+    d.choose(Some(&win), None::<&gio::Cancellable>, move |r| {
+        if r == Ok(1) {
+            let _ = std::process::Command::new("xdg-open").arg(&uri).spawn();
+        }
+    });
+}
+
+const INTERNAL_SCHEMES: &[&str] = &["http", "https", "my", "about", "data", "blob", "file", "javascript", "ws", "wss"];
 
 fn rename_tab(b: &B, id: u32) {
     let Some((root, cur)) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.w.root.clone(), t.custom.clone().unwrap_or_else(|| t.title.clone()))) else { return };
@@ -1653,7 +2157,7 @@ fn suggest_nav(b: &B, dir: i64) -> bool {
     } else {
         ui.sug_list.unselect_all();
     }
-    set_url_text(b, &fill);
+    set_url_text(b, &ui, &fill);
     ui.url.set_position(-1);
     true
 }
@@ -2229,14 +2733,10 @@ fn build_ui(root: &std::path::Path) -> Ui {
     column.append(&over);
     win.set_child(Some(&column));
 
-    let css = gtk::CssProvider::new();
-    if let Some(d) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
 
     Ui {
         win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, stack, progress, hover, sug_pop, sug_list,
-        find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new, css,
+        find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
 }
@@ -2256,12 +2756,56 @@ fn named_button(root: &gtk::Widget, name: &str) -> Option<gtk::Button> {
     None
 }
 
-fn wire_ui(b: &B) {
-    let ui = b.borrow().ui.clone();
+fn wire_ui(b: &B, wid: u32) {
+    let Some(ui) = win_ui(&b.borrow(), wid) else { return };
     let c = || b.clone();
 
+    // whichever window is used becomes the one menus, shortcuts and new tabs go to
+    {
+        let b = c();
+        ui.win.connect_is_active_notify(move |w| {
+            if w.is_active() {
+                set_cur(&b, wid);
+            }
+        });
+    }
+    {
+        let press = gtk::GestureClick::new();
+        press.set_button(0);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let b = c();
+        press.connect_pressed(move |_, _, _, _| set_cur(&b, wid));
+        ui.win.add_controller(press);
+    }
+    // the mouse wheel over the tab strip scrolls the tabs (tabs.wheelScrolls)
+    {
+        let sc = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        let b = c();
+        let adj = ui.strip_scroll.hadjustment();
+        sc.connect_scroll(move |_, dx, dy| {
+            if !s_bool(&b.borrow().settings, "tabs.wheelScrolls", true) {
+                return glib::Propagation::Proceed;
+            }
+            adj.set_value(adj.value() + (dx + dy) * 48.0);
+            glib::Propagation::Stop
+        });
+        ui.strip_scroll.add_controller(sc);
+    }
+    // a tab dropped on this window's title bar (not on a tab) moves to the end of this window
+    if let Some(bar) = ui.win.titlebar() {
+        let dt = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
+        let b = c();
+        dt.connect_drop(move |_, v, _, _| {
+            let Ok(from) = v.get::<u32>() else { return false };
+            let b = b.clone();
+            glib::idle_add_local_once(move || move_to_window(&b, from, Some(wid), None));
+            true
+        });
+        bar.add_controller(dt);
+    }
+
     { let b = c(); ui.plus.connect_clicked(move |_| { new_tab(&b, None, false, false); }); }
-    { let b = c(); ui.back.connect_clicked(move |_| { if let Some(v) = active_view(&b) { v.go_back(); } }); }
+    { let b = c(); ui.back.connect_clicked(move |_| go_back(&b)); }
     { let b = c(); ui.fwd.connect_clicked(move |_| { if let Some(v) = active_view(&b) { v.go_forward(); } }); }
     {
         let b = c();
@@ -2355,7 +2899,8 @@ fn wire_ui(b: &B) {
                     if ui.sug_pop.is_visible() {
                         ui.sug_pop.popdown();
                         let typed = b.borrow().typed.clone();
-                        set_url_text(&b, &typed);
+                        let ui = b.borrow().ui.clone();
+                        set_url_text(&b, &ui, &typed);
                     } else {
                         b.borrow_mut().url_dirty = false;
                         if let Some(v) = active_view(&b) {
@@ -2374,7 +2919,8 @@ fn wire_ui(b: &B) {
                         b.borrow_mut().history.retain(|h| h["url"].as_str() != Some(&u));
                         schedule_save(&b);
                         let typed = b.borrow().typed.clone();
-                        set_url_text(&b, &typed);
+                        let ui = b.borrow().ui.clone();
+                        set_url_text(&b, &ui, &typed);
                         update_suggestions(&b);
                         return stop;
                     }
@@ -2454,28 +3000,39 @@ fn wire_ui(b: &B) {
     { let b = c(); ui.win.connect_default_width_notify(move |_| push(&b)); }
     {
         let b = c();
-        ui.win.connect_maximized_notify(move |w| {
-            let ui = b.borrow().ui.clone();
+        let ui = ui.clone();
+        ui.clone().win.connect_maximized_notify(move |w| {
             icons::set(&ui.maxi, if w.is_maximized() { "win-restore" } else { "win-max" });
             ui.maxi.set_tooltip_text(Some(if w.is_maximized() { "Restore" } else { "Maximise" }));
             push(&b);
         });
     }
-    { let b = c(); ui.win.connect_fullscreened_notify(move |w| { let ui = b.borrow().ui.clone(); if !w.is_fullscreen() { ui.toolbar.set_visible(true); } push(&b); }); }
+    {
+        let b = c();
+        let ui = ui.clone();
+        ui.clone().win.connect_fullscreened_notify(move |w| {
+            if !w.is_fullscreen() {
+                ui.toolbar.set_visible(true);
+            }
+            push(&b);
+        });
+    }
 
     // keyboard shortcuts for the whole window
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let b = c();
-        keys.connect_key_pressed(move |_, key, _, st| shortcut(&b, key, st));
+        keys.connect_key_pressed(move |_, key, _, st| {
+            set_cur(&b, wid);
+            shortcut(&b, key, st)
+        });
     }
     ui.win.add_controller(keys);
     {
         let b = c();
         ui.win.connect_close_request(move |_| {
-            save_all(&b.borrow());
-            quit();
+            window_closed(&b, wid);
             glib::Propagation::Proceed
         });
     }
@@ -2498,7 +3055,7 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
         return stop;
     }
     if alt && !ctrl && key == gdk::Key::Left {
-        if let Some(v) = active_view(b) { v.go_back(); }
+        go_back(b);
         return stop;
     }
     if alt && !ctrl && key == gdk::Key::Right {
@@ -2513,7 +3070,7 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
     match key {
         gdk::Key::F5 => { if let Some(v) = active_view(b) { v.reload(); } return stop; }
         gdk::Key::F6 => { focus_url(b); return stop; }
-        gdk::Key::F11 => { if ui.win.is_fullscreen() { ui.win.unfullscreen(); } else { ui.win.fullscreen(); } return stop; }
+        gdk::Key::F11 => { toggle_fullscreen(b); return stop; }
         gdk::Key::F12 => { dev_tools(b); return stop; }
         _ => {}
     }
@@ -2530,7 +3087,10 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
     match (ch, shift, alt) {
         (Some('t'), false, _) => { new_tab(b, None, false, false); }
         (Some('t'), true, _) => reopen_closed(b),
-        (Some('n'), true, _) => { new_tab(b, None, true, false); }
+        (Some('n'), false, _) => open_window(b, false),
+        (Some('n'), true, _) => open_window(b, true),
+        (Some('s'), true, _) => screenshot(b),
+        (Some('u'), false, _) => view_source(b),
         (Some('w'), _, _) => { let id = b.borrow().active; close_tab(b, id); }
         (Some('l'), _, _) | (Some('k'), _, _) => focus_url(b),
         (Some('r'), false, true) => extra::toggle_reader(b),
@@ -2549,8 +3109,9 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
         (Some(c), false, false) if ('1'..='9').contains(&c) => {
             let id = {
                 let br = b.borrow();
+                let mine: Vec<u32> = br.tabs.iter().filter(|t| t.win == br.cur).map(|t| t.id).collect();
                 let i = c as usize - '1' as usize;
-                if c == '9' { br.tabs.last().map(|t| t.id) } else { br.tabs.get(i).map(|t| t.id) }
+                if c == '9' { mine.last().copied() } else { mine.get(i).copied() }
             };
             if let Some(id) = id { switch_tab(b, id); }
         }
@@ -2595,11 +3156,24 @@ fn main() {
     let bookmarks: Vec<Value> = read_json(&data.join("bookmarks.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
     let history: Vec<Value> = read_json(&data.join("history.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
 
+    let css = gtk::CssProvider::new();
+    if let Some(d) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    let zooms: std::collections::HashMap<String, f64> = read_json(&data.join("zoom.json"))
+        .and_then(|v| v.as_object().map(|m| m.iter().filter_map(|(k, v)| v.as_f64().map(|z| (k.clone(), z))).collect()))
+        .unwrap_or_default();
     let ui = Rc::new(build_ui(&root));
     let br = Br {
-        ui: ui.clone(), ctx, ns: ns.clone(), pns: pns.clone(), tabs: vec![], active: 0, next: 1, settings, bookmarks, history, downloads: vec![], closed: vec![], themes,
+        ui: ui.clone(),
+        wins: vec![Win { id: 1, ui: ui.clone(), active: 0, strip_order: vec![], tool_key: String::new(), private: false }],
+        cur: 1,
+        next_win: 2,
+        css,
+        zooms,
+        ctx, ns: ns.clone(), pns: pns.clone(), tabs: vec![], active: 0, next: 1, settings, bookmarks, history, downloads: vec![], closed: vec![], themes,
         root, data: data.clone(), suggest: vec![], sel: -1, typed: String::new(), url_focus: false, url_dirty: false, url_guard: false, push_pending: false,
-        save_pending: false, dl_next: 0, hook: hook.clone(), strip_order: vec![], css_key: String::new(), tool_key: String::new(),
+        save_pending: false, dl_next: 0, hook: hook.clone(), css_key: String::new(),
         prof_name: extra::profile_info(&profile)["name"].as_str().unwrap_or("Default").to_string(), upd: update::Upd::default(), x: Ext::default(),
     };
     let b: B = Rc::new(RefCell::new(br));
@@ -2609,9 +3183,9 @@ fn main() {
         br.x.defaults = serde_json::from_str(include_str!("../data/defaults.json")).unwrap_or(json!({}));
         data::load_files(&mut br);
     }
-    wire_ui(&b);
+    wire_ui(&b, 1);
     apply_theme(&b);
-    build_toolbar(&b);
+    build_toolbar(&b, 1);
     sync::init(&b);
     update::init(&b);
     extra::init_blocker(&b);
@@ -2629,27 +3203,39 @@ fn main() {
     } else {
         // --restore: restarted after an update, so bring the tabs back whatever the startup setting says
         let restore = std::env::args().any(|a| a == "--restore") || s_str(&b.borrow().settings, "general.startup") == "restore";
-        let saved = read_json(&data.join("session.json")).and_then(|v| v["tabs"].as_array().cloned()).unwrap_or_default();
-        if restore && !saved.is_empty() {
-            let mut first = None;
-            let mut act = None;
-            for t in &saved {
-                if let Some(u) = t["url"].as_str() {
-                    new_tab(&b, Some(u), false, true);
-                    let id = b.borrow().tabs.last().map(|x| x.id).unwrap_or(0);
+        let session = read_json(&data.join("session.json")).unwrap_or(json!({}));
+        // every saved window; older sessions only have "tabs"
+        let windows: Vec<Vec<Value>> = match session["windows"].as_array() {
+            Some(w) => w.iter().filter_map(|w| w["tabs"].as_array().cloned()).filter(|t| !t.is_empty()).collect(),
+            None => session["tabs"].as_array().cloned().filter(|t| !t.is_empty()).into_iter().collect(),
+        };
+        if restore && !windows.is_empty() {
+            let lazy = s_bool(&b.borrow().settings, "tabs.lazyBackground", true);
+            for (i, tabs) in windows.iter().enumerate() {
+                let wid = if i == 0 { 1 } else { new_window(&b, false) };
+                let mut first = None;
+                let mut act = None;
+                for t in tabs {
+                    let Some(u) = t["url"].as_str() else { continue };
+                    let active = t["active"].as_bool().unwrap_or(false);
+                    let title = t["t"].as_str().map(|s| s.to_string());
+                    let v = open_tab(&b, NewTab { url: Some(u), background: true, win: Some(wid), lazy: lazy && !active, title, at_end: true, ..Default::default() });
+                    let id = b.borrow().tabs.iter().find(|x| x.view == v).map(|x| x.id).unwrap_or(0);
                     first.get_or_insert(id);
                     with_tab(&b, id, |x| {
                         x.pinned = t["pinned"].as_bool().unwrap_or(false);
                         x.custom = t["title"].as_str().map(|s| s.to_string());
                     });
-                    if t["active"].as_bool().unwrap_or(false) {
+                    if active {
                         act = Some(id);
                     }
                 }
+                if let Some(f) = act.or(first) {
+                    switch_tab(&b, f);
+                }
             }
-            if let Some(f) = act.or(first) {
-                switch_tab(&b, f);
-            }
+            set_cur(&b, 1);
+            ui.win.present();
         } else {
             new_tab(&b, None, false, false);
         }
