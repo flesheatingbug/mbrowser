@@ -398,6 +398,8 @@
   $('wmin').onclick = () => api.winMin();
   $('wmax').onclick = () => api.winMax();
   $('wclose').onclick = () => api.winClose();
+  // right-click on empty space in the tab bar: New Tab / New Private Tab / Reopen Closed Tab
+  $('tabs').addEventListener('contextmenu', (e) => { if (e.target.id === 'tabs' || e.target.id === 'tabs-wrap') { e.preventDefault(); api.tabStripMenu(); } });
   $('tabs').addEventListener('dblclick', (e) => { if ((e.target.id === 'tabs' || e.target.id === 'tabs-wrap') && document.body.classList.contains('frameless')) api.winMax(); });
   $('back').onclick = () => api.back();
   $('fwd').onclick = () => api.forward();

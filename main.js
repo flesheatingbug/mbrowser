@@ -1355,6 +1355,22 @@ function reopenTab() {
   if (c) newTab(c.url, { pinned: c.pinned });
 }
 
+// "Reopen Closed Tab" for the tab-strip menus: names the tab it will bring back, greyed out when there is none
+function reopenMenuItem() {
+  const c = closedTabs[closedTabs.length - 1];
+  const name = c ? String(c.title || c.url || '').slice(0, 40) : '';
+  return { label: 'Reopen Closed Tab' + (name ? '  (' + name + ')' : ''), accelerator: 'CmdOrCtrl+Shift+T', registerAccelerator: false, enabled: !!c, click: () => reopenTab() };
+}
+
+function tabStripMenu() {
+  popup(Menu.buildFromTemplate([
+    { label: 'New Tab', accelerator: 'CmdOrCtrl+T', registerAccelerator: false, click: () => newTab(undefined, { private: followPrivate() }) },
+    { label: 'New Private Tab', click: () => newTab(undefined, { private: true }) },
+    { type: 'separator' },
+    reopenMenuItem(),
+  ]));
+}
+
 function cycleTab(d) {
   if (cur.order.length < 2) return;
   const i = cur.order.indexOf(cur.activeId);
@@ -2263,6 +2279,8 @@ function tabMenu(id) {
     })(),
     { label: 'Close Tab', click: () => closeTab(id) },
     { label: 'Close Other Tabs', click: () => closeOthers(id) },
+    { type: 'separator' },
+    reopenMenuItem(),
   ]));
 }
 
@@ -3051,6 +3069,7 @@ function setupIpc() {
   on('tab:switch', (_e, id) => switchTab(id));
   on('tab:close', (_e, id) => closeTab(id));
   on('tab:menu', (_e, id) => tabMenu(id));
+  on('tab:strip-menu', () => tabStripMenu());
   on('engine:menu', () => {
     const m = new Menu(); const def = effEngine(); const w = cur;
     m.append(new MenuItem({ label: S().search.rememberSwitched ? 'Search with… (becomes the default)' : 'Search with… (this search only)', enabled: false }));
@@ -3069,6 +3088,8 @@ function setupIpc() {
     const m = new Menu();
     m.append(new MenuItem({ label: 'New tab', click: () => newTab() }));
     m.append(new MenuItem({ label: 'New private tab', click: () => newTab(undefined, { private: true }) }));
+    m.append(new MenuItem({ type: 'separator' }));
+    m.append(new MenuItem(reopenMenuItem()));
     m.popup({ window: cur.win });
   });
   on('tab:move', (_e, id, beforeId) => {
