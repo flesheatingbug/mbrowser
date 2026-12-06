@@ -189,12 +189,6 @@
   .tog input:checked + .ts { background: var(--accent); }
   .tog input:checked + .ts:before { transform: translateX(13px); }
   /* background */
-  .bgrow { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
-  .bgrow input[type=text] { flex: 1; min-width: 0; font-size: 12px; }
-  .swatches { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
-  .swatch { width: 26px; height: 26px; border-radius: 6px; border: 2px solid transparent; cursor: pointer; flex: none; padding: 0; }
-  .swatch:hover, .swatch.on { border-color: var(--fg); }
-  .swatch.on { box-shadow: 0 0 0 2px var(--accent); }
   /* wallpaper grid */
   .wp-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-top: 4px; }
   .wp-sw { aspect-ratio: 16/9; border-radius: 6px; border: 2px solid transparent; cursor: pointer;
@@ -237,16 +231,6 @@ const IC = {
   folder: svgi('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
   gear:   svgi('<circle cx="12" cy="12" r="3"/><path d="M12 2v2m0 16v2M4.22 4.22l1.42 1.42m12.72 12.72 1.42 1.42M2 12h2m16 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>'),
 };
-
-const SAMPLE_BGS = [
-  ['Dark blue',  'linear-gradient(135deg,#1a1a2e 0%,#0f3460 100%)'],
-  ['Deep space', 'radial-gradient(ellipse at top,#1b2a4a 0%,#080808 70%)'],
-  ['Purple',     'linear-gradient(135deg,#2d1b4e 0%,#1a0533 100%)'],
-  ['Forest',     'linear-gradient(135deg,#0a2e18 0%,#1a4a2e 100%)'],
-  ['Ocean',      'linear-gradient(160deg,#0d1f37 0%,#0a4a6b 100%)'],
-  ['Dusk',       'linear-gradient(160deg,#2d1b00 0%,#4a1414 100%)'],
-  ['Slate',      'linear-gradient(135deg,#1c1f26 0%,#2a2d38 100%)'],
-];
 
 let SP = null, syncServer = '';
 let folderPath = [];
@@ -483,13 +467,12 @@ function applyLook() {
   if (logoImg && logoImg.getAttribute('src') !== logoSrc) logoImg.src = logoSrc;
   document.body.classList.toggle('hide-search', SP.showSearch === false);
   document.body.classList.toggle('hide-titles', SP.showTitles === false);
-  const g = SP.groups[activeIdx()];
   const wp = SP.wallpaper && SP.wallpaper !== 'none' ? SP.wallpaper : '';
   document.body.classList.toggle('wp', !!wp);
   document.body.classList.toggle('icons', SP.dialStyle === 'icons');
   document.body.style.background = wp
     ? "url('my://wallpaper/" + wp + '?v=' + (SP.wallpaperRev || 0) + "') center / cover fixed no-repeat"
-    : ((g && g.background) || SP.background || '');
+    : (SP.background || ''); // the per-page background option was removed: a colour or image set with it earlier is ignored
 }
 
 // --- big site icons (icons-only style): fetched by the browser from the site itself, drawn on a square tile ---
@@ -967,7 +950,6 @@ function renderPanel() {
   const ai = activeIdx();
   const et = SP.extraTabs || {};
   const curWp = SP.wallpaper || 'none';
-  const curBg = SP.groups[ai].background || '';
 
   const ph = (t) => { const h = document.createElement('div'); h.className = 'ph'; h.textContent = t; p.append(h); };
   const row = (txt, ctrl) => {
@@ -1074,37 +1056,6 @@ function renderPanel() {
   };
   wpGrid.append(wpUp);
   p.append(wpGrid);
-
-  // ----- Background (this page) -----
-  ph('Background (this page)');
-  const bgRowEl = document.createElement('div'); bgRowEl.className = 'bgrow';
-  const bgI = Object.assign(document.createElement('input'), { type: 'text', value: curBg, placeholder: 'CSS colour or gradient' });
-  const bgC = Object.assign(document.createElement('input'), { type: 'color', value: /^#[0-9a-f]{6}/i.test(curBg) ? curBg : '#1e1f22' });
-  bgC.oninput = () => { bgI.value = bgC.value; SP.groups[ai].background = bgC.value; save(); applyLook(); };
-  bgI.onchange = () => { SP.groups[ai].background = bgI.value; if (/^#[0-9a-f]{6}/i.test(bgI.value)) bgC.value = bgI.value; save(); applyLook(); };
-  bgRowEl.append(bgI, bgC); p.append(bgRowEl);
-
-  const swatches = document.createElement('div'); swatches.className = 'swatches';
-  SAMPLE_BGS.forEach(([name, bg]) => {
-    const s = document.createElement('button'); s.className = 'swatch' + (curBg === bg ? ' on' : ''); s.title = name;
-    s.style.background = bg;
-    s.onclick = () => { SP.groups[ai].background = bg; bgI.value = bg; save(); applyLook(); renderPanel(); };
-    swatches.append(s);
-  });
-  p.append(swatches);
-
-  const bgFileIn = document.createElement('input'); bgFileIn.type = 'file'; bgFileIn.accept = 'image/*'; bgFileIn.style.display = 'none';
-  bgFileIn.onchange = () => {
-    const f = bgFileIn.files[0]; if (!f) return;
-    const reader = new FileReader();
-    reader.onload = () => { SP.groups[ai].background = `url("${reader.result}")`; bgI.value = '(image)'; save(); applyLook(); };
-    reader.readAsDataURL(f);
-  };
-  const bgUp = document.createElement('button'); bgUp.className = 'wp-upload'; bgUp.style.marginTop = '5px'; bgUp.textContent = '+ Upload image…';
-  bgUp.onclick = () => bgFileIn.click();
-  const bgClr = document.createElement('button'); bgClr.className = 'wp-upload'; bgClr.style.marginTop = '3px'; bgClr.textContent = 'Clear background';
-  bgClr.onclick = () => { SP.groups[ai].background = ''; bgI.value = ''; save(); applyLook(); renderPanel(); };
-  p.append(bgUp, bgFileIn, bgClr);
 
   const lnk = document.createElement('div'); lnk.className = 'plink';
   lnk.innerHTML = '<a onclick="browser.go(\'my://settings#startpage\')">All start page settings…</a>';

@@ -2,6 +2,7 @@
   {
     "date": "2026-12-06",
     "items": [
+      "Start page: the \"Background (this page)\" section (colour, upload image, clear background) is gone from the customise panel; the wallpaper picker stays.",
       "Desktop start page: pick the logo under Customise > Display > Logo (for example the white one), or keep it the same as the program icon.",
       "Settings: the section list on the left scrolls when the window is short, so every section can be reached.",
       "Desktop: right-click the tab bar (a tab, the empty space or the + button) for Reopen Closed Tab, which shows the tab it will bring back.",
