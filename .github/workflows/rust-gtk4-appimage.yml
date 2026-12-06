@@ -5,6 +5,10 @@ on:
     paths: ['rust-gtk4/**', '.github/workflows/rust-gtk4-appimage.yml', 'page-preload.js', 'pages/**', 'assets/reader.js', 'assets/cookiehide.js', 'assets/changelog.json']
 permissions:
   contents: write
+# one build at a time: a newer push cancels an older run, so an older build can never overwrite a newer one
+concurrency:
+  group: rust-gtk4-appimage
+  cancel-in-progress: true
 jobs:
   appimage:
     runs-on: ubuntu-24.04
@@ -56,6 +60,9 @@ jobs:
           echo "{\"build\": ${{ github.run_number }}, \"commit\": \"${GITHUB_SHA::7}\"}" > gtk4-build.json
           NOTES="Rolling build of the GTK4 Rust port (build ${{ github.run_number }}, commit \`${GITHUB_SHA::7}\`). Needs webkitgtk-6.0 and gtk4. The browser updates itself from here."
           if gh release view gtk4-latest > /dev/null 2>&1; then
+            # never replace a newer build that is already published
+            CUR=$(gh release download gtk4-latest -p gtk4-build.json -O - 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("build",0))' 2>/dev/null || echo 0)
+            if [ "${CUR:-0}" -gt "${{ github.run_number }}" ]; then echo "build $CUR is already published"; exit 0; fi
             gh release upload gtk4-latest mbrowser-gtk4-x86_64.AppImage gtk4-build.json --clobber
             gh release edit gtk4-latest --title "mbrowser GTK4 (build ${{ github.run_number }})" --notes "$NOTES"
           else
