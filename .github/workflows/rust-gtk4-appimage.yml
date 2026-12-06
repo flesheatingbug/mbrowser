@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     paths: ['rust-gtk4/**', '.github/workflows/rust-gtk4-appimage.yml', 'page-preload.js', 'pages/**', 'assets/reader.js', 'assets/changelog.json']
+permissions:
+  contents: write
 jobs:
   appimage:
     runs-on: ubuntu-24.04
@@ -18,6 +20,8 @@ jobs:
           workspaces: rust-gtk4
       - name: Build
         working-directory: rust-gtk4
+        env:
+          MB_BUILD: ${{ github.run_number }}
         run: cargo build --release
       - name: Make AppDir
         run: |
@@ -42,3 +46,19 @@ jobs:
         with:
           name: mbrowser-gtk4-appimage
           path: mbrowser-gtk4-x86_64.AppImage
+      # Rolling release the browser updates itself from (Menu > Check for updates). Not marked "latest",
+      # so the Electron release stays the repo's main download.
+      - name: Publish to gtk4-latest
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "{\"build\": ${{ github.run_number }}, \"commit\": \"${GITHUB_SHA::7}\"}" > gtk4-build.json
+          NOTES="Rolling build of the GTK4 Rust port (build ${{ github.run_number }}, commit \`${GITHUB_SHA::7}\`). Needs webkitgtk-6.0 and gtk4. The browser updates itself from here."
+          if gh release view gtk4-latest > /dev/null 2>&1; then
+            gh release upload gtk4-latest mbrowser-gtk4-x86_64.AppImage gtk4-build.json --clobber
+            gh release edit gtk4-latest --title "mbrowser GTK4 (build ${{ github.run_number }})" --notes "$NOTES"
+          else
+            gh release create gtk4-latest mbrowser-gtk4-x86_64.AppImage gtk4-build.json --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "mbrowser GTK4 (build ${{ github.run_number }})" --notes "$NOTES"
+          fi

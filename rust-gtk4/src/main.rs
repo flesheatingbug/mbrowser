@@ -11,6 +11,7 @@ mod data;
 mod extra;
 mod icons;
 mod sync;
+mod update;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -107,6 +108,10 @@ struct Ui {
     bm_folders: gtk::StringList,
     bm_new: gtk::Entry,
     css: gtk::CssProvider,
+    upd_rev: gtk::Revealer,
+    upd_label: gtk::Label,
+    upd_go: gtk::Button,
+    upd_later: gtk::Button,
 }
 
 pub struct Br {
@@ -139,6 +144,7 @@ pub struct Br {
     css_key: String,
     tool_key: String,
     prof_name: String,
+    upd: update::Upd,
     x: Ext,
 }
 
@@ -556,6 +562,7 @@ const BASE_CSS: &str = r#"
 .mb-progress, .mb-progress trough, .mb-progress progress { min-height: 2px; }
 .mb-progress trough { background: transparent; }
 .mb-menu button { padding: 6px 14px; }
+.mb-update { padding: 6px 12px; border-bottom: 1px solid alpha(currentColor, 0.15); }
 "#;
 
 fn system_css() -> String {
@@ -1404,6 +1411,7 @@ fn main_menu(b: &B) {
         item("-", || {}),
         { let b = c(); item("Profiles", move || open_page(&b, "my://profiles")) },
         { let b = c(); item("Settings", move || open_page(&b, "my://settings")) },
+        { let b = c(); item(&format!("Check for updates\tbuild {}", update::build()), move || update::check(&b, true)) },
         { let b = c(); item("Quit\tCtrl+Q", move || { save_all(&b.borrow()); quit(); }) },
     ];
     popup_menu(&ui.menu, None, items);
@@ -1918,7 +1926,7 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             json!(true)
         }
         "app:versions" => json!({"app": "rust-gtk4", "version": env!("CARGO_PKG_VERSION")}),
-        "app:build-number" => json!(0),
+        "app:build-number" => json!(update::build()),
         "app:changelog" => {
             let root = b.borrow().root.clone();
             read_json(&root.join("assets/changelog.json")).unwrap_or(json!([]))
@@ -2197,8 +2205,27 @@ fn build_ui(root: &std::path::Path) -> Ui {
     over.add_overlay(&hover);
     over.add_overlay(&find_rev);
 
+    // update bar under the toolbar
+    let upd_label = gtk::Label::new(None);
+    upd_label.set_xalign(0.0);
+    upd_label.set_hexpand(true);
+    upd_label.set_wrap(true);
+    let upd_go = gtk::Button::with_label("Update and restart");
+    upd_go.add_css_class("suggested-action");
+    let upd_later = gtk::Button::with_label("Later");
+    upd_later.add_css_class("flat");
+    let upd_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    upd_box.add_css_class("mb-update");
+    upd_box.append(&upd_label);
+    upd_box.append(&upd_go);
+    upd_box.append(&upd_later);
+    let upd_rev = gtk::Revealer::new();
+    upd_rev.set_child(Some(&upd_box));
+    upd_rev.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&toolbar);
+    column.append(&upd_rev);
     column.append(&over);
     win.set_child(Some(&column));
 
@@ -2210,6 +2237,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
     Ui {
         win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, stack, progress, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new, css,
+        upd_rev, upd_label, upd_go, upd_later,
     }
 }
 
@@ -2256,6 +2284,16 @@ fn wire_ui(b: &B) {
     { let b = c(); ui.profile.connect_clicked(move |_| open_page(&b, "my://profiles")); }
     { let b = c(); ui.reader.connect_clicked(move |_| extra::toggle_reader(&b)); }
     { let b = c(); ui.menu.connect_clicked(move |_| main_menu(&b)); }
+
+    // update bar
+    {
+        let b = c();
+        ui.upd_go.connect_clicked(move |_| update::install(&b));
+    }
+    {
+        let b = c();
+        ui.upd_later.connect_clicked(move |_| update::hide(&b));
+    }
 
     // address bar
     {
@@ -2562,7 +2600,7 @@ fn main() {
         ui: ui.clone(), ctx, ns: ns.clone(), pns: pns.clone(), tabs: vec![], active: 0, next: 1, settings, bookmarks, history, downloads: vec![], closed: vec![], themes,
         root, data: data.clone(), suggest: vec![], sel: -1, typed: String::new(), url_focus: false, url_dirty: false, url_guard: false, push_pending: false,
         save_pending: false, dl_next: 0, hook: hook.clone(), strip_order: vec![], css_key: String::new(), tool_key: String::new(),
-        prof_name: extra::profile_info(&profile)["name"].as_str().unwrap_or("Default").to_string(), x: Ext::default(),
+        prof_name: extra::profile_info(&profile)["name"].as_str().unwrap_or("Default").to_string(), upd: update::Upd::default(), x: Ext::default(),
     };
     let b: B = Rc::new(RefCell::new(br));
     *hook.borrow_mut() = Some(b.clone());
@@ -2575,6 +2613,7 @@ fn main() {
     apply_theme(&b);
     build_toolbar(&b);
     sync::init(&b);
+    update::init(&b);
     extra::init_blocker(&b);
     hook_downloads(&ns, &b);
     hook_downloads(&pns, &b);
@@ -2588,7 +2627,8 @@ fn main() {
             new_tab(&b, Some(&url), false, false);
         }
     } else {
-        let restore = s_str(&b.borrow().settings, "general.startup") == "restore";
+        // --restore: restarted after an update, so bring the tabs back whatever the startup setting says
+        let restore = std::env::args().any(|a| a == "--restore") || s_str(&b.borrow().settings, "general.startup") == "restore";
         let saved = read_json(&data.join("session.json")).and_then(|v| v["tabs"].as_array().cloned()).unwrap_or_default();
         if restore && !saved.is_empty() {
             let mut first = None;
