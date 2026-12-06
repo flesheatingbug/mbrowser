@@ -9,6 +9,7 @@
 
 mod data;
 mod extra;
+mod icons;
 mod sync;
 
 use gtk::prelude::*;
@@ -29,6 +30,7 @@ use webkit6::{
 struct TabW {
     root: gtk::Box,
     icon: gtk::Image,
+    glyph: gtk::DrawingArea,
     spin: gtk::Spinner,
     label: gtk::Label,
     audio: gtk::Button,
@@ -86,6 +88,9 @@ struct Ui {
     profile: gtk::Button,
     reader: gtk::Button,
     menu: gtk::Button,
+    maxi: gtk::Button,
+    urlbox: gtk::Box,
+    sec: gtk::DrawingArea,
     url: gtk::Entry,
     stack: gtk::Stack,
     progress: gtk::ProgressBar,
@@ -378,7 +383,7 @@ fn is_web(u: &str) -> bool {
 fn shim(src: &str, preload: &str) -> String {
     format!(
         r#"(function(){{
-if(window.__mbshim)return;window.__mbshim=1;
+if(location.protocol!=='my:'||window.__mbshim)return;window.__mbshim=1;
 var SRC={src:?},L={{}},P={{}},n=0;
 function post(o){{try{{window.webkit.messageHandlers.ipc.postMessage(JSON.stringify(o))}}catch(e){{}}}}
 var ipcRenderer={{
@@ -402,7 +407,7 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let ucm = UserContentManager::new();
     let pre = std::fs::read_to_string(root.join("page-preload.js")).unwrap_or_default();
     let code = shim(&format!("tab:{id}"), &pre);
-    ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &["my://*/*"], &[]));
+    ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
     ucm.register_script_message_handler("ipc", None);
     let hook = hook.clone();
     ucm.connect_script_message_received(Some("ipc"), move |_, v| {
@@ -536,7 +541,13 @@ const BASE_CSS: &str = r#"
 .mb-toolbar > button { padding: 6px; min-width: 24px; min-height: 24px; border-radius: 99px; }
 .mb-toolbar > button.mb-on { color: @mb_accent; }
 .mb-busy { color: @mb_accent; }
-.mb-url { border-radius: 99px; min-height: 34px; padding: 0 12px; margin: 0 4px; }
+.mb-url { border-radius: 99px; min-height: 34px; padding: 0 14px; margin: 0 4px; }
+.mb-url-entry, .mb-url-entry:focus, .mb-url-entry:focus-within { background: none; border: none; box-shadow: none; outline: none; min-height: 32px; padding: 0; }
+.mb-url .mb-ico { opacity: 0.75; }
+.mb-logo { padding: 4px 8px; margin: 0 2px 0 2px; border-radius: 8px; }
+.mb-win { min-width: 40px; min-height: 30px; padding: 0; border-radius: 0; margin-top: -4px; }
+.mb-winclose:hover { background: #c42b1c; color: #ffffff; }
+.mb-titlebar { padding-right: 0; }
 .mb-avatar { font-weight: bold; }
 .mb-hover { padding: 3px 9px; border-radius: 0 7px 0 0; font-size: 0.9em; }
 .mb-find { padding: 6px; margin: 8px 16px; border-radius: 12px; box-shadow: 0 3px 12px rgba(0,0,0,0.35); }
@@ -556,7 +567,8 @@ fn system_css() -> String {
 .mb-tab:hover {{ background: alpha(@theme_fg_color, 0.06); }}
 .mb-tab.active {{ background: @theme_bg_color; color: @theme_fg_color; }}
 .mb-toolbar {{ background: @theme_bg_color; border-bottom: 1px solid alpha(@theme_fg_color, 0.12); }}
-.mb-url {{ background: @theme_base_color; }}
+.mb-url {{ background: @theme_base_color; border: 1px solid alpha(@theme_fg_color, 0.15); }}
+.mb-url:focus-within {{ border-color: @theme_selected_bg_color; }}
 .mb-hover {{ background: @theme_bg_color; color: @theme_fg_color; border: 1px solid alpha(@theme_fg_color, 0.15); }}
 .mb-find {{ background: @theme_bg_color; }}
 "
@@ -573,13 +585,14 @@ fn themed_css(t: &Value) -> String {
 .mb-tab {{ color: {muted}; }}
 .mb-tab:hover {{ background: alpha({fg}, 0.06); }}
 .mb-tab.active {{ background: {active}; color: {fg}; }}
-.mb-plus, .mb-titlebar windowcontrols button {{ color: {fg}; }}
+.mb-plus, .mb-win, .mb-tab button {{ color: {fg}; }}
 .mb-toolbar {{ background: {active}; color: {fg}; border-bottom: 1px solid {line}; }}
 .mb-toolbar > button {{ color: {fg}; }}
 .mb-toolbar > button:disabled {{ color: alpha({fg}, 0.35); }}
 .mb-url {{ background: {tab}; color: {fg}; border: 1px solid {line}; box-shadow: none; outline: none; }}
 .mb-url:focus-within {{ border-color: {accent}; }}
-.mb-url image {{ color: {muted}; }}
+.mb-url .mb-ico {{ color: {muted}; }}
+.mb-url-entry {{ color: {fg}; }}
 .mb-hover {{ background: {active}; color: {fg}; border: 1px solid {line}; }}
 .mb-find {{ background: {active}; color: {fg}; }}
 .mb-content {{ background: {bg}; }}
@@ -723,16 +736,23 @@ fn refresh(b: &B) {
         }
         w.spin.set_visible(s.loading);
         w.spin.set_spinning(s.loading);
-        w.icon.set_visible(!s.loading);
         match &s.fav {
-            Some(t) => w.icon.set_paintable(Some(t)),
-            None => w.icon.set_icon_name(Some(if s.private { "security-high-symbolic" } else { "web-browser-symbolic" })),
+            Some(t) => {
+                w.icon.set_paintable(Some(t));
+                w.icon.set_visible(!s.loading);
+                w.glyph.set_visible(false);
+            }
+            None => {
+                icons::set(&w.glyph, if s.private { "private" } else { "globe" });
+                w.glyph.set_visible(!s.loading);
+                w.icon.set_visible(false);
+            }
         }
         w.label.set_visible(!s.pinned);
         w.close.set_visible(!s.pinned);
         w.root.set_halign(if s.pinned { gtk::Align::Center } else { gtk::Align::Fill });
         w.audio.set_visible(s.audio || s.muted);
-        w.audio.set_icon_name(if s.muted { "audio-volume-muted-symbolic" } else { "audio-volume-high-symbolic" });
+        icons::set(&w.audio, if s.muted { "muted" } else { "volume" });
     }
 
     // toolbar
@@ -740,7 +760,7 @@ fn refresh(b: &B) {
     let Some((view, url, title, loading, progress, hover, readable, reader_on, bookmarked, private)) = act else { return };
     ui.back.set_sensitive(view.can_go_back());
     ui.fwd.set_sensitive(view.can_go_forward());
-    ui.reload.set_icon_name(if loading { "process-stop-symbolic" } else { "view-refresh-symbolic" });
+    icons::set(&ui.reload, if loading { "stop" } else { "reload" });
     ui.reload.set_tooltip_text(Some(if loading { "Stop (Esc)" } else { "Reload (Ctrl+R)" }));
     let (editing, focus) = {
         let br = b.borrow();
@@ -750,17 +770,17 @@ fn refresh(b: &B) {
         set_url_text(b, &display_url(&url));
     }
     let (icon, tip) = if url.starts_with("https://") {
-        ("channel-secure-symbolic", "Connection is secure")
+        ("lock", "Connection is secure")
     } else if url.starts_with("http://") {
-        ("channel-insecure-symbolic", "Not secure: this page does not use HTTPS")
+        ("warn", "Not secure: this page does not use HTTPS")
     } else if private {
-        ("security-high-symbolic", "Private tab")
+        ("private", "Private tab")
     } else {
-        ("system-search-symbolic", "Search or enter address")
+        ("search", "Search or enter address")
     };
-    ui.url.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some(icon));
-    ui.url.set_icon_tooltip_text(gtk::EntryIconPosition::Primary, Some(tip));
-    ui.star.set_icon_name(if bookmarked { "starred-symbolic" } else { "non-starred-symbolic" });
+    icons::set(&ui.sec, icon);
+    ui.sec.set_tooltip_text(Some(tip));
+    icons::set(&ui.star, if bookmarked { "star-on" } else { "star" });
     ui.star.set_sensitive(is_web(&url));
     if bookmarked {
         ui.star.add_css_class("mb-on");
@@ -774,7 +794,7 @@ fn refresh(b: &B) {
         ui.reader.remove_css_class("mb-on");
     }
     let shield = s_bool(&settings, "privacy.blockTrackers", true);
-    ui.shield.set_icon_name(if shield { "security-high-symbolic" } else { "security-low-symbolic" });
+    icons::set(&ui.shield, if shield { "shield-on" } else { "shield-off" });
     ui.shield.set_tooltip_text(Some(if shield { "Tracker blocker is on (applies to new tabs)" } else { "Tracker blocker is off" }));
     let (busy, total) = {
         let br = b.borrow();
@@ -824,7 +844,7 @@ fn build_toolbar(b: &B) {
             "forward" => Some(ui.fwd.clone().upcast()),
             "reload" => Some(ui.reload.clone().upcast()),
             "home" => Some(ui.home.clone().upcast()),
-            "address" => Some(ui.url.clone().upcast()),
+            "address" => Some(ui.urlbox.clone().upcast()),
             "shield" => Some(ui.shield.clone().upcast()),
             "downloads" => Some(ui.dl.clone().upcast()),
             "star" => Some(ui.star.clone().upcast()),
@@ -842,7 +862,6 @@ fn build_toolbar(b: &B) {
     let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "D".into());
     ui.profile.set_label(&initial);
     ui.profile.set_tooltip_text(Some(&format!("Profile: {name}")));
-    ui.toolbar.append(&ui.menu);
 }
 
 // ---------------------------------------------------------------- tabs
@@ -871,18 +890,16 @@ fn with_tab<F: FnOnce(&mut Tab)>(b: &B, id: u32, f: F) {
 }
 
 fn icon_button(icon: &str, tip: &str) -> gtk::Button {
-    let btn = gtk::Button::from_icon_name(icon);
-    btn.add_css_class("flat");
-    btn.set_tooltip_text(Some(tip));
-    btn.set_valign(gtk::Align::Center);
-    btn
+    icons::button(icon, tip)
 }
 
 fn make_tab_widget(b: &B, id: u32) -> TabW {
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     root.add_css_class("mb-tab");
-    let icon = gtk::Image::from_icon_name("web-browser-symbolic");
+    let icon = gtk::Image::new();
     icon.set_pixel_size(16);
+    icon.set_visible(false);
+    let glyph = icons::icon("globe", 16);
     let spin = gtk::Spinner::new();
     spin.set_visible(false);
     let label = gtk::Label::new(Some("New Tab"));
@@ -890,12 +907,16 @@ fn make_tab_widget(b: &B, id: u32) -> TabW {
     label.set_xalign(0.0);
     label.set_ellipsize(pango::EllipsizeMode::End);
     label.set_width_chars(1);
-    let audio = icon_button("audio-volume-high-symbolic", "Mute or unmute this tab");
+    label.set_max_width_chars(1);
+    // the tab's width comes from refresh(); it must not grab the whole strip
+    root.set_hexpand(false);
+    let audio = icon_button("volume", "Mute or unmute this tab");
     audio.add_css_class("mb-x");
     audio.set_visible(false);
-    let close = icon_button("window-close-symbolic", "Close tab (Ctrl+W)");
+    let close = icon_button("x", "Close tab (Ctrl+W)");
     close.add_css_class("mb-x");
     root.append(&icon);
+    root.append(&glyph);
     root.append(&spin);
     root.append(&label);
     root.append(&audio);
@@ -963,7 +984,7 @@ fn make_tab_widget(b: &B, id: u32) -> TabW {
         });
     }
     root.add_controller(dt);
-    TabW { root, icon, spin, label, audio, close }
+    TabW { root, icon, glyph, spin, label, audio, close }
 }
 
 fn move_tab(b: &B, from: u32, to: u32, after: bool) {
@@ -1006,6 +1027,8 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
         s.set_enable_smooth_scrolling(true);
         s.set_enable_developer_extras(true);
         s.set_javascript_can_open_windows_automatically(true);
+        // page errors show in the terminal the browser was started from
+        s.set_enable_write_console_messages_to_stdout(true);
     }
     view.set_hexpand(true);
     view.set_vexpand(true);
@@ -1483,20 +1506,20 @@ fn suggest_items(br: &Br, text: &str) -> Vec<Value> {
     let urlish = is_scheme_url(q) || looks_like_domain(q) || host_port(q) || q.to_lowercase().starts_with("localhost");
     let eng = q.split_once(' ').map(|(f, r)| (engine(&br.settings, Some(f)), f.to_string(), r.to_string())).filter(|(e, f, _)| e["nick"].as_str() == Some(f.as_str()));
     if urlish {
-        add(json!({"kind":"search","text":q,"label":normalize(&br.settings, q),"detail":"Go to address","icon":"go-jump-symbolic"}), format!("q:{q}"), &mut out);
+        add(json!({"kind":"search","text":q,"label":normalize(&br.settings, q),"detail":"Go to address","icon":"go"}), format!("q:{q}"), &mut out);
     } else if let Some((e, _, r)) = eng {
-        add(json!({"kind":"search","text":q,"label":format!("Search {} for “{}”", e["name"].as_str().unwrap_or(""), r),"detail":e["name"],"icon":"system-search-symbolic"}), format!("q:{q}"), &mut out);
+        add(json!({"kind":"search","text":q,"label":format!("Search {} for “{}”", e["name"].as_str().unwrap_or(""), r),"detail":e["name"],"icon":"search"}), format!("q:{q}"), &mut out);
     } else {
         let e = engine(&br.settings, None);
-        add(json!({"kind":"search","text":q,"label":format!("Search for “{q}”"),"detail":e["name"],"icon":"system-search-symbolic"}), format!("q:{q}"), &mut out);
+        add(json!({"kind":"search","text":q,"label":format!("Search for “{q}”"),"detail":e["name"],"icon":"search"}), format!("q:{q}"), &mut out);
     }
     for t in br.tabs.iter().filter(|t| t.id != br.active && matches(&terms, &[&t.title, &t.url])).take(3) {
-        add(json!({"kind":"tab","id":t.id,"url":t.url,"label":if t.title.is_empty(){&t.url}else{&t.title},"detail":"Switch to tab","icon":"view-paged-symbolic"}), t.url.clone(), &mut out);
+        add(json!({"kind":"tab","id":t.id,"url":t.url,"label":if t.title.is_empty(){&t.url}else{&t.title},"detail":"Switch to tab","icon":"tab"}), t.url.clone(), &mut out);
     }
     for x in br.bookmarks.iter().filter(|x| data::live(x) && matches(&terms, &[x["title"].as_str().unwrap_or(""), x["url"].as_str().unwrap_or("")])).take(4) {
         let u = x["url"].as_str().unwrap_or("").to_string();
         let t = x["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&u).to_string();
-        add(json!({"kind":"url","url":u,"label":t,"detail":u,"icon":"starred-symbolic"}), u.clone(), &mut out);
+        add(json!({"kind":"url","url":u,"label":t,"detail":u,"icon":"star"}), u.clone(), &mut out);
     }
     let now = now_ms() as f64;
     let mut agg: std::collections::HashMap<String, (f64, String)> = std::collections::HashMap::new();
@@ -1515,7 +1538,7 @@ fn suggest_items(br: &Br, text: &str) -> Vec<Value> {
     let mut h: Vec<(String, (f64, String))> = agg.into_iter().collect();
     h.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
     for (u, (_, t)) in h.into_iter().take(5) {
-        add(json!({"kind":"url","url":u,"label":if t.is_empty(){u.clone()}else{t},"detail":u,"icon":"document-open-recent-symbolic","forgettable":true}), u.clone(), &mut out);
+        add(json!({"kind":"url","url":u,"label":if t.is_empty(){u.clone()}else{t},"detail":u,"icon":"history","forgettable":true}), u.clone(), &mut out);
     }
     out.truncate(10);
     out
@@ -1565,7 +1588,7 @@ fn update_suggestions(b: &B) {
     }
     for it in &items {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let icon = gtk::Image::from_icon_name(it["icon"].as_str().unwrap_or("web-browser-symbolic"));
+        let icon = icons::icon(it["icon"].as_str().unwrap_or("globe"), 16);
         let title = gtk::Label::new(it["label"].as_str());
         title.set_xalign(0.0);
         title.set_ellipsize(pango::EllipsizeMode::End);
@@ -1582,7 +1605,7 @@ fn update_suggestions(b: &B) {
         r.set_focusable(false);
         ui.sug_list.append(&r);
     }
-    ui.sug_pop.set_size_request(ui.url.width().max(300), -1);
+    ui.sug_pop.set_size_request(ui.urlbox.width().max(300), -1);
     if !ui.sug_pop.is_visible() {
         ui.sug_pop.popup();
     }
@@ -1972,7 +1995,7 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
 
 // ---------------------------------------------------------------- building the window
 
-fn build_ui() -> Ui {
+fn build_ui(root: &std::path::Path) -> Ui {
     let win = gtk::Window::new();
     win.set_default_size(1280, 820);
     win.set_title(Some("mbrowser"));
@@ -1986,13 +2009,45 @@ fn build_ui() -> Ui {
     strip_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
     strip_scroll.set_hexpand(true);
     strip_scroll.set_child(Some(&strip));
-    let plus = icon_button("list-add-symbolic", "New tab (Ctrl+T)");
+    let plus = icon_button("plus", "New tab (Ctrl+T)");
     plus.add_css_class("mb-plus");
+    // main menu: the mbrowser logo at the left of the tab strip, like the Electron version
+    let menu = gtk::Button::new();
+    let logo = gtk::Image::from_file(root.join("assets/icon.png"));
+    logo.set_pixel_size(18);
+    menu.set_child(Some(&logo));
+    menu.add_css_class("flat");
+    menu.add_css_class("mb-logo");
+    menu.set_tooltip_text(Some("Menu"));
+    menu.set_valign(gtk::Align::Center);
+    // window buttons drawn by us so they show with every theme
+    let mini = icon_button("win-min", "Minimise");
+    let maxi = icon_button("win-max", "Maximise");
+    let closew = icon_button("win-close", "Close");
+    let winbtns = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    for (b, c) in [(&mini, "mb-win"), (&maxi, "mb-win"), (&closew, "mb-winclose")] {
+        b.add_css_class("mb-win");
+        b.add_css_class(c);
+        b.set_valign(gtk::Align::Start);
+        winbtns.append(b);
+    }
+    {
+        let w = win.clone();
+        mini.connect_clicked(move |_| w.minimize());
+    }
+    {
+        let w = win.clone();
+        maxi.connect_clicked(move |_| if w.is_maximized() { w.unmaximize() } else { w.maximize() });
+    }
+    {
+        let w = win.clone();
+        closew.connect_clicked(move |_| w.close());
+    }
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("mb-titlebar");
-    bar.append(&gtk::WindowControls::new(gtk::PackType::Start));
+    bar.append(&menu);
     bar.append(&strip_scroll);
-    bar.append(&gtk::WindowControls::new(gtk::PackType::End));
+    bar.append(&winbtns);
     let handle = gtk::WindowHandle::new();
     handle.set_child(Some(&bar));
     win.set_titlebar(Some(&handle));
@@ -2000,25 +2055,32 @@ fn build_ui() -> Ui {
     // toolbar
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     toolbar.add_css_class("mb-toolbar");
-    let back = icon_button("go-previous-symbolic", "Back (Alt+Left)");
-    let fwd = icon_button("go-next-symbolic", "Forward (Alt+Right)");
-    let reload = icon_button("view-refresh-symbolic", "Reload (Ctrl+R)");
-    let home = icon_button("go-home-symbolic", "Home");
-    let shield = icon_button("security-high-symbolic", "Tracker blocker");
-    let star = icon_button("non-starred-symbolic", "Bookmark this page (Ctrl+D)");
-    let dl = icon_button("folder-download-symbolic", "Downloads");
+    let back = icon_button("back", "Back (Alt+Left)");
+    let fwd = icon_button("forward", "Forward (Alt+Right)");
+    let reload = icon_button("reload", "Reload (Ctrl+R)");
+    let home = icon_button("home", "Home");
+    let shield = icon_button("shield-on", "Tracker blocker");
+    let star = icon_button("star", "Bookmark this page (Ctrl+D)");
+    let dl = icon_button("download", "Downloads");
     let profile = gtk::Button::with_label("D");
     profile.add_css_class("flat");
     profile.add_css_class("mb-avatar");
     profile.set_valign(gtk::Align::Center);
-    let reader = icon_button("x-office-document-symbolic", "Reader view (Ctrl+Alt+R)");
+    let reader = icon_button("reader", "Reader view (Ctrl+Alt+R)");
     reader.set_visible(false);
-    let menu = icon_button("open-menu-symbolic", "Menu");
     let url = gtk::Entry::new();
     url.set_hexpand(true);
-    url.add_css_class("mb-url");
+    url.set_has_frame(false);
+    url.add_css_class("mb-url-entry");
     url.set_placeholder_text(Some("Search or enter address"));
     url.set_input_purpose(gtk::InputPurpose::Url);
+    let sec = icons::icon("search", 15);
+    sec.set_can_target(true);
+    let urlbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    urlbox.add_css_class("mb-url");
+    urlbox.set_hexpand(true);
+    urlbox.append(&sec);
+    urlbox.append(&url);
 
     // suggestions under the address bar (does not take the keyboard away from it)
     let sug_list = gtk::ListBox::new();
@@ -2033,7 +2095,7 @@ fn build_ui() -> Ui {
     sug_pop.set_focusable(false);
     sug_pop.set_can_focus(false);
     sug_pop.set_position(gtk::PositionType::Bottom);
-    sug_pop.set_parent(&url);
+    sug_pop.set_parent(&urlbox);
 
     // bookmark popup
     let bm_head = gtk::Label::new(Some("Bookmark added"));
@@ -2098,9 +2160,9 @@ fn build_ui() -> Ui {
     find_entry.set_width_chars(24);
     let find_count = gtk::Label::new(None);
     find_count.add_css_class("dim-label");
-    let find_prev = icon_button("go-up-symbolic", "Previous (Shift+Enter)");
-    let find_next = icon_button("go-down-symbolic", "Next (Enter)");
-    let find_close = icon_button("window-close-symbolic", "Close (Esc)");
+    let find_prev = icon_button("up", "Previous (Shift+Enter)");
+    let find_next = icon_button("down", "Next (Enter)");
+    let find_close = icon_button("x", "Close (Esc)");
     let find_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     find_box.add_css_class("mb-find");
     find_box.append(&find_entry);
@@ -2134,7 +2196,7 @@ fn build_ui() -> Ui {
     }
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, url, stack, progress, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, stack, progress, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new, css,
     }
 }
@@ -2340,7 +2402,15 @@ fn wire_ui(b: &B) {
 
     // the tab width follows the window width
     { let b = c(); ui.win.connect_default_width_notify(move |_| push(&b)); }
-    { let b = c(); ui.win.connect_maximized_notify(move |_| push(&b)); }
+    {
+        let b = c();
+        ui.win.connect_maximized_notify(move |w| {
+            let ui = b.borrow().ui.clone();
+            icons::set(&ui.maxi, if w.is_maximized() { "win-restore" } else { "win-max" });
+            ui.maxi.set_tooltip_text(Some(if w.is_maximized() { "Restore" } else { "Maximise" }));
+            push(&b);
+        });
+    }
     { let b = c(); ui.win.connect_fullscreened_notify(move |w| { let ui = b.borrow().ui.clone(); if !w.is_fullscreen() { ui.toolbar.set_visible(true); } push(&b); }); }
 
     // keyboard shortcuts for the whole window
@@ -2475,7 +2545,7 @@ fn main() {
     let bookmarks: Vec<Value> = read_json(&data.join("bookmarks.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
     let history: Vec<Value> = read_json(&data.join("history.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
 
-    let ui = Rc::new(build_ui());
+    let ui = Rc::new(build_ui(&root));
     let br = Br {
         ui: ui.clone(), ctx, ns: ns.clone(), pns: pns.clone(), tabs: vec![], active: 0, next: 1, settings, bookmarks, history, downloads: vec![], closed: vec![], themes,
         root, data: data.clone(), suggest: vec![], sel: -1, typed: String::new(), url_focus: false, url_dirty: false, url_guard: false, push_pending: false,
