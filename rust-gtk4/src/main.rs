@@ -1144,7 +1144,8 @@ fn new_tab_full(b: &B, url: Option<&str>, private: bool, background: bool, relat
             while at < br.tabs.len() && br.tabs[at].pinned {
                 at += 1;
             }
-            br.tabs.insert(at.min(br.tabs.len()), t);
+            let n = br.tabs.len();
+            br.tabs.insert(at.min(n), t);
         }
     }
     if !background {
