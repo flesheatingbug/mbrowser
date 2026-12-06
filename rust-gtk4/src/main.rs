@@ -3873,7 +3873,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
     upd_label.set_wrap(true);
     let upd_go = gtk::Button::with_label("Update and restart");
     upd_go.add_css_class("suggested-action");
-    let upd_later = icon_button("close", "Close");
+    let upd_later = icon_button("x", "Close");
     let upd_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     upd_box.add_css_class("mb-update");
     upd_box.append(&upd_label);
