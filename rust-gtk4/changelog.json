@@ -2,6 +2,7 @@
   {
     "date": "2026-12-06",
     "items": [
+      "The shield button turns the tracker blocker off for just the site you're on (and reloads); click it again to turn it back on there.",
       "Faster pages on NVIDIA again (video uses a different path instead); Hotmail works with the tracker blocker on; long history entries no longer stretch the address suggestions.",
       "Main menu has Passwords; right-click + for a new or private tab, and + next to a private tab opens a private tab; the bar at the top closes with ×.",
       "Uploading your own profile photo works (the picked file was ignored). NVIDIA: video no longer plays green.",

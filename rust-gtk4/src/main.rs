@@ -119,6 +119,8 @@ struct Ext {
     syncing: bool,
     remote_tabs: Value,
     filter: Option<String>,
+    /// each tab's content manager and the blocker script added to it, so a blocker change reaches open tabs
+    filters: Vec<(u32, UserContentManager, Option<UserScript>)>,
     /// folded sections of the All Tabs list
     tl_fold: std::collections::HashSet<String>,
     /// set while refresh moves the status-bar zoom slider
@@ -1360,8 +1362,19 @@ fn refresh_win(b: &B, wid: u32) {
         ui.reader.remove_css_class("mb-on");
     }
     let shield = s_bool(&settings, "privacy.blockTrackers", true);
-    icons::set(&ui.shield, if shield { "shield-on" } else { "shield-off" });
-    ui.shield.set_tooltip_text(Some(if shield { "Tracker blocker is on (applies to new tabs)" } else { "Tracker blocker is off" }));
+    let site = extra::site_key(&view.uri().map(|s| s.to_string()).unwrap_or_default());
+    let site_allowed = !site.is_empty() && extra::site_allowed(&settings, &site);
+    icons::set(&ui.shield, if shield && !site_allowed { "shield-on" } else { "shield-off" });
+    let tip = if !shield {
+        "Tracker blocker is off everywhere (click to turn it on)".to_string()
+    } else if site_allowed {
+        format!("Tracker blocker is off for {site} (click to turn it back on)")
+    } else if site.is_empty() {
+        "Tracker blocker is on".to_string()
+    } else {
+        format!("Tracker blocker is on (click to turn it off for {site})")
+    };
+    ui.shield.set_tooltip_text(Some(&tip));
     let (busy, total) = {
         let br = b.borrow();
         (br.downloads.iter().filter(|d| d["state"] == "progressing").count(), br.downloads.len())
@@ -1836,7 +1849,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
         Some(r) => WebView::builder().related_view(r).build(),
         None => {
             let ucm = make_ucm(&hook, id, &root);
-            extra::attach_filter(b, &ucm);
+            extra::attach_filter(b, id, &ucm);
             WebView::builder().web_context(&ctx).network_session(&ns).user_content_manager(&ucm).build()
         }
     };
@@ -4140,8 +4153,8 @@ fn wire_ui(b: &B, wid: u32) {
     {
         let b = c();
         ui.shield.connect_clicked(move |_| {
-            let on = s_bool(&b.borrow().settings, "privacy.blockTrackers", true);
-            data::apply_setting(&b, "privacy.blockTrackers", json!(!on));
+            set_cur(&b, wid);
+            extra::toggle_site_blocking(&b);
         });
     }
     { let b = c(); ui.star.connect_clicked(move |_| open_bookmark_popup(&b)); }

@@ -123,7 +123,7 @@ const ALLOW_BUILTIN: &[&str] = &["outlook.live.com", "outlook.office.com", "outl
 
 fn blocker_script(hosts: &[String], allow: &[String]) -> String {
     format!(
-        "(function(){{var A={},hn=location.hostname;for(var j=0;j<A.length;j++){{if(hn===A[j]||hn.endsWith('.'+A[j]))return}}var H={};function bad(u){{try{{var x=new URL(u,location.href);if(x.hostname===location.hostname)return false;var h=x.hostname;for(var i=0;i<H.length;i++){{if(h===H[i]||h.endsWith('.'+H[i]))return true}}}}catch(e){{}}return false}}\
+        "(function(){{var A={},hn=location.hostname.replace(/^www\\./,'');for(var j=0;j<A.length;j++){{if(hn===A[j]||hn.endsWith('.'+A[j]))return}}var H={};function bad(u){{try{{var x=new URL(u,location.href);if(x.hostname===location.hostname)return false;var h=x.hostname;for(var i=0;i<H.length;i++){{if(h===H[i]||h.endsWith('.'+H[i]))return true}}}}catch(e){{}}return false}}\
 var f=window.fetch;if(f)window.fetch=function(a){{var u=a&&a.url||a;if(bad(String(u)))return Promise.reject(new TypeError('blocked'));return f.apply(this,arguments)}};\
 var o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){{if(bad(String(u)))u='about:blank';return o.apply(this,arguments)}};\
 if(navigator.sendBeacon){{var sb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){{return bad(String(u))?false:sb(u,d)}}}}\
@@ -148,18 +148,74 @@ fn wanted(br: &Br) -> bool {
     s_bool(&br.settings, "privacy.blockTrackers", true)
 }
 
-pub fn attach_filter(b: &B, ucm: &UserContentManager) {
-    let (f, on) = {
-        let br = b.borrow();
-        (br.x.filter.clone(), wanted(&br))
-    };
-    if let (Some(f), true) = (f, on) {
-        ucm.add_script(&UserScript::new(&f, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+pub fn attach_filter(b: &B, id: u32, ucm: &UserContentManager) {
+    let script = filter_script(b);
+    if let Some(sc) = &script {
+        ucm.add_script(sc);
     }
+    b.borrow_mut().x.filters.push((id, ucm.clone(), script));
 }
 
-/// Already-open tabs keep the scripts they have; the setting applies to the next page load of new tabs.
-pub fn apply_blocker(_b: &B) {}
+fn filter_script(b: &B) -> Option<UserScript> {
+    let br = b.borrow();
+    br.x.filter.as_ref().filter(|_| wanted(&br)).map(|f| UserScript::new(f, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]))
+}
+
+/// Swap the blocker script in every open tab (it takes effect on the tab's next page load).
+pub fn apply_blocker(b: &B) {
+    let open: Vec<u32> = b.borrow().tabs.iter().map(|t| t.id).collect();
+    let old = std::mem::take(&mut b.borrow_mut().x.filters);
+    let mut keep = vec![];
+    for (id, ucm, sc) in old {
+        if !open.contains(&id) {
+            continue;
+        }
+        if let Some(sc) = sc {
+            ucm.remove_script(&sc);
+        }
+        let ns = filter_script(b);
+        if let Some(n) = &ns {
+            ucm.add_script(n);
+        }
+        keep.push((id, ucm, ns));
+    }
+    b.borrow_mut().x.filters = keep;
+}
+
+/// The name a site is allowed under: its host without www.
+pub fn site_key(url: &str) -> String {
+    if !is_web(url) {
+        return String::new();
+    }
+    host_of(url).split(':').next().unwrap_or("").trim_start_matches("www.").to_lowercase()
+}
+
+pub fn site_allowed(settings: &Value, site: &str) -> bool {
+    settings["privacy"]["allowSites"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().map(|s| s.trim_start_matches("www.").to_lowercase()) == Some(site.to_string())))
+}
+
+/// The shield button: blocker off / on for this site (as Electron), then reload. With the blocker off everywhere it turns it on.
+pub fn toggle_site_blocking(b: &B) {
+    let on = s_bool(&b.borrow().settings, "privacy.blockTrackers", true);
+    let view = active_view(b);
+    let site = site_key(&view.as_ref().and_then(|v| v.uri()).map(|s| s.to_string()).unwrap_or_default());
+    if !on {
+        data::apply_setting(b, "privacy.blockTrackers", json!(true));
+    } else if !site.is_empty() {
+        let mut list: Vec<Value> = b.borrow().settings["privacy"]["allowSites"].as_array().cloned().unwrap_or_default();
+        let before = list.len();
+        list.retain(|x| x.as_str().map(|s| s.trim_start_matches("www.").to_lowercase()) != Some(site.clone()));
+        if list.len() == before {
+            list.push(json!(site));
+        }
+        data::apply_setting(b, "privacy.allowSites", Value::Array(list));
+    } else {
+        return;
+    }
+    if let Some(v) = view {
+        v.reload();
+    }
+}
 
 pub fn settings_changed(b: &B, path: &str) {
     if path.starts_with("privacy.blockTrackers") {
