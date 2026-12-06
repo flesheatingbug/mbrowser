@@ -3988,6 +3988,14 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
 // ---------------------------------------------------------------- start up
 
 fn main() {
+    // NVIDIA: GStreamer picks the VA decoders that nvidia-vaapi-driver provides, and WebKit shows their frames
+    // as solid green. Decode video in software there instead (the user can still set the variable themselves).
+    if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
+        std::env::set_var(
+            "GST_PLUGIN_FEATURE_RANK",
+            "vah264dec:0,vah265dec:0,vavp8dec:0,vavp9dec:0,vaav1dec:0,vampeg2dec:0,vaapih264dec:0,vaapih265dec:0,vaapivp9dec:0,vaapiav1dec:0,nvh264dec:0,nvh265dec:0,nvvp9dec:0,nvav1dec:0",
+        );
+    }
     glib::set_prgname(Some("mbrowser-gtk4"));
     glib::set_application_name("mbrowser");
     gtk::init().expect("could not start GTK (is a display available?)");
