@@ -1,0 +1,44 @@
+name: Rust GTK4 AppImage
+on:
+  workflow_dispatch:
+  push:
+    paths: ['rust-gtk4/**', '.github/workflows/rust-gtk4-appimage.yml', 'page-preload.js', 'pages/**', 'assets/reader.js', 'assets/changelog.json']
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libfuse2t64 file
+          rustup update stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-gtk4
+      - name: Build
+        working-directory: rust-gtk4
+        run: cargo build --release
+      - name: Make AppDir
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/share/mbrowser/assets
+          cp rust-gtk4/target/release/mbrowser-gtk4 AppDir/usr/bin/
+          cp page-preload.js AppDir/usr/share/mbrowser/
+          cp -r pages AppDir/usr/share/mbrowser/pages
+          cp assets/icon.png assets/reader.js assets/changelog.json AppDir/usr/share/mbrowser/assets/
+          cp -r assets/icons assets/wallpapers AppDir/usr/share/mbrowser/assets/
+          cp assets/icons/color-128.png AppDir/mbrowser-gtk4.png
+          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=mbrowser (GTK4)' 'Comment=mbrowser on GTK 4 and WebKitGTK 6' \
+            'Exec=mbrowser-gtk4 %U' 'Icon=mbrowser-gtk4' 'StartupWMClass=mbrowser-gtk4' 'Categories=Network;WebBrowser;' \
+            'MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;' > AppDir/mbrowser-gtk4.desktop
+          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/mbrowser-gtk4" "$@"\n' > AppDir/AppRun
+          chmod +x AppDir/AppRun
+      - name: Pack AppImage
+        run: |
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run AppDir mbrowser-gtk4-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mbrowser-gtk4-appimage
+          path: mbrowser-gtk4-x86_64.AppImage
