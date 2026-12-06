@@ -2,6 +2,7 @@
   {
     "date": "2026-12-06",
     "items": [
+      "Settings: the section list on the left scrolls when the window is short, so every section can be reached.",
       "Desktop: right-click the tab bar (a tab, the empty space or the + button) for Reopen Closed Tab, which shows the tab it will bring back.",
       "Android: smoother scrolling on busy pages such as Reddit (the ad-hiding scan and the touch check now do far less work while you scroll)."
     ]
