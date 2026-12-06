@@ -129,6 +129,9 @@ struct Ui {
     menu: gtk::Button,
     maxi: gtk::Button,
     urlbox: gtk::Box,
+    /// the address bar with its loading fill on top
+    urlwrap: gtk::Overlay,
+    url_prog: gtk::ProgressBar,
     sec: gtk::DrawingArea,
     url: gtk::Entry,
     stack: gtk::Stack,
@@ -657,6 +660,9 @@ const BASE_CSS: &str = r#"
 .mb-sug .mb-dim { opacity: 0.6; font-size: 0.92em; }
 .mb-progress, .mb-progress trough, .mb-progress progress { min-height: 2px; }
 .mb-progress trough { background: transparent; }
+.mb-urlprog { margin: 0 4px; }
+.mb-urlprog trough { background: none; border: none; box-shadow: none; min-height: 34px; border-radius: 99px; }
+.mb-urlprog progress { background: alpha(@mb_accent, 0.22); border: none; box-shadow: none; min-height: 34px; border-radius: 99px; }
 .mb-menu button { padding: 6px 14px; }
 .mb-update { padding: 6px 12px; border-bottom: 1px solid alpha(currentColor, 0.15); }
 "#;
@@ -1112,7 +1118,12 @@ fn refresh_win(b: &B, wid: u32) {
     let hover = if is_cur { gest.unwrap_or(hover) } else { hover };
     ui.hover.set_text(&hover);
     ui.hover.set_visible(!hover.is_empty());
-    ui.progress.set_visible(loading && progress < 1.0);
+    let busy = loading && progress < 1.0;
+    // in the address bar when it is shown, else the thin line over the page
+    let in_bar = ui.urlwrap.is_visible() && ui.urlwrap.parent().is_some() && ui.toolbar.is_visible();
+    ui.url_prog.set_visible(busy && in_bar);
+    ui.url_prog.set_fraction(progress.max(0.08));
+    ui.progress.set_visible(busy && !in_bar);
     ui.progress.set_fraction(progress.max(0.08));
 }
 
@@ -1147,7 +1158,7 @@ fn build_toolbar(b: &B, wid: u32) {
             "forward" => Some(ui.fwd.clone().upcast()),
             "reload" => Some(ui.reload.clone().upcast()),
             "home" => Some(ui.home.clone().upcast()),
-            "address" => Some(ui.urlbox.clone().upcast()),
+            "address" => Some(ui.urlwrap.clone().upcast()),
             "shield" => Some(ui.shield.clone().upcast()),
             "downloads" => Some(ui.dl.clone().upcast()),
             "star" => Some(ui.star.clone().upcast()),
@@ -2910,6 +2921,16 @@ fn build_ui(root: &std::path::Path) -> Ui {
     urlbox.set_hexpand(true);
     urlbox.append(&sec);
     urlbox.append(&url);
+    // page loading fills the address bar from the left
+    let url_prog = gtk::ProgressBar::new();
+    url_prog.add_css_class("mb-urlprog");
+    url_prog.set_can_target(false);
+    url_prog.set_valign(gtk::Align::Fill);
+    url_prog.set_visible(false);
+    let urlwrap = gtk::Overlay::new();
+    urlwrap.set_hexpand(true);
+    urlwrap.set_child(Some(&urlbox));
+    urlwrap.add_overlay(&url_prog);
 
     // suggestions under the address bar (does not take the keyboard away from it)
     let sug_list = gtk::ListBox::new();
@@ -3058,7 +3079,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
 
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, stack, over, drop_zone, tl_btn, progress, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
