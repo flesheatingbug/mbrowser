@@ -131,7 +131,7 @@ struct Ui {
     urlbox: gtk::Box,
     /// the address bar with its loading fill on top
     urlwrap: gtk::Overlay,
-    url_prog: gtk::ProgressBar,
+    url_prog: gtk::DrawingArea,
     sec: gtk::DrawingArea,
     url: gtk::Entry,
     stack: gtk::Stack,
@@ -660,12 +660,28 @@ const BASE_CSS: &str = r#"
 .mb-sug .mb-dim { opacity: 0.6; font-size: 0.92em; }
 .mb-progress, .mb-progress trough, .mb-progress progress { min-height: 2px; }
 .mb-progress trough { background: transparent; }
-.mb-urlprog { margin: 0 4px; }
-.mb-urlprog trough { background: none; border: none; box-shadow: none; min-height: 34px; border-radius: 99px; }
-.mb-urlprog progress { background: alpha(@mb_accent, 0.22); border: none; box-shadow: none; min-height: 34px; border-radius: 99px; }
+.mb-urlprog { margin: 0 4px; color: alpha(@mb_accent, 0.25); }
 .mb-menu button { padding: 6px 14px; }
 .mb-update { padding: 6px 12px; border-bottom: 1px solid alpha(currentColor, 0.15); }
 "#;
+
+/// The loading fill in the address bar: follows the pill's rounded left end, flat leading edge.
+/// The fraction is the widget name; the colour comes from CSS (`.mb-urlprog { color }`).
+fn draw_url_progress(a: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: i32, h: i32) {
+    let frac: f64 = a.widget_name().parse().unwrap_or(0.0);
+    let (w, h) = (w as f64, h as f64);
+    let r = h / 2.0;
+    // clip to the address bar's pill shape, then fill up to the fraction
+    cr.new_sub_path();
+    cr.arc(r, r, r, std::f64::consts::FRAC_PI_2, 3.0 * std::f64::consts::FRAC_PI_2);
+    cr.arc(w - r, r, r, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+    cr.close_path();
+    cr.clip();
+    let c = a.color();
+    cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, c.alpha() as f64);
+    cr.rectangle(0.0, 0.0, w * frac.clamp(0.0, 1.0), h);
+    let _ = cr.fill();
+}
 
 fn system_css() -> String {
     format!(
@@ -1122,14 +1138,18 @@ fn refresh_win(b: &B, wid: u32) {
     // in the address bar when it is shown, else the thin line over the page
     let in_bar = ui.urlwrap.is_visible() && ui.urlwrap.parent().is_some() && ui.toolbar.is_visible();
     ui.url_prog.set_visible(busy && in_bar);
-    ui.url_prog.set_fraction(progress.max(0.08));
+    let f = format!("{:.3}", progress.max(0.08));
+    if ui.url_prog.widget_name() != f {
+        ui.url_prog.set_widget_name(&f);
+        ui.url_prog.queue_draw();
+    }
     ui.progress.set_visible(busy && !in_bar);
     ui.progress.set_fraction(progress.max(0.08));
 }
 
 /// Put the toolbar buttons in the order the settings ask for.
 fn build_toolbar(b: &B, wid: u32) {
-    let Some((ui, order, key, prof)) = ({
+    let Some((ui, order, key, prof, logo)) = ({
         let br = b.borrow();
         let tb = &br.settings["appearance"]["toolbar"];
         let mut order: Vec<String> = tb["order"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
@@ -1141,11 +1161,22 @@ fn build_toolbar(b: &B, wid: u32) {
         }
         let shown: Vec<String> = order.into_iter().filter(|k| k == "address" || tb[k.as_str()].as_bool().unwrap_or(k == "home")).collect();
         let prof = br.prof_name.clone();
-        let key = format!("{}|{}", shown.join(","), prof);
-        br.wins.iter().find(|w| w.id == wid).filter(|w| w.tool_key != key).map(|w| (w.ui.clone(), shown, key, prof))
+        // the menu logo follows the program icon setting (appearance.icon, white "m" by default)
+        let kind = s_str(&br.settings, "appearance.icon");
+        let kind = if kind.is_empty() { "white-m".to_string() } else { kind };
+        let logo = match kind.as_str() {
+            "color" | "blue" | "white" | "blue-m" | "white-m" => br.root.join(format!("assets/icons/{kind}.png")),
+            _ => br.root.join("assets/icon.png"),
+        };
+        let key = format!("{}|{}|{}", shown.join(","), prof, kind);
+        br.wins.iter().find(|w| w.id == wid).filter(|w| w.tool_key != key).map(|w| (w.ui.clone(), shown, key, prof, logo))
     }) else {
         return;
     };
+    let (ui, order, key, prof, logo) = (ui, order, key, prof, logo);
+    if let Some(img) = ui.menu.child().and_then(|c| c.downcast::<gtk::Image>().ok()) {
+        img.set_from_file(Some(&logo));
+    }
     if let Some(w) = b.borrow_mut().wins.iter_mut().find(|w| w.id == wid) {
         w.tool_key = key;
     }
@@ -2680,6 +2711,23 @@ fn send(b: &B, ch: &str, a: &[Value]) {
             let u = arg_str(a, 0);
             new_tab(b, if u.is_empty() { None } else { Some(&u) }, false, false);
         }
+        // speed dial / bookmarks: open in a new tab, a background tab (middle-click), or here
+        "panel:open" => {
+            let (u, mode) = (arg_str(a, 0), arg_str(a, 1));
+            if !(is_web(&u) || u.starts_with("my://")) {
+                return;
+            }
+            let (act, private) = {
+                let br = b.borrow();
+                (br.active, br.tabs.iter().find(|t| t.id == br.active).is_some_and(|t| t.private))
+            };
+            match mode.as_str() {
+                "tab" | "background" => {
+                    open_tab(b, NewTab { url: Some(&u), private, background: mode == "background", opener: Some(act), ..Default::default() });
+                }
+                _ => go(b, &u),
+            }
+        }
         "tab:new-private" => {
             new_tab(b, None, true, false);
         }
@@ -2922,11 +2970,11 @@ fn build_ui(root: &std::path::Path) -> Ui {
     urlbox.append(&sec);
     urlbox.append(&url);
     // page loading fills the address bar from the left
-    let url_prog = gtk::ProgressBar::new();
+    let url_prog = gtk::DrawingArea::new();
     url_prog.add_css_class("mb-urlprog");
     url_prog.set_can_target(false);
-    url_prog.set_valign(gtk::Align::Fill);
     url_prog.set_visible(false);
+    url_prog.set_draw_func(draw_url_progress);
     let urlwrap = gtk::Overlay::new();
     urlwrap.set_hexpand(true);
     urlwrap.set_child(Some(&urlbox));
