@@ -116,15 +116,16 @@ function tick(){var best=null,ba=0;[].forEach.call(document.querySelectorAll('vi
 setInterval(tick,500);['touchstart','pointerdown','mousemove'].forEach(function(t){addEventListener(t,wake,{passive:true,capture:true})});
 document.addEventListener('play',wake,true);document.addEventListener('pause',wake,true);addEventListener('scroll',tick,{passive:true});tick()})()"""
     private val DRAG_GUARD_JS = """(function(){if(window.__mbRef)return;window.__mbRef=1;
-      function bad(e){for(var n=e;n&&n.nodeType===1;n=n.parentElement){var t=n.tagName;
+      function bad(e){var d=0;for(var n=e;n&&n.nodeType===1&&d<10;n=n.parentElement,d++){var t=n.tagName;
         if(t==='VIDEO'||t==='AUDIO'||t==='CANVAS'||n.draggable)return true;
         var c=(typeof n.className==='string'?n.className:'')+' '+(n.id||'');
         if(/player|drag|slider|carousel|swipe|map|sheet|drawer/i.test(c))return true;
         var cs=getComputedStyle(n);if(cs.touchAction==='none')return true;
         if((cs.overflowY==='auto'||cs.overflowY==='scroll')&&n.scrollHeight>n.clientHeight&&n.scrollTop>0)return true;}
         return false;}
-      document.addEventListener('touchstart',function(e){try{mbNative.blockRefresh(bad(e.target));}catch(x){}},{passive:true,capture:true});
-      document.addEventListener('touchend',function(){try{mbNative.blockRefresh(false);}catch(x){}},{passive:true,capture:true});
+      var last=false;function tell(v){if(v===last)return;last=v;try{mbNative.blockRefresh(v);}catch(x){}}
+      document.addEventListener('touchstart',function(e){tell(bad(e.target));},{passive:true,capture:true});
+      document.addEventListener('touchend',function(){tell(false);},{passive:true,capture:true});
     })();"""
     // Hides the page's ad elements using the filter lists (asked for in small batches through the bridge).
     private val HIDE_JS = """(function(){if(window.__mbCos)return;window.__mbCos=1;
@@ -136,8 +137,11 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         if(!first&&!ids.length&&!cls.length)return;
         try{var css=mbNative.cosmetic(location.hostname,JSON.stringify(ids),JSON.stringify(cls),first?1:0);
           if(css)st.appendChild(document.createTextNode(css));}catch(x){}}
-      run(true);var t=null;
-      try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(function(){run(false)},400);}).observe(document.documentElement,{childList:true,subtree:true});}catch(x){}
+      run(true);var t=null,lastRun=Date.now();
+      // feeds (Reddit and others) change all the time while you scroll: rescan rarely and only when the browser is idle, so scrolling stays smooth
+      function later(){t=null;var go=function(){lastRun=Date.now();run(false)};
+        if(window.requestIdleCallback)requestIdleCallback(go,{timeout:3000});else go();}
+      try{new MutationObserver(function(){if(t)return;t=setTimeout(later,Math.max(1500,3000-(Date.now()-lastRun)));}).observe(document.documentElement,{childList:true,subtree:true});}catch(x){}
     })();"""
     private val PRIVATE_PROFILE = "private"
     private val ACTION_CLOSE_PRIVATE = "app.mbrowser.CLOSE_PRIVATE"

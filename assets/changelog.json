@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-06",
+    "items": [
+      "Android: smoother scrolling on busy pages such as Reddit (the ad-hiding scan and the touch check now do far less work while you scroll)."
+    ]
+  },
+  {
     "date": "2026-12-05",
     "items": [
       "Hide cookie pop-ups no longer leaves the page dimmed and blurred (omniplex.ie): the leftover backdrop is removed too.",
