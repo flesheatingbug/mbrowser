@@ -456,7 +456,7 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
                 None => json!({"error": "unknown icon"}),
             }
         }
-        "thumb:refresh" | "wallpaper:pick" => json!(false),
+        "thumb:refresh" => json!(false),
         "app:relaunch" => {
             spawn_self(&[format!("--profile={}", profile_id())], None);
             save_all(&b.borrow());

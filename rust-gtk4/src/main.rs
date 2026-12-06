@@ -19,6 +19,9 @@ mod pwui;
 mod ctxmenu;
 mod tablist;
 mod lock;
+mod wallpaper;
+mod siteinfo;
+mod favicons;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -598,8 +601,9 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
             nf
         }
         "wallpaper" => {
-            let id = path.trim_start_matches('/');
-            read(root.join(format!("assets/wallpapers/{id}.jpg"))).map(|d| (d, "image/jpeg")).unwrap_or(nf)
+            let id = path.trim_start_matches('/').to_string();
+            drop(br);
+            wallpaper::serve(b, &root, &id).unwrap_or(nf)
         }
         h if PAGES.contains(&h) => read(root.join(format!("pages/{h}.html"))).map(|d| (d, "text/html; charset=utf-8")).unwrap_or(nf),
         _ => nf,
@@ -726,6 +730,9 @@ const BASE_CSS: &str = r#"
 .mb-inurl.mb-on { color: @mb_accent; }
 .mb-url .mb-ico.mb-secure { color: #3fb950; opacity: 1; }
 .mb-eng { min-width: 22px; min-height: 22px; padding: 0; border-radius: 6px; font-weight: bold; font-size: 0.85em; background: alpha(@mb_accent, 0.18); color: @mb_accent; }
+.mb-eng.mb-eng-pic { background: transparent; }
+.mb-eng.mb-eng-pic:hover { background: alpha(@mb_accent, 0.12); }
+.mb-siteinfo .heading { font-weight: bold; font-size: 1.05em; }
 .mb-dlring, .mb-fx { color: @mb_accent; }
 .mb-urlprog { margin: 0 4px; color: alpha(@mb_accent, 0.25); }
 .mb-menu button { padding: 6px 14px; }
@@ -1267,8 +1274,23 @@ fn refresh_win(b: &B, wid: u32) {
         let e = engine(&st, None);
         let name = e["name"].as_str().unwrap_or("?").to_string();
         let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-        if ui.eng.label().as_deref() != Some(letter.as_str()) {
-            ui.eng.set_label(&letter);
+        let host = favicons::host_for(e["url"].as_str().unwrap_or(""));
+        drop(br);
+        // the engine's own icon once we have it, its first letter until then
+        let want = format!("icon:{host}");
+        match favicons::image(b, &host, 16) {
+            Some(img) if ui.eng.widget_name() != want.as_str() => {
+                ui.eng.set_child(Some(&img));
+                ui.eng.set_widget_name(&want);
+                ui.eng.add_css_class("mb-eng-pic");
+            }
+            Some(_) => {}
+            None if ui.eng.label().as_deref() != Some(letter.as_str()) => {
+                ui.eng.set_label(&letter);
+                ui.eng.set_widget_name("");
+                ui.eng.remove_css_class("mb-eng-pic");
+            }
+            None => {}
         }
         ui.eng.set_tooltip_text(Some(&format!("Searching with {name} (click to change)")));
     }
@@ -2287,17 +2309,34 @@ fn item(label: &str, f: impl Fn() + 'static) -> Item {
 
 /// A small popup menu of flat buttons. "-" makes a separator.
 fn popup_menu(parent: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, items: Vec<Item>) {
+    popup_menu_icons(parent, at, items.into_iter().map(|i| (i, None)).collect());
+}
+
+/// Like popup_menu, with an optional picture at the start of each row.
+fn popup_menu_icons(parent: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, items: Vec<(Item, Option<gtk::Widget>)>) {
     let pop = gtk::Popover::new();
     pop.set_has_arrow(false);
     pop.add_css_class("mb-menu");
     let bx = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    for (label, f) in items {
+    let any_icon = items.iter().any(|x| x.1.is_some());
+    for ((label, f), icon) in items {
         if label == "-" {
             bx.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
             continue;
         }
         let (text, keys) = label.split_once('\t').unwrap_or((label.as_str(), ""));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        if any_icon {
+            // keep the names lined up when a site has no icon (yet)
+            let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            slot.set_size_request(16, 16);
+            slot.set_valign(gtk::Align::Center);
+            if let Some(i) = icon {
+                slot.append(&i);
+            }
+            row.set_spacing(10);
+            row.append(&slot);
+        }
         let l = gtk::Label::new(Some(text));
         l.set_xalign(0.0);
         l.set_hexpand(true);
@@ -2396,9 +2435,10 @@ fn engine_menu(b: &B, btn: &gtk::Button) {
     for e in list {
         let id = e["id"].as_str().unwrap_or("").to_string();
         let nick = e["nick"].as_str().unwrap_or("");
-        let label = format!("{}{}{}", if id == cur { "✓ " } else { "    " }, e["name"].as_str().unwrap_or(&id), if nick.is_empty() { String::new() } else { format!("\t{nick}") });
+        let label = format!("{}{}{}", e["name"].as_str().unwrap_or(&id), if id == cur { "  ✓" } else { "" }, if nick.is_empty() { String::new() } else { format!("\t{nick}") });
+        let icon = favicons::image(b, &favicons::host_for(e["url"].as_str().unwrap_or("")), 16).map(|i| i.upcast::<gtk::Widget>());
         let b = b.clone();
-        items.push(item(&label, move || {
+        items.push((item(&label, move || {
             let remember = s_bool(&b.borrow().settings, "search.rememberSwitched", false);
             if remember {
                 b.borrow_mut().x.engine_temp = None;
@@ -2409,9 +2449,9 @@ fn engine_menu(b: &B, btn: &gtk::Button) {
             }
             push(&b);
             focus_url(&b);
-        }));
+        }), icon));
     }
-    popup_menu(btn, None, items);
+    popup_menu_icons(btn, None, items);
 }
 
 fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
@@ -2982,7 +3022,7 @@ fn ipc(b: &B, tab: u32, text: &str) {
     }
     if m["k"] == "i" {
         let id = m["id"].as_u64().unwrap_or(0);
-        if sync::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) {
+        if sync::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) || wallpaper::async_invoke(b, &ch, &args, &src, id) {
             return;
         }
         if ch == "folder:pick" {
@@ -3079,6 +3119,9 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
         return v;
     }
     if let Some(v) = lock::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = wallpaper::invoke(b, ch, a) {
         return v;
     }
     if let Some(v) = data::invoke(b, ch, a) {
@@ -3705,6 +3748,7 @@ fn wire_ui(b: &B, wid: u32) {
     }
     gestures::wire(b, wid, &ui);
     { let b = c(); ui.tl_btn.connect_clicked(move |btn| tablist::open(&b, btn)); }
+    siteinfo::attach(b, wid, &ui.sec);
     { let b = c(); ui.eng.connect_clicked(move |btn| { set_cur(&b, wid); engine_menu(&b, btn); }); }
     { let b = c(); ui.st_cog.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://settings"); }); }
     { let b = c(); ui.st_lock.connect_clicked(move |_| lock::lock_now(&b)); }

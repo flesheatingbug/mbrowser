@@ -767,6 +767,7 @@ dependencies = [
  "aes-gcm",
  "base64",
  "getrandom",
+ "gio",
  "gtk4",
  "scrypt",
  "serde_json",
