@@ -666,7 +666,8 @@ fn system_css() -> String {
         "@define-color mb_accent @theme_selected_bg_color;
 {BASE_CSS}
 .mb-titlebar {{ background: shade(@theme_bg_color, 0.9); }}
-.mb-tab {{ color: alpha(@theme_fg_color, 0.75); }}
+.mb-tab, .mb-tlbtn {{ color: alpha(@theme_fg_color, 0.75); }}
+.mb-tlbtn:hover {{ color: @theme_fg_color; }}
 .mb-tab:hover {{ background: alpha(@theme_fg_color, 0.06); }}
 .mb-tab.active {{ background: @theme_bg_color; color: @theme_fg_color; }}
 .mb-toolbar {{ background: @theme_bg_color; border-bottom: 1px solid alpha(@theme_fg_color, 0.12); }}
@@ -689,6 +690,8 @@ fn themed_css(t: &Value) -> String {
 .mb-tab:hover {{ background: alpha({fg}, 0.06); }}
 .mb-tab.active {{ background: {active}; color: {fg}; }}
 .mb-plus, .mb-win, .mb-tab button {{ color: {fg}; }}
+.mb-titlebar .mb-tlbtn {{ color: {muted}; }}
+.mb-titlebar .mb-tlbtn:hover {{ color: {fg}; background: alpha({fg}, 0.08); }}
 .mb-toolbar {{ background: {active}; color: {fg}; border-bottom: 1px solid {line}; }}
 .mb-toolbar > button {{ color: {fg}; }}
 .mb-toolbar > button:disabled {{ color: alpha({fg}, 0.35); }}
@@ -1624,7 +1627,22 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
                 return false;
             }
             let Some(nd) = d.downcast_ref::<webkit6::NavigationPolicyDecision>() else { return false };
-            let uri = nd.navigation_action().and_then(|mut a| a.request()).and_then(|r| r.uri()).map(|s| s.to_string()).unwrap_or_default();
+            let uri = nd.navigation_action().and_then(|a| a.request()).and_then(|r| r.uri()).map(|s| s.to_string()).unwrap_or_default();
+            // middle-click (or Ctrl+click) on a link opens it in a background tab
+            let bg = nd.navigation_action().is_some_and(|a| {
+                a.navigation_type() == webkit6::NavigationType::LinkClicked
+                    && (a.mouse_button() == 2 || (a.mouse_button() == 1 && a.modifiers() & gdk::ModifierType::CONTROL_MASK.bits() != 0))
+            });
+            if bg && is_web(&uri) {
+                d.ignore();
+                let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
+                let win = tab_win(&b.borrow(), id);
+                let b = b.clone();
+                glib::idle_add_local_once(move || {
+                    open_tab(&b, NewTab { url: Some(&uri), private, background: true, win, opener: Some(id), ..Default::default() });
+                });
+                return true;
+            }
             let scheme = uri.split(':').next().unwrap_or("").to_lowercase();
             if uri.is_empty() || INTERNAL_SCHEMES.contains(&scheme.as_str()) {
                 return false;
@@ -2851,8 +2869,9 @@ fn build_ui(root: &std::path::Path) -> Ui {
     drag_area.set_size_request(48, -1);
     drag_area.set_child(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
     // All Tabs / Recently closed
-    let tl_btn = icon_button("tablist", "All tabs and recently closed (Ctrl+Shift+A)");
+    let tl_btn = icon_button("down", "All tabs and recently closed (Ctrl+Shift+A)");
     tl_btn.add_css_class("mb-plus");
+    tl_btn.add_css_class("mb-tlbtn");
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("mb-titlebar");
     bar.append(&menu);
@@ -3081,16 +3100,25 @@ fn wire_ui(b: &B, wid: u32) {
         press.connect_pressed(move |_, _, _, _| set_cur(&b, wid));
         ui.win.add_controller(press);
     }
-    // the mouse wheel over the tab strip scrolls the tabs (tabs.wheelScrolls)
+    // the mouse wheel over the tab strip switches tabs, wrapping round from the last to the first (tabs.wheelScrolls)
     {
         let sc = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         let b = c();
-        let adj = ui.strip_scroll.hadjustment();
+        let acc = std::cell::Cell::new(0.0f64);
         sc.connect_scroll(move |_, dx, dy| {
             if !s_bool(&b.borrow().settings, "tabs.wheelScrolls", true) {
                 return glib::Propagation::Proceed;
             }
-            adj.set_value(adj.value() + (dx + dy) * 48.0);
+            // touchpads send small steps: one tab per notch's worth
+            let v = acc.get() + dx + dy;
+            let steps = v.trunc() as i32;
+            acc.set(v - steps as f64);
+            if steps != 0 {
+                set_cur(&b, wid);
+                for _ in 0..steps.abs() {
+                    cycle(&b, steps.signum());
+                }
+            }
             glib::Propagation::Stop
         });
         ui.strip_scroll.add_controller(sc);
