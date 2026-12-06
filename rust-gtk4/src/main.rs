@@ -2464,6 +2464,7 @@ fn main_menu(b: &B) {
         { let b = c(); item("Bookmarks", move || open_page(&b, "my://bookmarks")) },
         { let b = c(); item("History\tCtrl+H", move || open_page(&b, "my://history")) },
         { let b = c(); item("Downloads\tCtrl+J", move || open_page(&b, "my://downloads")) },
+        { let b = c(); item("Passwords", move || open_page(&b, "my://passwords")) },
         { let b = c(); item("Notes", move || open_page(&b, "my://notes")) },
         item("-", || {}),
         { let b = c(); item("Find in page\tCtrl+F", move || open_find(&b)) },
@@ -3852,8 +3853,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
     upd_label.set_wrap(true);
     let upd_go = gtk::Button::with_label("Update and restart");
     upd_go.add_css_class("suggested-action");
-    let upd_later = gtk::Button::with_label("Later");
-    upd_later.add_css_class("flat");
+    let upd_later = icon_button("close", "Close");
     let upd_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     upd_box.add_css_class("mb-update");
     upd_box.append(&upd_label);
@@ -4093,7 +4093,32 @@ fn wire_ui(b: &B, wid: u32) {
         ui.over.add_controller(sc);
     }
 
-    { let b = c(); ui.plus.connect_clicked(move |_| { new_tab(&b, None, false, false); }); }
+    {
+        // next to a private tab, + opens another private tab
+        let b = c();
+        ui.plus.connect_clicked(move |_| {
+            set_cur(&b, wid);
+            let private = { let br = b.borrow(); br.tabs.iter().find(|t| t.id == br.active).is_some_and(|t| t.private) };
+            new_tab(&b, None, private, false);
+        });
+    }
+    {
+        // right-click on +: a normal or a private tab
+        let b = c();
+        let rc = gtk::GestureClick::new();
+        rc.set_button(3);
+        let plus = ui.plus.clone();
+        rc.connect_pressed(move |g, _, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            set_cur(&b, wid);
+            let (b1, b2) = (b.clone(), b.clone());
+            popup_menu(&plus, None, vec![
+                item("New tab\tCtrl+T", move || { new_tab(&b1, None, false, false); }),
+                item("New private tab", move || { new_tab(&b2, None, true, false); }),
+            ]);
+        });
+        ui.plus.add_controller(rc);
+    }
     { let b = c(); ui.back.connect_clicked(move |_| go_back(&b)); }
     { let b = c(); ui.fwd.connect_clicked(move |_| { if let Some(v) = active_view(&b) { v.go_forward(); } }); }
     {

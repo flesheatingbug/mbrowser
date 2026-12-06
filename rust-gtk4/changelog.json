@@ -2,6 +2,7 @@
   {
     "date": "2026-12-06",
     "items": [
+      "Main menu has Passwords; right-click + for a new or private tab, and + next to a private tab opens a private tab; the bar at the top closes with ×.",
       "Uploading your own profile photo works (the picked file was ignored). NVIDIA: video no longer plays green.",
       "Home network mode: sign in under Settings > Home network, then the status-bar chip opens 192.168.x.x, router.lan and similar addresses on your home network through your server.",
       "Add a profile: use an existing profile from your server, make a new one on it, or sign in to another server.",
