@@ -713,10 +713,8 @@ fn refresh(b: &B) {
         ui.strip.append(&ui.plus);
         b.borrow_mut().strip_order = order;
     }
-    let mut avail = ui.strip_scroll.width();
-    if avail < 100 {
-        avail = ui.win.width() - 160;
-    }
+    // the room left beside the logo, the drag space and the window buttons
+    let avail = (ui.win.width() - 280).max(200);
     let pinned = snaps.iter().filter(|s| s.pinned).count() as i32;
     let n = (snaps.len() as i32 - pinned).max(1);
     let tw = ((avail - 44 - pinned * 46) / n).clamp(100, 240);
@@ -1233,6 +1231,14 @@ fn scroll_to_tab(b: &B, id: u32) {
 }
 
 fn close_tab(b: &B, id: u32) {
+    // closing the last tab leaves a fresh speed dial instead of closing the browser
+    let last = {
+        let br = b.borrow();
+        br.tabs.len() == 1 && br.tabs[0].id == id
+    };
+    if last {
+        new_tab(b, None, false, false);
+    }
     let (ui, view, next, empty) = {
         let mut br = b.borrow_mut();
         let Some(pos) = br.tabs.iter().position(|t| t.id == id) else { return };
@@ -2007,7 +2013,8 @@ fn build_ui(root: &std::path::Path) -> Ui {
     strip.add_css_class("mb-strip");
     let strip_scroll = gtk::ScrolledWindow::new();
     strip_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-    strip_scroll.set_hexpand(true);
+    strip_scroll.set_hexpand(false);
+    strip_scroll.set_propagate_natural_width(true);
     strip_scroll.set_child(Some(&strip));
     let plus = icon_button("plus", "New tab (Ctrl+T)");
     plus.add_css_class("mb-plus");
@@ -2043,14 +2050,19 @@ fn build_ui(root: &std::path::Path) -> Ui {
         let w = win.clone();
         closew.connect_clicked(move |_| w.close());
     }
+    // only the empty space after the tabs moves the window (double-click maximises), so dragging a tab
+    // reorders tabs instead of moving the window
+    let drag_area = gtk::WindowHandle::new();
+    drag_area.set_hexpand(true);
+    drag_area.set_size_request(48, -1);
+    drag_area.set_child(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("mb-titlebar");
     bar.append(&menu);
     bar.append(&strip_scroll);
+    bar.append(&drag_area);
     bar.append(&winbtns);
-    let handle = gtk::WindowHandle::new();
-    handle.set_child(Some(&bar));
-    win.set_titlebar(Some(&handle));
+    win.set_titlebar(Some(&bar));
 
     // toolbar
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
