@@ -37,6 +37,9 @@ thread_local! {
 pub fn attach(hook: &Hook, owner: u32, ucm: &UserContentManager) {
     ucm.add_script(&UserScript::for_world(LOGIN_JS, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::End, WORLD, &[], &[]));
     ucm.register_script_message_handler("mbpw", Some(WORLD));
+    // what is under the pointer for the right-click menu: kept at once, the menu is asked for right after
+    ucm.register_script_message_handler("mbctx", Some(WORLD));
+    ucm.connect_script_message_received(Some("mbctx"), |_, v| ctxmenu::note(&v.to_str()));
     let hook = hook.clone();
     let weak = ucm.downgrade();
     ucm.connect_script_message_received(Some("mbpw"), move |_, v| {

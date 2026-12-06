@@ -16,6 +16,7 @@ mod sync;
 mod update;
 mod vault;
 mod pwui;
+mod ctxmenu;
 mod tablist;
 
 use gtk::prelude::*;
@@ -407,7 +408,7 @@ fn host_port(t: &str) -> bool {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         let after = &rest[digits.len()..];
         return !h.is_empty()
-            && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
             && (2..=5).contains(&digits.len())
             && (after.is_empty() || after.starts_with('/'));
     }
@@ -1746,6 +1747,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
     }
     view.set_hexpand(true);
     view.set_vexpand(true);
+    ctxmenu::attach(b, &view, id);
 
     {
         let b = b.clone();
@@ -1801,6 +1803,10 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
                     let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
                     with_tab(&b, id, |t| t.url = u.clone());
                     pwui::page_changed(&b, id);
+                    // "Identify this page as": a site with its own identity loads again with it
+                    if ctxmenu::apply(&b, v, &u) {
+                        v.reload();
+                    }
                     apply_zoom(&b, v, &u);
                     hide_cookie_banners(&b, v);
                     let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
@@ -2342,6 +2348,7 @@ fn main_menu(b: &B) {
         { let b = c(); item("Capture page screenshot\tCtrl+Shift+S", move || screenshot(&b)) },
         { let b = c(); item("Full screen\tF11", move || toggle_fullscreen(&b)) },
         { let b = c(); item("View page source\tCtrl+U", move || view_source(&b)) },
+        { let b = c(); let m = ui.menu.clone(); item("Identify this page as…", move || ctxmenu::identity_menu(&b, m.upcast_ref())) },
         { let b = c(); item("Developer tools\tF12", move || dev_tools(&b)) },
         item("-", || {}),
         { let b = c(); item("Profiles", move || open_page(&b, "my://profiles")) },
@@ -3735,6 +3742,29 @@ fn wire_ui(b: &B, wid: u32) {
             b.borrow_mut().url_dirty = true;
             update_suggestions(&b);
         });
+    }
+    {
+        // right-click in the address bar: Paste and Go after GTK's own cut / copy / paste
+        let b = c();
+        let menu = gio::Menu::new();
+        menu.append(Some("Paste and Go"), Some("mb.pastego"));
+        ui.url.set_extra_menu(Some(&menu));
+        let grp = gio::SimpleActionGroup::new();
+        let a = gio::SimpleAction::new("pastego", None);
+        a.connect_activate(move |_, _| {
+            let Some(d) = gdk::Display::default() else { return };
+            let b = b.clone();
+            d.clipboard().read_text_async(None::<&gio::Cancellable>, move |r| {
+                if let Ok(Some(t)) = r {
+                    let t = t.trim().to_string();
+                    if !t.is_empty() {
+                        go(&b, &t);
+                    }
+                }
+            });
+        });
+        grp.add_action(&a);
+        ui.url.insert_action_group("mb", Some(&grp));
     }
     {
         let b = c();

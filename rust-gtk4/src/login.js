@@ -103,6 +103,25 @@
     if (f && val) setValue(f, val);
   };
 
+  // the right-click menu wants the selection and the word under the pointer (a web address written as text)
+  window.addEventListener('contextmenu', (e) => {
+    let word = '';
+    try {
+      const r = document.caretRangeFromPoint(e.clientX, e.clientY);
+      if (r && r.startContainer.nodeType === 3) {
+        const t = r.startContainer.textContent, bad = /[\s<>"'`]/;
+        let a = r.startOffset, b = a;
+        while (a > 0 && !bad.test(t[a - 1])) a--;
+        while (b < t.length && !bad.test(t[b])) b++;
+        const w = document.createRange();
+        w.setStart(r.startContainer, a); w.setEnd(r.startContainer, b);
+        const hit = [...w.getClientRects()].some((q) => e.clientX >= q.left - 2 && e.clientX <= q.right + 2 && e.clientY >= q.top - 2 && e.clientY <= q.bottom + 2);
+        if (hit) word = t.slice(a, b);
+      }
+    } catch (err) { /* ignore */ }
+    try { window.webkit.messageHandlers.mbctx.postMessage(JSON.stringify({ sel: String(window.getSelection() || '').trim().slice(0, 2000), word })); } catch (err) { /* gone */ }
+  }, true);
+
   window.__mbpw = {
     fill(d) {
       if (!d || typeof d.password !== 'string') return;
