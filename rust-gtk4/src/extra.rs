@@ -47,7 +47,7 @@ pub fn toggle_reader(b: &B) {
 
 // ---------------------------------------------------------------- stacks
 
-fn prune_stacks(br: &mut Br) {
+pub fn prune_stacks(br: &mut Br) {
     let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for t in &br.tabs {
         if let Some(g) = &t.group {

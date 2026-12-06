@@ -10,8 +10,11 @@
 mod data;
 mod extra;
 mod icons;
+mod gestures;
+mod split;
 mod sync;
 mod update;
+mod tablist;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -59,6 +62,9 @@ struct Tab {
     opener: Option<u32>,
     /// restored in the background and not loaded yet (tabs.lazyBackground)
     pending: Option<String>,
+    /// what is under the mouse (for the gesture context menu): image address, editable field, selected text
+    hit_img: String,
+    hit_edit: bool,
     w: TabW,
 }
 
@@ -70,6 +76,20 @@ struct Win {
     strip_order: Vec<u32>,
     tool_key: String,
     private: bool,
+    /// tabs shown side by side (split view), left to right
+    split: Vec<u32>,
+    split_root: Option<gtk::Widget>,
+    split_cols: Vec<(u32, gtk::Box)>,
+}
+
+/// A tab being dragged: who took the drop, and the stack dwell (0.7 s over the middle of another tab).
+#[derive(Default)]
+pub struct DragSt {
+    pub src: Option<u32>,
+    pub taken: bool,
+    pub user_cancel: bool,
+    pub dwell: Option<(u32, bool, u64)>,
+    pub token: u64,
 }
 
 #[derive(Default)]
@@ -86,6 +106,8 @@ struct Ext {
     syncing: bool,
     remote_tabs: Value,
     filter: Option<String>,
+    /// folded sections of the All Tabs list
+    tl_fold: std::collections::HashSet<String>,
 }
 
 /// Handles to the native widgets (cheap to clone out of the state before touching them).
@@ -110,6 +132,9 @@ struct Ui {
     sec: gtk::DrawingArea,
     url: gtk::Entry,
     stack: gtk::Stack,
+    over: gtk::Overlay,
+    drop_zone: gtk::Box,
+    tl_btn: gtk::Button,
     progress: gtk::ProgressBar,
     hover: gtk::Label,
     sug_pop: gtk::Popover,
@@ -146,7 +171,11 @@ pub struct Br {
     bookmarks: Vec<Value>,
     history: Vec<Value>,
     downloads: Vec<Value>,
-    closed: Vec<String>,
+    /// recently closed tabs ({url, title}), newest last, kept across restarts (closed.json)
+    closed: Vec<Value>,
+    drag: DragSt,
+    /// a mouse gesture in progress: tab, start point, last point, directions
+    gest: Option<(u32, f64, f64, f64, f64, String)>,
     themes: Vec<Value>,
     root: PathBuf,
     data: PathBuf,
@@ -290,13 +319,12 @@ fn save_all(br: &Br) {
         .iter()
         .filter(|w| !w.private)
         .map(|w| {
-            let tabs: Vec<Value> = br
-                .tabs
+            let kept: Vec<&Tab> = br.tabs.iter().filter(|t| t.win == w.id && !t.private && (is_web(&t.url) || t.pending.is_some())).collect();
+            let tabs: Vec<Value> = kept
                 .iter()
-                .filter(|t| t.win == w.id && !t.private && (is_web(&t.url) || t.pending.is_some()))
                 .map(|t| {
                     let url = t.pending.clone().unwrap_or_else(|| t.url.clone());
-                    json!({"url": url, "pinned": t.pinned, "title": t.custom, "t": t.title, "active": t.id == w.active})
+                    json!({"url": url, "pinned": t.pinned, "title": t.custom, "t": t.title, "active": t.id == w.active, "group": t.group, "split": w.split.contains(&t.id)})
                 })
                 .collect();
             json!({"tabs": tabs})
@@ -305,6 +333,18 @@ fn save_all(br: &Br) {
         .collect();
     if let Some(first) = wins.first() {
         write_json(&br.data.join("session.json"), &json!({"tabs": first["tabs"], "windows": wins}));
+    }
+    let n = br.closed.len().saturating_sub(50);
+    write_json(&br.data.join("closed.json"), &Value::Array(br.closed[n..].to_vec()));
+    let fold: Vec<&String> = br.x.tl_fold.iter().collect();
+    write_json(&br.data.join("tablist.json"), &json!({"fold": fold}));
+}
+
+/// Remember a closed tab for Reopen Closed Tab and the All Tabs list.
+fn remember_closed(br: &mut Br, url: &str, title: &str) {
+    br.closed.push(json!({"url": url, "title": title}));
+    if br.closed.len() > 50 {
+        br.closed.remove(0);
     }
 }
 
@@ -571,7 +611,28 @@ const BASE_CSS: &str = r#"
 .mb-titlebar { padding: 4px 4px 0 4px; min-height: 38px; }
 .mb-strip { padding: 0 2px; }
 .mb-tab { padding: 0 3px 0 10px; min-height: 34px; border-radius: 9px 9px 0 0; margin-right: 2px; }
-.mb-tab.pinned { padding: 0; }
+.mb-tab.compact { padding: 0; }
+.mb-tab.stacked { box-shadow: inset 0 -2px @mb_accent; margin-right: 0; }
+.mb-tab.stacked.gend { margin-right: 4px; }
+.mb-tab.stacked.compact { border-radius: 6px 6px 0 0; }
+.mb-tab.insplit { box-shadow: inset 0 0 0 1px @mb_accent; }
+.mb-tab.stacked.insplit { box-shadow: inset 0 0 0 1px @mb_accent, inset 0 -2px @mb_accent; }
+.mb-tab.mb-dropbefore { box-shadow: inset 3px 0 @mb_accent; }
+.mb-tab.mb-dropafter { box-shadow: inset -3px 0 @mb_accent; }
+.mb-tab.mb-stackdrop { box-shadow: inset 0 0 0 2px @mb_accent; background: alpha(@mb_accent, 0.25); }
+.mb-col.mb-col-active { box-shadow: inset 0 2px @mb_accent; padding-top: 2px; }
+.mb-dropzone { background: alpha(@mb_accent, 0.06); }
+.mb-dropzone > box { margin: 10px; border-radius: 12px; border: 2px dashed alpha(@mb_accent, 0.0); }
+.mb-dropzone > box.mb-hot { border-color: @mb_accent; background: alpha(@mb_accent, 0.22); }
+.mb-dropzone label { font-size: 1.15em; font-weight: bold; opacity: 0; color: #ffffff; text-shadow: 0 1px 4px rgba(0,0,0,0.9); }
+.mb-dropzone > box.mb-hot label { opacity: 1; }
+.mb-tl { min-width: 460px; }
+.mb-tl .mb-tl-head { font-weight: bold; padding: 6px 8px 2px 8px; }
+.mb-tl .mb-tl-sub { padding-left: 18px; }
+.mb-tl .mb-tl-row { padding: 4px 8px; }
+.mb-tl .mb-tl-row.mb-on { background: alpha(@mb_accent, 0.18); }
+.mb-tl .mb-dim { opacity: 0.6; font-size: 0.9em; }
+.mb-tl .mb-tl-win { opacity: 0.6; font-size: 0.85em; }
 .mb-tab label { font-size: 0.93em; }
 .mb-tab.private label { color: #b48cff; }
 .mb-tab.loading:not(.active) { box-shadow: inset 0 -2px @mb_accent; }
@@ -750,7 +811,7 @@ fn new_window(b: &B, private: bool) -> u32 {
     if private {
         ui.win.add_css_class("mb-private-win");
     }
-    b.borrow_mut().wins.push(Win { id: wid, ui: ui.clone(), active: 0, strip_order: vec![], tool_key: String::new(), private });
+    b.borrow_mut().wins.push(Win { id: wid, ui: ui.clone(), active: 0, strip_order: vec![], tool_key: String::new(), private, split: vec![], split_root: None, split_cols: vec![] });
     wire_ui(b, wid);
     ui.win.present();
     set_cur(b, wid);
@@ -775,7 +836,8 @@ fn window_closed(b: &B, wid: u32) {
         };
         for t in &gone {
             if is_web(&t.url) && !t.private {
-                br.closed.push(t.url.clone());
+                let (u, ti) = (t.url.clone(), t.title.clone());
+                remember_closed(&mut br, &u, &ti);
             }
         }
         br.wins.retain(|w| w.id != wid);
@@ -816,18 +878,21 @@ fn move_to_window(b: &B, tid: u32, to: Option<u32>, near: Option<(u32, bool)>) {
         }
         return;
     }
+    split::remove(b, tid);
     let (src_ui, dst_ui, view, root, was_active, src_left) = {
         let mut br = b.borrow_mut();
         let Some(pos) = br.tabs.iter().position(|t| t.id == tid) else { return };
         let mut t = br.tabs.remove(pos);
         t.win = dst;
         t.opener = None;
+        t.group = None;
         let (view, root) = (t.view.clone(), t.w.root.clone());
         let at = match near {
             Some((target, after)) => br.tabs.iter().position(|x| x.id == target).map(|i| if after { i + 1 } else { i }).unwrap_or(br.tabs.len()),
             None => br.tabs.len(),
         };
         br.tabs.insert(at, t);
+        extra::prune_stacks(&mut br);
         let was_active = br.wins.iter().any(|w| w.id == src && w.active == tid);
         let src_left: Vec<u32> = br.tabs.iter().filter(|t| t.win == src).map(|t| t.id).collect();
         (win_ui(&br, src), win_ui(&br, dst), view, root, was_active, src_left)
@@ -869,16 +934,19 @@ fn refresh_win(b: &B, wid: u32) {
         audio: bool,
         active: bool,
         fav: Option<gdk::Texture>,
+        stacked: bool,
+        gend: bool,
+        insplit: bool,
     }
     build_toolbar(b, wid);
     let Some((ui, snaps, order, reorder, act, is_cur, private_win)) = ({
         let br = b.borrow();
         br.wins.iter().find(|w| w.id == wid).map(|win| {
-            let snaps: Vec<Snap> = br
-                .tabs
+            let mine: Vec<&Tab> = br.tabs.iter().filter(|t| t.win == wid).collect();
+            let snaps: Vec<Snap> = mine
                 .iter()
-                .filter(|t| t.win == wid)
-                .map(|t| {
+                .enumerate()
+                .map(|(i, t)| {
                     let title = t.custom.clone().unwrap_or_else(|| if t.title.is_empty() { if t.url.starts_with("my://start") { "New Tab".to_string() } else { t.url.clone() } } else { t.title.clone() });
                     Snap {
                         w: t.w.clone(),
@@ -891,6 +959,9 @@ fn refresh_win(b: &B, wid: u32) {
                         audio: t.view.is_playing_audio(),
                         active: t.id == win.active,
                         fav: if is_web(&t.url) { t.view.favicon() } else { None },
+                        stacked: t.group.is_some(),
+                        gend: t.group.is_some() && mine.get(i + 1).map_or(true, |n| n.group != t.group),
+                        insplit: win.split.contains(&t.id),
                     }
                 })
                 .collect();
@@ -926,17 +997,29 @@ fn refresh_win(b: &B, wid: u32) {
     }
     // the room left beside the logo, the drag space and the window buttons
     let avail = (ui.win.width() - 280).max(200);
-    let pinned = snaps.iter().filter(|s| s.pinned).count() as i32;
-    let n = (snaps.len() as i32 - pinned).max(1);
-    let tw = ((avail - 44 - pinned * 46) / n).clamp(100, 240);
+    // pinned tabs and the tabs of a stack you are not on are small icon tabs
+    let compact = |s: &Snap| s.pinned || (s.stacked && !s.active);
+    let small = snaps.iter().filter(|s| compact(s)).count() as i32;
+    let n = (snaps.len() as i32 - small).max(1);
+    let tw = ((avail - 44 - small * 46) / n).clamp(100, 240);
     for s in &snaps {
         let w = &s.w;
-        w.root.set_size_request(if s.pinned { 44 } else { tw }, -1);
+        let small = compact(s);
+        w.root.set_size_request(if small { 44 } else { tw }, -1);
         if w.label.text() != s.title {
             w.label.set_text(&s.title);
         }
         w.root.set_tooltip_text(Some(&s.tip));
-        for (cls, on) in [("active", s.active), ("pinned", s.pinned), ("private", s.private), ("loading", s.loading)] {
+        for (cls, on) in [
+            ("active", s.active),
+            ("pinned", s.pinned),
+            ("compact", small),
+            ("stacked", s.stacked),
+            ("gend", s.gend),
+            ("insplit", s.insplit),
+            ("private", s.private),
+            ("loading", s.loading),
+        ] {
             if on {
                 w.root.add_css_class(cls);
             } else {
@@ -957,10 +1040,14 @@ fn refresh_win(b: &B, wid: u32) {
                 w.icon.set_visible(false);
             }
         }
-        w.label.set_visible(!s.pinned);
-        w.close.set_visible(!s.pinned);
-        w.root.set_halign(if s.pinned { gtk::Align::Center } else { gtk::Align::Fill });
-        w.audio.set_visible(s.audio || s.muted);
+        w.label.set_visible(!small);
+        w.close.set_visible(!small);
+        // a small tab centres its icon
+        for ic in [w.icon.upcast_ref::<gtk::Widget>(), w.glyph.upcast_ref(), w.spin.upcast_ref()] {
+            ic.set_hexpand(small);
+            ic.set_halign(gtk::Align::Center);
+        }
+        w.audio.set_visible((s.audio || s.muted) && !small);
         icons::set(&w.audio, if s.muted { "muted" } else { "volume" });
     }
 
@@ -1018,6 +1105,8 @@ fn refresh_win(b: &B, wid: u32) {
     }
     let suffix = if private_win { "mbrowser (Private)" } else { "mbrowser" };
     ui.win.set_title(Some(&if title.is_empty() { suffix.to_string() } else { format!("{title} – {suffix}") }));
+    let gest = b.borrow().gest.as_ref().filter(|g| !g.5.is_empty()).map(|g| format!("Gesture: {}", g.5.replace('L', "←").replace('R', "→").replace('U', "↑").replace('D', "↓")));
+    let hover = if is_cur { gest.unwrap_or(hover) } else { hover };
     ui.hover.set_text(&hover);
     ui.hover.set_visible(!hover.is_empty());
     ui.progress.set_visible(loading && progress < 1.0);
@@ -1172,39 +1261,72 @@ fn make_tab_widget(b: &B, id: u32) -> TabW {
     }
     root.add_controller(click);
 
-    // drag a tab onto another tab to move it there
+    // drag a tab onto another tab to move it there (hold it over the middle for 0.7 s to stack them),
+    // onto a page to split or tear off, or out of every window for a window of its own
     let ds = gtk::DragSource::new();
     ds.set_actions(gdk::DragAction::MOVE);
     ds.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&id.to_value())));
     {
         let root = root.clone();
+        let b = b.clone();
         ds.connect_drag_begin(move |src, _| {
             let p = gtk::WidgetPaintable::new(Some(&root));
             src.set_icon(Some(&p), 20, 16);
+            drag_started(&b, id);
         });
     }
     {
-        // dropped where nothing takes it (outside every window, or on a page): the tab gets its own window
         let b = b.clone();
         ds.connect_drag_cancel(move |_, _, reason| {
-            if reason == gdk::DragCancelReason::NoTarget {
-                let b = b.clone();
-                glib::idle_add_local_once(move || move_to_window(&b, id, None, None));
-                return true;
+            if reason == gdk::DragCancelReason::UserCancelled {
+                b.borrow_mut().drag.user_cancel = true;
             }
-            false
+            // no "snap back" animation when the tab is about to get its own window
+            reason == gdk::DragCancelReason::NoTarget
         });
+    }
+    {
+        let b = b.clone();
+        ds.connect_drag_end(move |_, _, _| drag_finished(&b, id));
     }
     root.add_controller(ds);
     let dt = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
     {
         let b = b.clone();
+        dt.connect_motion(move |t, x, _| {
+            let w = t.widget().map_or(1.0, |w| w.width().max(1) as f64);
+            tab_drag_over(&b, id, x / w);
+            gdk::DragAction::MOVE
+        });
+    }
+    {
+        let b = b.clone();
+        dt.connect_leave(move |_| tab_drag_leave(&b, id));
+    }
+    {
+        let b = b.clone();
         dt.connect_drop(move |t, v, x, _| {
             let Ok(from) = v.get::<u32>() else { return false };
             let after = t.widget().is_some_and(|w| x > w.width() as f64 / 2.0);
+            let stack = {
+                let mut br = b.borrow_mut();
+                br.drag.taken = true;
+                let ready = br.drag.dwell.is_some_and(|d| d.0 == id && d.1);
+                br.drag.dwell = None;
+                ready
+            };
+            tab_drag_leave(&b, id);
             let dst = tab_win(&b.borrow(), id);
             let b = b.clone();
-            glib::idle_add_local_once(move || move_to_window(&b, from, dst, Some((id, after))));
+            glib::idle_add_local_once(move || {
+                if from == id {
+                    return;
+                }
+                move_to_window(&b, from, dst, Some((id, after)));
+                if stack {
+                    extra::stack_tabs(&b, from, id);
+                }
+            });
             true
         });
     }
@@ -1225,6 +1347,118 @@ fn move_tab(b: &B, from: u32, to: u32, after: bool) {
     }
     push(b);
     schedule_save(b);
+}
+
+/// A tab drag started: show every window's drop zones over the page.
+fn drag_started(b: &B, id: u32) {
+    let uis: Vec<Rc<Ui>> = {
+        let mut br = b.borrow_mut();
+        br.drag = DragSt { src: Some(id), token: br.drag.token, ..Default::default() };
+        br.wins.iter().map(|w| w.ui.clone()).collect()
+    };
+    for ui in uis {
+        ui.drop_zone.set_visible(true);
+    }
+}
+
+/// The drag is over: nothing of ours took it (dropped outside every window, or the page swallowed it)
+/// means the tab gets a window of its own.
+fn drag_finished(b: &B, id: u32) {
+    let (taken, user, uis) = {
+        let mut br = b.borrow_mut();
+        let d = std::mem::take(&mut br.drag);
+        br.drag.token = d.token + 1;
+        (d.taken, d.user_cancel, br.wins.iter().map(|w| w.ui.clone()).collect::<Vec<_>>())
+    };
+    for ui in uis {
+        ui.drop_zone.set_visible(false);
+        split::zone_hot(&ui, None);
+    }
+    let all: Vec<gtk::Box> = b.borrow().tabs.iter().map(|t| t.w.root.clone()).collect();
+    for r in all {
+        for c in ["mb-dropbefore", "mb-dropafter", "mb-stackdrop"] {
+            r.remove_css_class(c);
+        }
+    }
+    if !taken && !user {
+        let b = b.clone();
+        glib::idle_add_local_once(move || move_to_window(&b, id, None, None));
+    }
+}
+
+/// A dragged tab is over tab `id` at `frac` of its width: show where it lands, and after 0.7 s over the
+/// middle, that it will stack.
+fn tab_drag_over(b: &B, id: u32, frac: f64) {
+    let Some((root, can_stack)) = ({
+        let br = b.borrow();
+        let src = br.drag.src;
+        br.tabs.iter().find(|t| t.id == id).map(|t| {
+            let src_pinned = src.and_then(|s| br.tabs.iter().find(|x| x.id == s)).is_some_and(|x| x.pinned);
+            (t.w.root.clone(), !t.pinned && !src_pinned && src != Some(id))
+        })
+    }) else {
+        return;
+    };
+    let middle = can_stack && (0.25..0.75).contains(&frac);
+    let ready = {
+        let mut br = b.borrow_mut();
+        if !middle {
+            if br.drag.dwell.is_some_and(|d| d.0 == id) {
+                br.drag.dwell = None;
+            }
+            false
+        } else {
+            match br.drag.dwell {
+                Some((t, r, _)) if t == id => r,
+                _ => {
+                    br.drag.token += 1;
+                    let tok = br.drag.token;
+                    br.drag.dwell = Some((id, false, tok));
+                    let b = b.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(700), move || {
+                        let root = {
+                            let mut br = b.borrow_mut();
+                            match br.drag.dwell {
+                                Some((t, _, k)) if t == id && k == tok => {
+                                    br.drag.dwell = Some((id, true, tok));
+                                    br.tabs.iter().find(|t| t.id == id).map(|t| t.w.root.clone())
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(r) = root {
+                            r.remove_css_class("mb-dropbefore");
+                            r.remove_css_class("mb-dropafter");
+                            r.add_css_class("mb-stackdrop");
+                        }
+                    });
+                    false
+                }
+            }
+        }
+    };
+    if ready {
+        return;
+    }
+    root.remove_css_class("mb-stackdrop");
+    let (on, off) = if frac > 0.5 { ("mb-dropafter", "mb-dropbefore") } else { ("mb-dropbefore", "mb-dropafter") };
+    root.add_css_class(on);
+    root.remove_css_class(off);
+}
+
+fn tab_drag_leave(b: &B, id: u32) {
+    let root = {
+        let mut br = b.borrow_mut();
+        if br.drag.dwell.is_some_and(|d| d.0 == id) {
+            br.drag.dwell = None;
+        }
+        br.tabs.iter().find(|t| t.id == id).map(|t| t.w.root.clone())
+    };
+    if let Some(r) = root {
+        for c in ["mb-dropbefore", "mb-dropafter", "mb-stackdrop"] {
+            r.remove_css_class(c);
+        }
+    }
 }
 
 fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> WebView {
@@ -1361,7 +1595,13 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
         let b = b.clone();
         view.connect_mouse_target_changed(move |_, hit, _| {
             let link = if hit.context_is_link() { hit.link_uri().map(|s| s.to_string()).unwrap_or_default() } else { String::new() };
-            with_tab(&b, id, |t| t.hover = link);
+            let img = if hit.context_is_image() { hit.image_uri().map(|s| s.to_string()).unwrap_or_default() } else { String::new() };
+            let edit = hit.context_is_editable() || hit.context_is_selection();
+            with_tab(&b, id, |t| {
+                t.hover = link;
+                t.hit_img = img;
+                t.hit_edit = edit;
+            });
             push(&b);
         });
     }
@@ -1432,7 +1672,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
     let lazy = lazy && related.is_none();
     b.borrow_mut().tabs.push(Tab {
         id, view: view.clone(), title: title.unwrap_or_default(), url: target.clone(), loading: false, progress: 0.0, pinned: false, private, muted: false,
-        hover: String::new(), custom: None, group: None, readable: false, reader_on: false, win: wid, opener, pending: if lazy { Some(target.clone()) } else { None }, w,
+        hover: String::new(), custom: None, group: None, readable: false, reader_on: false, win: wid, opener, pending: if lazy { Some(target.clone()) } else { None }, hit_img: String::new(), hit_edit: false, w,
     });
     // where it goes: after the tab it came from for links (and with tabs.newTabPosition = afterCurrent), else at the end
     if !at_end {
@@ -1499,7 +1739,7 @@ fn switch_tab(b: &B, id: u32) {
     if let (Some(u), Some(v)) = (pending, tab_view(b, id)) {
         v.load_uri(&u);
     }
-    ui.stack.set_visible_child_name(&id.to_string());
+    split::show(b, wid, id);
     ui.sug_pop.popdown();
     if is_cur && ui.find_rev.reveals_child() {
         close_find(b, false);
@@ -1548,14 +1788,17 @@ fn close_tab(b: &B, id: u32) {
         // the last tab of the last window leaves a fresh speed dial instead of closing the browser
         open_tab(b, NewTab { win: Some(wid), ..Default::default() });
     }
+    split::remove(b, id);
     let (ui, view, next) = {
         let mut br = b.borrow_mut();
         let Some(pos) = br.tabs.iter().position(|t| t.id == id) else { return };
         let siblings: Vec<u32> = br.tabs.iter().filter(|t| t.win == wid).map(|t| t.id).collect();
         let t = br.tabs.remove(pos);
         if is_web(&t.url) && !t.private {
-            br.closed.push(t.url.clone());
+            let (u, ti) = (t.url.clone(), t.title.clone());
+            remember_closed(&mut br, &u, &ti);
         }
+        extra::prune_stacks(&mut br);
         let was_active = br.wins.iter().any(|w| w.id == wid && w.active == id);
         // back to the tab it was opened from, else the neighbour on the right (left at the end)
         let next = if was_active {
@@ -1605,10 +1848,25 @@ fn go(b: &B, text: &str) {
 }
 
 fn reopen_closed(b: &B) {
-    let u = b.borrow_mut().closed.pop();
-    if let Some(u) = u {
-        new_tab(b, Some(&u), false, false);
+    let n = b.borrow().closed.len();
+    if n > 0 {
+        reopen_closed_at(b, n - 1);
     }
+}
+
+/// Reopen one entry of the recently closed list (index into `Br.closed`).
+pub fn reopen_closed_at(b: &B, idx: usize) {
+    let c = {
+        let mut br = b.borrow_mut();
+        if idx >= br.closed.len() {
+            return;
+        }
+        br.closed.remove(idx)
+    };
+    if let Some(u) = c["url"].as_str() {
+        new_tab(b, Some(u), false, false);
+    }
+    schedule_save(b);
 }
 
 fn cycle(b: &B, dir: i32) {
@@ -1756,6 +2014,8 @@ fn main_menu(b: &B) {
         { let b = c(); item("New private window\tCtrl+Shift+N", move || open_window(&b, true)) },
         { let b = c(); item("New private tab", move || { new_tab(&b, None, true, false); }) },
         { let b = c(); item("Reopen closed tab\tCtrl+Shift+T", move || reopen_closed(&b)) },
+        { let b = c(); let btn = ui.tl_btn.clone(); item("All tabs and recently closed\tCtrl+Shift+A", move || tablist::open(&b, &btn)) },
+        { let b = c(); item("Split view\tCtrl+Alt+S", move || split::toggle(&b)) },
         item("-", || {}),
         { let b = c(); item("Bookmarks", move || open_page(&b, "my://bookmarks")) },
         { let b = c(); item("History\tCtrl+H", move || open_page(&b, "my://history")) },
@@ -1812,7 +2072,29 @@ fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
             schedule_save(&b);
         }));
     }
+    let (grouped, in_split, has_split, many) = {
+        let br = b.borrow();
+        let w = br.wins.iter().find(|w| w.id == wid);
+        (
+            br.tabs.iter().find(|t| t.id == id).is_some_and(|t| t.group.is_some()),
+            w.is_some_and(|w| w.split.contains(&id)),
+            w.is_some_and(|w| !w.split.is_empty()),
+            br.tabs.iter().filter(|t| t.win == wid).count() > 1,
+        )
+    };
+    if grouped {
+        items.push(item("-", || {}));
+        { let b = c(); items.push(item("Remove from stack", move || extra::unstack(&b, id, false))); }
+        { let b = c(); items.push(item("Unstack tabs", move || extra::unstack(&b, id, true))); }
+    }
     items.push(item("-", || {}));
+    if in_split {
+        { let b = c(); items.push(item("Remove from split view", move || split::remove(&b, id))); }
+        { let b = c(); items.push(item("Close split view", move || split::close(&b, wid))); }
+    } else if many {
+        let b = c();
+        items.push(item(if has_split { "Add to split view" } else { "Open in split view" }, move || split::add(&b, wid, id, false)));
+    }
     {
         let b = c();
         items.push(item("Move to new window", move || move_to_window(&b, id, None, None)));
@@ -2568,11 +2850,15 @@ fn build_ui(root: &std::path::Path) -> Ui {
     drag_area.set_hexpand(true);
     drag_area.set_size_request(48, -1);
     drag_area.set_child(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    // All Tabs / Recently closed
+    let tl_btn = icon_button("tablist", "All tabs and recently closed (Ctrl+Shift+A)");
+    tl_btn.add_css_class("mb-plus");
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("mb-titlebar");
     bar.append(&menu);
     bar.append(&strip_scroll);
     bar.append(&drag_area);
+    bar.append(&tl_btn);
     bar.append(&winbtns);
     win.set_titlebar(Some(&bar));
 
@@ -2702,12 +2988,30 @@ fn build_ui(root: &std::path::Path) -> Ui {
     find_prev.set_widget_name("find-prev");
     find_next.set_widget_name("find-next");
     find_close.set_widget_name("find-close");
+    // shown over the page only while a tab is dragged: drop left or right to split, in the middle to tear off
+    let drop_zone = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    drop_zone.add_css_class("mb-dropzone");
+    drop_zone.set_homogeneous(false);
+    for (name, text, expand) in [("left", "Split left", false), ("mid", "New window", true), ("right", "Split right", false)] {
+        let z = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        z.set_widget_name(name);
+        z.set_hexpand(expand);
+        if !expand {
+            z.set_size_request(220, -1);
+        }
+        let l = gtk::Label::new(Some(text));
+        l.set_vexpand(true);
+        z.append(&l);
+        drop_zone.append(&z);
+    }
+    drop_zone.set_visible(false);
     let over = gtk::Overlay::new();
     over.add_css_class("mb-content");
     over.set_child(Some(&stack));
     over.add_overlay(&progress);
     over.add_overlay(&hover);
     over.add_overlay(&find_rev);
+    over.add_overlay(&drop_zone);
 
     // update bar under the toolbar
     let upd_label = gtk::Label::new(None);
@@ -2730,12 +3034,12 @@ fn build_ui(root: &std::path::Path) -> Ui {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&toolbar);
     column.append(&upd_rev);
-    column.append(&over);
+    column.append(&over.clone());
     win.set_child(Some(&column));
 
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, stack, progress, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, stack, over, drop_zone, tl_btn, progress, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
@@ -2797,12 +3101,29 @@ fn wire_ui(b: &B, wid: u32) {
         let b = c();
         dt.connect_drop(move |_, v, _, _| {
             let Ok(from) = v.get::<u32>() else { return false };
+            b.borrow_mut().drag.taken = true;
             let b = b.clone();
             glib::idle_add_local_once(move || move_to_window(&b, from, Some(wid), None));
             true
         });
         bar.add_controller(dt);
     }
+    // anywhere else in the window (toolbar...): a tab from another window moves here, our own stays put
+    if let Some(col) = ui.win.child() {
+        let dt = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
+        let b = c();
+        dt.connect_drop(move |_, v, _, _| {
+            let Ok(from) = v.get::<u32>() else { return false };
+            b.borrow_mut().drag.taken = true;
+            let b = b.clone();
+            glib::idle_add_local_once(move || move_to_window(&b, from, Some(wid), None));
+            true
+        });
+        col.add_controller(dt);
+    }
+    split::wire_drop_zone(b, wid, &ui);
+    gestures::wire(b, wid, &ui);
+    { let b = c(); ui.tl_btn.connect_clicked(move |btn| tablist::open(&b, btn)); }
 
     { let b = c(); ui.plus.connect_clicked(move |_| { new_tab(&b, None, false, false); }); }
     { let b = c(); ui.back.connect_clicked(move |_| go_back(&b)); }
@@ -3087,6 +3408,8 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
     match (ch, shift, alt) {
         (Some('t'), false, _) => { new_tab(b, None, false, false); }
         (Some('t'), true, _) => reopen_closed(b),
+        (Some('a'), true, _) => { let btn = ui.tl_btn.clone(); tablist::open(b, &btn); }
+        (Some('s'), _, true) => split::toggle(b),
         (Some('n'), false, _) => open_window(b, false),
         (Some('n'), true, _) => open_window(b, true),
         (Some('s'), true, _) => screenshot(b),
@@ -3166,13 +3489,14 @@ fn main() {
     let ui = Rc::new(build_ui(&root));
     let br = Br {
         ui: ui.clone(),
-        wins: vec![Win { id: 1, ui: ui.clone(), active: 0, strip_order: vec![], tool_key: String::new(), private: false }],
+        wins: vec![Win { id: 1, ui: ui.clone(), active: 0, strip_order: vec![], tool_key: String::new(), private: false, split: vec![], split_root: None, split_cols: vec![] }],
         cur: 1,
         next_win: 2,
         css,
         zooms,
-        ctx, ns: ns.clone(), pns: pns.clone(), tabs: vec![], active: 0, next: 1, settings, bookmarks, history, downloads: vec![], closed: vec![], themes,
-        root, data: data.clone(), suggest: vec![], sel: -1, typed: String::new(), url_focus: false, url_dirty: false, url_guard: false, push_pending: false,
+        ctx, ns: ns.clone(), pns: pns.clone(), tabs: vec![], active: 0, next: 1, settings, bookmarks, history, downloads: vec![], themes,
+        closed: read_json(&data.join("closed.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().filter(|c| c["url"].is_string()).collect(),
+        root, data: data.clone(), drag: DragSt::default(), gest: None, suggest: vec![], sel: -1, typed: String::new(), url_focus: false, url_dirty: false, url_guard: false, push_pending: false,
         save_pending: false, dl_next: 0, hook: hook.clone(), css_key: String::new(),
         prof_name: extra::profile_info(&profile)["name"].as_str().unwrap_or("Default").to_string(), upd: update::Upd::default(), x: Ext::default(),
     };
@@ -3181,6 +3505,8 @@ fn main() {
     {
         let mut br = b.borrow_mut();
         br.x.defaults = serde_json::from_str(include_str!("../data/defaults.json")).unwrap_or(json!({}));
+        let data = br.data.clone();
+        br.x.tl_fold = read_json(&data.join("tablist.json")).and_then(|v| v["fold"].as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
         data::load_files(&mut br);
     }
     wire_ui(&b, 1);
@@ -3215,6 +3541,7 @@ fn main() {
                 let wid = if i == 0 { 1 } else { new_window(&b, false) };
                 let mut first = None;
                 let mut act = None;
+                let mut split_ids = vec![];
                 for t in tabs {
                     let Some(u) = t["url"].as_str() else { continue };
                     let active = t["active"].as_bool().unwrap_or(false);
@@ -3225,10 +3552,21 @@ fn main() {
                     with_tab(&b, id, |x| {
                         x.pinned = t["pinned"].as_bool().unwrap_or(false);
                         x.custom = t["title"].as_str().map(|s| s.to_string());
+                        x.group = t["group"].as_str().map(|s| s.to_string());
                     });
+                    if t["split"].as_bool().unwrap_or(false) {
+                        split_ids.push(id);
+                    }
                     if active {
                         act = Some(id);
                     }
+                }
+                extra::prune_stacks(&mut b.borrow_mut());
+                if split_ids.len() >= 2 {
+                    if let Some(w) = b.borrow_mut().wins.iter_mut().find(|w| w.id == wid) {
+                        w.split = split_ids;
+                    }
+                    split::rebuild(&b, wid);
                 }
                 if let Some(f) = act.or(first) {
                     switch_tab(&b, f);
