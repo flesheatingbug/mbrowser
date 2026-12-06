@@ -9,6 +9,11 @@ gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 webkit6 = "0.6"
 serde_json = "1"
 ureq = "2"
+aes-gcm = "0.10"
+scrypt = { version = "0.11", default-features = false }
+base64 = "0.22"
+sha2 = "0.10"
+getrandom = "0.2"
 
 [profile.release]
 opt-level = 3

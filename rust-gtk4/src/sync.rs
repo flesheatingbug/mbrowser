@@ -8,7 +8,7 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build()
 }
 
-fn call(server: &str, token: &str, method: &str, path: &str, body: Option<&Value>, allow409: bool) -> Result<Value, String> {
+pub fn call(server: &str, token: &str, method: &str, path: &str, body: Option<&Value>, allow409: bool) -> Result<Value, String> {
     let url = format!("{}{}", server.trim_end_matches('/'), path);
     let req = agent().request(method, &url).set("authorization", &format!("Bearer {token}")).set("content-type", "application/json");
     let res = match body {
@@ -58,6 +58,8 @@ pub fn init(b: &B) {
         br.x.b_rev = st["bRev"].as_i64().unwrap_or(0);
         br.x.h_rev = st["hRev"].as_i64().unwrap_or(0);
         br.x.h_pushed = st["hPushed"].as_f64().unwrap_or(0.0);
+        br.x.vault_ver = st["vaultVer"].clone();
+        br.x.vault_hash = st["vaultHash"].as_str().unwrap_or("").to_string();
         br.x.sync_status = if ready(&br.settings) { "Not synced yet".into() } else { "Sync not configured (Settings → Sync)".into() };
     }
     // a first sync shortly after start, then every few minutes
@@ -71,7 +73,14 @@ pub fn init(b: &B) {
 }
 
 fn save_state(br: &Br) {
-    write_json(&br.data.join("syncstate.json"), &json!({"bRev": br.x.b_rev, "hRev": br.x.h_rev, "hPushed": br.x.h_pushed}));
+    write_json(
+        &br.data.join("syncstate.json"),
+        &json!({"bRev": br.x.b_rev, "hRev": br.x.h_rev, "hPushed": br.x.h_pushed, "vaultVer": br.x.vault_ver, "vaultHash": br.x.vault_hash}),
+    );
+}
+
+pub fn save_state_b(b: &B) {
+    save_state(&b.borrow());
 }
 
 pub fn status(b: &B) -> String {
@@ -103,6 +112,7 @@ struct Job {
     tabs: Vec<Value>,
     settings: bool,
     groups: Vec<(String, u64, Value)>,
+    vault: Option<vault::VJob>,
 }
 
 struct Outcome {
@@ -114,6 +124,7 @@ struct Outcome {
     remote_tabs: Value,
     applied: Vec<(String, Value, u64)>,
     note: String,
+    vault: Option<(Option<String>, Result<vault::VOut, String>)>,
 }
 
 fn run(j: Job) -> Result<Outcome, String> {
@@ -141,7 +152,9 @@ fn run(j: Job) -> Result<Outcome, String> {
             Err(e) => note = if e.contains("HTTP 404") { " (update the sync server to sync settings)".into() } else { format!(" (settings: {e})") },
         }
     }
-    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, remote_tabs, applied, note })
+    // the password vault (only ciphertext goes to the server)
+    let vault = j.vault.as_ref().map(|v| (v.local.clone(), vault::sync_worker(&j.server, &j.token, v)));
+    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, remote_tabs, applied, note, vault })
 }
 
 fn sync_settings(j: &Job) -> Result<(Vec<(String, Value, u64)>, String), String> {
@@ -255,6 +268,12 @@ pub fn start(b: &B, reply: Option<(String, u64)>) {
         Job {
             server: s_str(&br.settings, "sync.server"), token: s_str(&br.settings, "sync.token"), device: device_name(&br.settings),
             items, b_rev: br.x.b_rev, pending, h_rev: br.x.h_rev, tabs, settings: !groups.is_empty(), groups,
+            vault: s_bool(&br.settings, "passwords.sync", true).then(|| vault::VJob {
+                local: br.x.vault.file_text(),
+                ver: br.x.vault_ver.clone(),
+                hash: br.x.vault_hash.clone(),
+                key: br.x.vault.key(),
+            }),
         }
     };
     let (tx, rx) = mpsc::channel::<Result<Outcome, String>>();
@@ -319,6 +338,9 @@ fn finish(b: &B, res: Result<Outcome, String>) {
                     br.x.h_pushed = br.x.h_pushed.max(o.pushed_to);
                 }
                 br.x.remote_tabs = o.remote_tabs;
+            }
+            if let Some((sent, r)) = o.vault {
+                vault::sync_finish(b, sent, r);
             }
             for (k, v, u) in &o.applied {
                 data::apply_group(b, k, v, *u);

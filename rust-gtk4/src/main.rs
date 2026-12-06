@@ -14,6 +14,8 @@ mod gestures;
 mod split;
 mod sync;
 mod update;
+mod vault;
+mod pwui;
 mod tablist;
 
 use gtk::prelude::*;
@@ -118,6 +120,15 @@ struct Ext {
     engine_temp: Option<String>,
     /// a new tab whose speed dial should leave the cursor in the address bar once it has loaded
     focus_url_tab: Option<u32>,
+    /// the password vault, and how its last sync went ({state, message})
+    vault: vault::Vault,
+    vault_sync: Value,
+    vault_ver: Value,
+    vault_hash: String,
+    /// a login that was just typed, waiting for the "Save password?" answer
+    pw_pending: Option<pwui::Pending>,
+    /// no fill list until then (ms), right after filling
+    pw_suppress: u64,
 }
 
 /// Handles to the native widgets (cheap to clone out of the state before touching them).
@@ -510,6 +521,7 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let code = shim(&format!("tab:{id}"), &pre);
     ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
     ucm.register_script_message_handler("ipc", None);
+    pwui::attach(hook, id, &ucm);
     let hook = hook.clone();
     ucm.connect_script_message_received(Some("ipc"), move |_, v| {
         let text = v.to_str().to_string();
@@ -1243,6 +1255,9 @@ fn refresh_win(b: &B, wid: u32) {
         ui.star.remove_css_class("mb-on");
     }
     ui.reader.set_visible(readable && s_bool(&settings, "appearance.toolbar.reader", true));
+    if let Some(k) = named_button(ui.urlbox.upcast_ref(), "url-key") {
+        pwui::update_key(b, &k, &view);
+    }
     if reader_on {
         ui.reader.add_css_class("mb-on");
     } else {
@@ -1785,6 +1800,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
                 LoadEvent::Committed => {
                     let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
                     with_tab(&b, id, |t| t.url = u.clone());
+                    pwui::page_changed(&b, id);
                     apply_zoom(&b, v, &u);
                     hide_cookie_banners(&b, v);
                     let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
@@ -2029,6 +2045,7 @@ fn scroll_to_tab(b: &B, id: u32) {
 }
 
 fn close_tab(b: &B, id: u32) {
+    pwui::tab_closed(id);
     let Some(wid) = tab_win(&b.borrow(), id) else { return };
     let (alone, windows) = {
         let br = b.borrow();
@@ -2932,7 +2949,7 @@ fn ipc(b: &B, tab: u32, text: &str) {
     }
     if m["k"] == "i" {
         let id = m["id"].as_u64().unwrap_or(0);
-        if sync::async_invoke(b, &ch, &args, &src, id) {
+        if sync::async_invoke(b, &ch, &args, &src, id) || vault::async_invoke(b, &ch, &args, &src, id) {
             return;
         }
         if ch == "folder:pick" {
@@ -3019,6 +3036,9 @@ fn send(b: &B, ch: &str, a: &[Value]) {
 }
 
 fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
+    if let Some(v) = vault::invoke(b, ch, a) {
+        return v;
+    }
     if let Some(v) = data::invoke(b, ch, a) {
         return v;
     }
@@ -3087,7 +3107,6 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             let root = b.borrow().root.clone();
             read_json(&root.join("assets/changelog.json")).unwrap_or(json!([]))
         }
-        "vault:open" | "vault:list" | "vault:folders" | "vault:listCards" | "vault:listAddresses" => json!([]),
         "panel:state" => json!({"open": false}),
         "extensions:list" => json!([]),
         _ => Value::Null,
@@ -3687,8 +3706,8 @@ fn wire_ui(b: &B, wid: u32) {
     { let b = c(); ui.reader.connect_clicked(move |_| extra::toggle_reader(&b)); }
     if let Some(k) = named_button(ui.urlbox.upcast_ref(), "url-key") {
         let b = c();
-        k.set_visible(s_bool(&b.borrow().settings, "appearance.toolbar.key", true));
-        k.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://passwords"); });
+        k.set_visible(false);
+        k.connect_clicked(move |_| { set_cur(&b, wid); pwui::key_clicked(&b); });
     }
     { let b = c(); ui.menu.connect_clicked(move |_| main_menu(&b)); }
 
@@ -4067,6 +4086,7 @@ fn main() {
     wire_ui(&b, 1);
     apply_theme(&b);
     build_toolbar(&b, 1);
+    vault::init(&b);
     sync::init(&b);
     update::init(&b);
     extra::init_blocker(&b);
