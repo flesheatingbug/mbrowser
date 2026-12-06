@@ -105,9 +105,11 @@
         updatePreview(avatar);
         const uploadBtn = el('button', 'btn-sm', '📷 Upload photo'); uploadBtn.type = 'button'; uploadBtn.style.fontSize = '12px';
         uploadBtn.onclick = () => {
-          const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*';
+          // kept in the page while the file dialog is open: WebKit drops the change event of a detached input
+          const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.style.display = 'none';
+          document.body.append(inp);
           inp.onchange = () => {
-            const file = inp.files[0]; if (!file) return;
+            const file = inp.files[0]; inp.remove(); if (!file) return;
             const reader = new FileReader();
             reader.onload = (ev) => {
               const img = new Image();

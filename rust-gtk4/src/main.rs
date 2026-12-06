@@ -4465,6 +4465,11 @@ fn main() {
             "vah264dec:0,vah265dec:0,vavp8dec:0,vavp9dec:0,vaav1dec:0,vampeg2dec:0,vaapih264dec:0,vaapih265dec:0,vaapivp9dec:0,vaapiav1dec:0,nvh264dec:0,nvh265dec:0,nvvp9dec:0,nvav1dec:0",
         );
     }
+    // Software-decoded frames still went green there: WebKit's DMABuf video sink hands them to the NVIDIA driver as
+    // GBM buffers (WebKit bug 260654). The GL sink uploads them as plain textures instead.
+    if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
+        std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1");
+    }
     glib::set_prgname(Some("mbrowser-gtk4"));
     glib::set_application_name("mbrowser");
     gtk::init().expect("could not start GTK (is a display available?)");
