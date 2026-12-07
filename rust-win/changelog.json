@@ -2,6 +2,7 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Closing the tab you are on now shows the tab on its left; Settings > Tabs > \"After closing the tab you are on, show\" can switch it to the right.",
       "More than one window: drag a tab off the tab strip to give it its own window (or onto another window's tabs to move it there), New Window (Ctrl+N) in the menu, and Move to new window on a tab's right-click menu. Every window comes back with Restore the last session.",
       "The downloads list has a Clear finished button.",
       "Fixed a crash (\"event handler is re-entrant\") that could happen anywhere, often in Settings.",

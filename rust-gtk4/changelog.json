@@ -2,6 +2,7 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Closing the tab you are on now shows the tab on its left; Settings > Tabs > \"After closing the tab you are on, show\" can switch it to the right, or to the tab it was opened from.",
       "Settings > General > Identify as now works: Automatic says Firefox (WebKit's own name got posts refused on sites such as Neowin's forum); Chrome, Firefox and Safari can be picked, and \"mbrowser\" keeps WebKit's own. Identify This Page As still wins for a site.",
       "The downloads list has a Clear finished button.",
       "Downloads ask where to save when Settings > Downloads > Ask where to save each file is on, and use the chosen downloads folder.",

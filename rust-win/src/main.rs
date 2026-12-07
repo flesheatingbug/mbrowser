@@ -1426,7 +1426,10 @@ pub fn close_tab(b: &B, id: u32) {
         if is_web(&t.url) && !t.private {
             br.closed.push(t.url.clone());
         }
-        let next = if br.active == id { br.tabs.get(pos.min(br.tabs.len().saturating_sub(1))).map(|t| t.id) } else { None };
+        // tabs.afterClose: the tab on the left (default), or on the right
+        let left = s_str(&br.settings, "tabs.afterClose") != "right" && s_str(&br.settings, "tabs.afterClose") != "opener";
+        let n = br.tabs.len();
+        let next = if br.active == id && n > 0 { br.tabs.get(if left && pos > 0 { pos - 1 } else { pos.min(n - 1) }).map(|t| t.id) } else { None };
         (next, br.tabs.is_empty(), t.view)
     };
     dl::park(gone);

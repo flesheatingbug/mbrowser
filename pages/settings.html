@@ -104,6 +104,7 @@
     tabs: [
       { path: 'tabs.newTabFocus', label: 'When opening a new tab, focus the', type: 'select', options: [['address', 'Address bar'], ['page', 'Page (search box on the start page)']] },
       { path: 'tabs.newTabPosition', label: 'Open new tabs', type: 'select', options: [['end', 'At the end of the tab bar'], ['afterCurrent', 'Next to the current tab']] },
+      { path: 'tabs.afterClose', label: 'After closing the tab you are on, show', type: 'select', options: [['left', 'The tab on its left'], ['right', 'The tab on its right'], ['opener', 'The tab it was opened from, else the one on its right']], help: 'Rust builds (Linux and Windows). The first tab falls back to the one on its right.' },
       { path: 'tabs.lastTabSpeedDial', label: 'Closing the last tab opens the speed dial (turn off to close the window)', type: 'toggle' },
       { path: 'tabs.wheelScrolls', label: 'Scroll mouse wheel on the tab bar to switch tabs', type: 'toggle' },
       { path: 'tabs.clickTabScrollsTop', label: 'Click the active tab to scroll the page to the top', type: 'toggle', help: 'When you are scrolled down a page, clicking its tab scrolls back to the top.' },

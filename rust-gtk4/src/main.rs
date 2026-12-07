@@ -2211,10 +2211,17 @@ fn close_tab(b: &B, id: u32) {
         }
         extra::prune_stacks(&mut br);
         let was_active = br.wins.iter().any(|w| w.id == wid && w.active == id);
-        // back to the tab it was opened from, else the neighbour on the right (left at the end)
+        // tabs.afterClose: the neighbour on the left (default), on the right, or the tab it was opened from
+        let after = s_str(&br.settings, "tabs.afterClose");
         let next = if was_active {
             let i = siblings.iter().position(|x| *x == id).unwrap_or(0);
-            t.opener.filter(|o| siblings.contains(o)).or_else(|| siblings.get(i + 1).copied()).or_else(|| if i > 0 { siblings.get(i - 1).copied() } else { None })
+            let left = if i > 0 { siblings.get(i - 1).copied() } else { None };
+            let right = siblings.get(i + 1).copied();
+            match after.as_str() {
+                "right" => right.or(left),
+                "opener" => t.opener.filter(|o| siblings.contains(o)).or(right).or(left),
+                _ => left.or(right),
+            }
         } else {
             None
         };
