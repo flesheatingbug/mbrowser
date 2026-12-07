@@ -2368,6 +2368,13 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             (sx, sy) = (w / 2.0, h / 2.0);
         }
         show_overlay(b, "fx", json!({"sx": sx, "sy": sy, "ex": ex, "ey": ey}), (0.0, 0.0, w, h));
+        // the overlay covers the whole page while it draws: never leave it there (it would swallow every click)
+        let b2 = b.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
+            if b2.borrow().mode.as_deref() == Some("fx") {
+                hide_overlay(&b2, false);
+            }
+        });
         return json!(true);
     }
     if ch == "fx:done" {
@@ -2610,6 +2617,11 @@ fn on_event(b: &B, ev: Ev) {
             let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             b.borrow_mut().downloads.push(json!({"id": id, "name": name, "url": url, "total": 0, "received": 0, "state": "progressing", "path": path.to_string_lossy(), "started": now_ms()}));
             push(b);
+            // as in Edge: the downloads list drops down from the button when a download starts (after the whoosh)
+            if b.borrow().mode.is_none() {
+                let tv = b.borrow().tool_v.clone();
+                let _ = tv.evaluate_script("setTimeout(()=>{const d=document.getElementById('dlbtn');if(d&&typeof lastState!=='undefined'&&lastState&&lastState.dlPanel&&d.offsetParent)d.click()},900)");
+            }
         }
         Ev::DlDone { url, path, ok } => {
             let p = path.map(|p| p.to_string_lossy().to_string());
