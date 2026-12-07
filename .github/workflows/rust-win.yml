@@ -1,0 +1,54 @@
+name: Rust Windows
+on:
+  workflow_dispatch:
+  push:
+    paths: ['rust-win/**', '.github/workflows/rust-win.yml', 'ui.html', 'overlay.html', 'preload.js', 'page-preload.js', 'pages/**', 'assets/**']
+permissions:
+  contents: write
+concurrency:
+  group: rust-win
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-win
+      - name: Build
+        working-directory: rust-win
+        env:
+          MB_BUILD: ${{ github.run_number }}
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          $d = "mbrowser-rust-windows"
+          New-Item -ItemType Directory -Force "$d/app/assets" | Out-Null
+          Copy-Item rust-win/target/release/mbrowser-win.exe "$d/mbrowser.exe"
+          Copy-Item ui.html, overlay.html, resizer.html, gate.html, preload.js, page-preload.js "$d/app/"
+          Copy-Item -Recurse pages "$d/app/pages"
+          Copy-Item assets/* "$d/app/assets/" -Recurse
+          Set-Content "$d/README.txt" "mbrowser Rust for Windows (WebView2), build ${{ github.run_number }}.`r`nUnzip anywhere and run mbrowser.exe. Needs the WebView2 runtime (built into Windows 10/11).`r`nData is kept in %APPDATA%\mbrowser-rs (separate from the Electron version)."
+          Compress-Archive -Path "$d/*" -DestinationPath mbrowser-rust-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mbrowser-rust-windows
+          path: mbrowser-rust-windows-x64.zip
+      - name: Publish to win-rust-latest
+        if: github.ref == 'refs/heads/master'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "{\"build\": ${{ github.run_number }}, \"commit\": \"${GITHUB_SHA::7}\"}" > win-build.json
+          NOTES="**mbrowser Rust for Windows** (WebView2) — build ${{ github.run_number }}, commit \`${GITHUB_SHA::7}\`. Download mbrowser-rust-windows-x64.zip, unzip it and run mbrowser.exe. Experimental. The Electron version is in the latest-desktop release."
+          TITLE="mbrowser Rust for Windows (build ${{ github.run_number }})"
+          if gh release view win-rust-latest > /dev/null 2>&1; then
+            gh release upload win-rust-latest mbrowser-rust-windows-x64.zip win-build.json --clobber
+            gh release edit win-rust-latest --title "$TITLE" --notes "$NOTES" --prerelease=false --latest=false
+          else
+            gh release create win-rust-latest mbrowser-rust-windows-x64.zip win-build.json --latest=false \
+              --target "$GITHUB_SHA" --title "$TITLE" --notes "$NOTES"
+          fi

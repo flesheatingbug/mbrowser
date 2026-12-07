@@ -1,0 +1,2271 @@
+//! mbrowser on the system web engine: WebView2 (Microsoft Edge) on Windows, WebKitGTK on Linux (for testing).
+//!
+//! The browser's own interface is Electron's: ui.html (tab strip, toolbar, status bar), overlay.html (menus,
+//! suggestions, find) and every my:// page run unchanged. They talk to the program through `window.api` /
+//! `window.browser`; a small shim turns those calls into messages to Rust (`window.ipc.postMessage`) and Rust
+//! answers them with `window.__res` / `window.__emit`. Each tab is its own web view inside the one window.
+//!
+//! my:// pages are served by a custom protocol. WebView2 only has those as `http://mbrowser.<host>/`, so the
+//! engine sees `mbrowser://` (Linux) or `http://mbrowser.` (Windows) URLs; `to_engine` / `from_engine` convert,
+//! and the text of served pages has `my://` rewritten the same way.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod data;
+mod extra;
+mod sync;
+
+use serde_json::{json, Map, Value};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Window, WindowBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, RequestAsyncResponder, WebContext, WebViewBuilder};
+
+const TAB_H: f64 = 38.0;
+const TOOL_H: f64 = 50.0;
+const STATUS_H: f64 = 32.0;
+const SCHEME: &str = "mbrowser";
+
+// ---------------------------------------------------------------- timers (the same calls the GTK ports use)
+
+pub mod glib {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    pub enum ControlFlow {
+        Continue,
+        Break,
+    }
+
+    enum Job {
+        Once(Box<dyn FnOnce()>),
+        Every(Duration, Box<dyn FnMut() -> ControlFlow>),
+    }
+
+    thread_local! {
+        static TIMERS: RefCell<Vec<(Instant, Job)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn timeout_add_local_once(d: Duration, f: impl FnOnce() + 'static) {
+        TIMERS.with(|t| t.borrow_mut().push((Instant::now() + d, Job::Once(Box::new(f)))));
+    }
+
+    pub fn timeout_add_local(d: Duration, f: impl FnMut() -> ControlFlow + 'static) {
+        TIMERS.with(|t| t.borrow_mut().push((Instant::now() + d, Job::Every(d, Box::new(f)))));
+    }
+
+    pub fn timeout_add_seconds_local(s: u32, f: impl FnMut() -> ControlFlow + 'static) {
+        timeout_add_local(Duration::from_secs(s as u64), f)
+    }
+
+    /// Runs the timers that are due; returns when the next one is.
+    pub fn run_due() -> Option<Instant> {
+        let now = Instant::now();
+        let due: Vec<(Instant, Job)> = TIMERS.with(|t| {
+            let mut t = t.borrow_mut();
+            let mut due = vec![];
+            let mut i = 0;
+            while i < t.len() {
+                if t[i].0 <= now {
+                    due.push(t.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            due
+        });
+        for (_, job) in due {
+            match job {
+                Job::Once(f) => f(),
+                Job::Every(d, mut f) => {
+                    if let ControlFlow::Continue = f() {
+                        TIMERS.with(|t| t.borrow_mut().push((Instant::now() + d, Job::Every(d, f))));
+                    }
+                }
+            }
+        }
+        TIMERS.with(|t| t.borrow().iter().map(|x| x.0).min())
+    }
+}
+
+thread_local! {
+    static QUIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn quit() {
+    QUIT.with(|q| q.set(true));
+}
+
+// ---------------------------------------------------------------- web views
+
+pub type WebView = Rc<wry::WebView>;
+
+pub trait ViewExt {
+    fn run_js(&self, js: &str);
+    fn load_uri(&self, u: &str);
+    fn grab_focus(&self);
+}
+
+impl ViewExt for wry::WebView {
+    fn run_js(&self, js: &str) {
+        let _ = self.evaluate_script(js);
+    }
+    fn load_uri(&self, u: &str) {
+        let _ = self.load_url(&to_engine(u));
+    }
+    fn grab_focus(&self) {
+        let _ = self.focus();
+    }
+}
+
+fn engine_prefix() -> &'static str {
+    if cfg!(windows) {
+        "http://mbrowser."
+    } else {
+        "mbrowser://"
+    }
+}
+
+/// my://x as the engine loads it
+pub fn to_engine(u: &str) -> String {
+    match u.strip_prefix("my://") {
+        Some(r) => format!("{}{r}", engine_prefix()),
+        None => u.to_string(),
+    }
+}
+
+/// the engine's URL as the rest of the program (and the user) sees it
+pub fn from_engine(u: &str) -> String {
+    for p in ["mbrowser://", "http://mbrowser.", "https://mbrowser."] {
+        if let Some(r) = u.strip_prefix(p) {
+            return format!("my://{r}");
+        }
+    }
+    u.to_string()
+}
+
+/// every string inside a message from a page, converted back
+fn from_engine_deep(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains("mbrowser") => *s = from_engine(s),
+        Value::Array(a) => a.iter_mut().for_each(from_engine_deep),
+        Value::Object(o) => o.values_mut().for_each(from_engine_deep),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+pub struct Tab {
+    pub id: u32,
+    pub view: WebView,
+    pub title: String,
+    pub url: String,
+    pub loading: bool,
+    pub pinned: bool,
+    pub private: bool,
+    pub muted: bool,
+    pub hover: String,
+    pub custom: Option<String>,
+    pub group: Option<String>,
+    pub readable: bool,
+    pub reader_on: bool,
+    pub zoom: f64,
+}
+
+#[derive(Default)]
+pub struct Ext {
+    folders: Vec<String>,
+    notes: Vec<Value>,
+    hbin: Vec<Value>,
+    defaults: Value,
+    b_rev: i64,
+    h_rev: i64,
+    h_pushed: f64,
+    sync_status: String,
+    sync_timer: bool,
+    syncing: bool,
+    remote_tabs: Value,
+    filter: Option<String>,
+}
+
+pub struct Br {
+    win: Window,
+    tabs_v: WebView,
+    tool_v: WebView,
+    status_v: WebView,
+    overlay_v: WebView,
+    ctx: WebContext,
+    pctx: WebContext,
+    proxy: EventLoopProxy<Ev>,
+    tabs: Vec<Tab>,
+    active: u32,
+    next: u32,
+    settings: Value,
+    bookmarks: Vec<Value>,
+    history: Vec<Value>,
+    downloads: Vec<Value>,
+    closed: Vec<String>,
+    themes: Vec<Value>,
+    root: PathBuf,
+    data: PathBuf,
+    mode: Option<String>,
+    overlay_rect: (f64, f64, f64, f64),
+    suggest: Vec<Value>,
+    sel: i64,
+    typed: String,
+    push_pending: bool,
+    save_pending: bool,
+    dl_next: u64,
+    menu: Option<muda::Menu>,
+    x: Ext,
+}
+
+pub type B = Rc<RefCell<Br>>;
+
+/// Things that happen inside the web views, delivered to the main loop.
+pub enum Ev {
+    Ipc { src: String, uri: String, body: String },
+    Title { tab: u32, title: String },
+    Load { src: String, started: bool, url: String },
+    Open { url: String },
+    Proto { uri: String, resp: RequestAsyncResponder },
+    DlStart { url: String, path: PathBuf },
+    DlDone { url: String, path: Option<PathBuf>, ok: bool },
+    Menu(String),
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- files and settings
+
+fn find_root() -> PathBuf {
+    let mut c: Vec<PathBuf> = vec![];
+    if let Ok(p) = std::env::var("MBROWSER_ASSETS") {
+        c.push(PathBuf::from(p));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            c.push(d.join("app"));
+            c.push(d.to_path_buf());
+            c.push(d.join("../.."));
+            c.push(d.join("../../.."));
+        }
+    }
+    if let Ok(d) = std::env::current_dir() {
+        c.push(d.clone());
+        c.push(d.join(".."));
+    }
+    for p in c {
+        if p.join("ui.html").exists() {
+            return p.canonicalize().map(strip_verbatim).unwrap_or(p);
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// Windows' canonicalize gives \\?\C:\...; keep plain paths
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(r) => PathBuf::from(r),
+        None => p,
+    }
+}
+
+/// %APPDATA% on Windows, ~/.config elsewhere
+pub fn config_base() -> PathBuf {
+    if cfg!(windows) {
+        if let Ok(a) = std::env::var("APPDATA") {
+            return PathBuf::from(a);
+        }
+    }
+    std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into())).join(".config"))
+}
+
+fn data_dir() -> PathBuf {
+    let d = extra::profile_dir(&extra::profile_id());
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn read_json(p: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+pub fn write_json(p: &std::path::Path, v: &Value) {
+    let _ = std::fs::write(p, v.to_string());
+}
+
+pub fn merge(base: &mut Value, over: &Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(k) {
+                    Some(bv) if bv.is_object() && v.is_object() => merge(bv, v),
+                    _ => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o.clone(),
+    }
+}
+
+pub fn set_path(root: &mut Value, path: &str, val: Value) {
+    let mut cur = root;
+    let parts: Vec<&str> = path.split('.').collect();
+    for (i, p) in parts.iter().enumerate() {
+        if !cur.is_object() {
+            *cur = Value::Object(Map::new());
+        }
+        let m = cur.as_object_mut().unwrap();
+        if i == parts.len() - 1 {
+            m.insert(p.to_string(), val);
+            return;
+        }
+        cur = m.entry(p.to_string()).or_insert_with(|| Value::Object(Map::new()));
+    }
+}
+
+pub fn s_str(s: &Value, path: &str) -> String {
+    let mut c = s;
+    for p in path.split('.') {
+        c = &c[p];
+    }
+    c.as_str().unwrap_or("").to_string()
+}
+
+pub fn s_bool(s: &Value, path: &str, dflt: bool) -> bool {
+    let mut c = s;
+    for p in path.split('.') {
+        c = &c[p];
+    }
+    c.as_bool().unwrap_or(dflt)
+}
+
+fn save_all(br: &Br) {
+    write_json(&br.data.join("settings.json"), &br.settings);
+    write_json(&br.data.join("bookmarks.json"), &Value::Array(br.bookmarks.clone()));
+    let h = br.history.len().saturating_sub(20000);
+    write_json(&br.data.join("history.json"), &Value::Array(br.history[h..].to_vec()));
+    let tabs: Vec<Value> = br
+        .tabs
+        .iter()
+        .filter(|t| !t.private && is_web(&t.url))
+        .map(|t| json!({"url": t.url, "pinned": t.pinned, "title": t.custom, "group": t.group}))
+        .collect();
+    if !tabs.is_empty() {
+        write_json(&br.data.join("session.json"), &json!({"tabs": tabs}));
+    }
+    data::save_files(br);
+}
+
+pub fn schedule_save(b: &B) {
+    if b.borrow().save_pending {
+        return;
+    }
+    b.borrow_mut().save_pending = true;
+    let b = b.clone();
+    glib::timeout_add_local_once(Duration::from_secs(2), move || {
+        b.borrow_mut().save_pending = false;
+        save_all(&b.borrow());
+    });
+}
+
+// ---------------------------------------------------------------- address handling
+
+pub fn is_scheme_url(t: &str) -> bool {
+    match t.find("://") {
+        Some(i) if i > 0 => t[..i].chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)) && t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()),
+        _ => false,
+    }
+}
+
+fn host_port(t: &str) -> bool {
+    // name:1234 or name:1234/path
+    if let Some((h, rest)) = t.split_once(':') {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let after = &rest[digits.len()..];
+        return !h.is_empty()
+            && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            && (2..=5).contains(&digits.len())
+            && (after.is_empty() || after.starts_with('/'));
+    }
+    false
+}
+
+fn looks_like_domain(t: &str) -> bool {
+    if t.contains(char::is_whitespace) {
+        return false;
+    }
+    let head = t.split(['/', '?', '#']).next().unwrap_or("");
+    let head = head.split(':').next().unwrap_or("");
+    if !head.contains('.') || head.starts_with('.') || head.ends_with('.') {
+        return false;
+    }
+    head.rsplit('.').next().is_some_and(|l| l.len() >= 2)
+}
+
+fn is_local_host(h: &str) -> bool {
+    h == "localhost" || h.ends_with(".local") || h.ends_with(".lan") || h.starts_with("192.168.") || h.starts_with("10.") || h.starts_with("127.") || h.starts_with("172.16.")
+}
+
+pub fn pct(s: &str) -> String {
+    let mut q = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => q.push(b as char),
+            b' ' => q.push('+'),
+            _ => q.push_str(&format!("%{b:02X}")),
+        }
+    }
+    q
+}
+
+fn engine(s: &Value, nick: Option<&str>) -> Value {
+    let list = s["search"]["engines"].as_array().cloned().unwrap_or_default();
+    if let Some(n) = nick {
+        if let Some(e) = list.iter().find(|e| e["nick"].as_str() == Some(n)) {
+            return e.clone();
+        }
+    }
+    let id = s["search"]["default"].as_str().unwrap_or("ddg");
+    list.iter().find(|e| e["id"].as_str() == Some(id)).or(list.first()).cloned().unwrap_or(json!({"id":"ddg","name":"DuckDuckGo","url":"https://duckduckgo.com/?q=%s"}))
+}
+
+fn search_url(e: &Value, q: &str) -> String {
+    e["url"].as_str().unwrap_or("https://duckduckgo.com/?q=%s").replace("%s", &pct(q))
+}
+
+pub fn normalize(s: &Value, input: &str) -> String {
+    let t = input.trim();
+    if t.is_empty() {
+        return s_str(s, "general.homepage");
+    }
+    if t.starts_with("about:blank") || t.starts_with("view-source:") || is_scheme_url(t) {
+        return t.to_string();
+    }
+    if host_port(t) {
+        return format!("http://{t}");
+    }
+    let low = t.to_lowercase();
+    if low == "localhost" || low.starts_with("localhost:") || low.starts_with("localhost/") || looks_like_domain(t) {
+        let host = t.split(['/', '?', '#']).next().unwrap_or("").split(':').next().unwrap_or("").to_lowercase();
+        return format!("{}{}", if is_local_host(&host) { "http://" } else { "https://" }, t);
+    }
+    if let Some((first, rest)) = t.split_once(' ') {
+        let e = engine(s, Some(first));
+        if e["nick"].as_str() == Some(first) {
+            return search_url(&e, rest.trim());
+        }
+    }
+    search_url(&engine(s, None), t)
+}
+
+pub fn host_of(url: &str) -> String {
+    url.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("").to_string()
+}
+
+pub fn is_web(u: &str) -> bool {
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+// ---------------------------------------------------------------- page scripts and the my:// scheme
+
+/// The `require('electron')` stand-in, then the preload (only on my:// pages for tabs).
+fn shim(src: &str, preload: &str, chrome: bool) -> String {
+    let pre = rewrite_text(preload)
+        .replace("location.protocol === 'my:'", "(__mbMy)")
+        .replace("(location.protocol === 'http:' || location.protocol === 'https:')", "(__mbWeb)")
+        .replace("/^https?:$/.test(location.protocol)", "(__mbWeb)");
+    let gate = if chrome { "true" } else { "__mbMy" };
+    format!(
+        r#"(function(){{
+var __mbMy=location.href.indexOf({prefix:?})===0,__mbWeb=/^https?:$/.test(location.protocol)&&!__mbMy;
+if(!({gate}))return;
+if(window.__mbshim)return;window.__mbshim=1;
+var SRC={src:?},L={{}},P={{}},n=0;
+function post(o){{try{{window.ipc.postMessage(JSON.stringify(o))}}catch(e){{}}}}
+var ipcRenderer={{
+ send:function(ch){{post({{k:'s',ch:ch,a:Array.prototype.slice.call(arguments,1),src:SRC}})}},
+ sendSync:function(){{return null}},
+ invoke:function(ch){{var a=Array.prototype.slice.call(arguments,1);return new Promise(function(r){{var i=++n;P[i]=r;post({{k:'i',id:i,ch:ch,a:a,src:SRC}})}})}},
+ on:function(ch,cb){{(L[ch]=L[ch]||[]).push(cb)}},
+ removeAllListeners:function(ch){{delete L[ch]}}
+}};
+var webFrame={{insertCSS:function(){{}},executeJavaScript:function(){{}},setZoomFactor:function(){{}}}};
+var process={{argv:[],platform:{platform:?},versions:{{chrome:'130.0.0.0'}},getSystemVersion:function(){{return '10.0.0'}}}};
+window.__emit=function(ch,args){{(L[ch]||[]).forEach(function(f){{try{{f.apply(null,[{{}}].concat(args))}}catch(e){{console.error(e)}}}})}};
+window.__res=function(i,v){{var r=P[i];delete P[i];if(r)r(v)}};
+function require(){{return {{contextBridge:{{exposeInMainWorld:function(k,o){{window[k]=o}}}},ipcRenderer:ipcRenderer,webFrame:webFrame}}}}
+(function(){{
+{pre}
+}})();
+}})();"#,
+        prefix = engine_prefix(),
+        platform = if cfg!(windows) { "win32" } else { "linux" },
+    )
+}
+
+/// Keyboard shortcuts (the web view has the keyboard, not the window) and the link under the pointer.
+fn keys_script() -> &'static str {
+    r#"(function(){
+if(window.__mbkeys)return;window.__mbkeys=1;
+function post(o){try{window.ipc.postMessage(JSON.stringify(o))}catch(e){}}
+window.addEventListener('error',function(e){post({k:'err',m:String(e.message)+' @'+e.filename+':'+e.lineno})});
+window.addEventListener('unhandledrejection',function(e){post({k:'err',m:'rejection '+String(e.reason&&(e.reason.stack||e.reason))})});
+var OURS=/^(c:[tnwlrfdhjkpo0=+\-]|cs:[tnpbdeoja]|c:Tab|cs:Tab|c:PageUp|c:PageDown|a:ArrowLeft|a:ArrowRight|a:Home|F5|F6|F11|F12|Escape|c:F5)$/;
+window.addEventListener('keydown',function(e){
+ var k=e.key.length===1?e.key.toLowerCase():e.key;
+ var p=(e.ctrlKey||e.metaKey?'c':'')+(e.shiftKey&&(e.ctrlKey||e.metaKey)?'s':'')+(e.altKey?'a':'');
+ var id=(p?p+':':'')+k;
+ if(!OURS.test(id))return;
+ if(k==='Escape'){post({k:'key',key:id});return;}
+ e.preventDefault();e.stopPropagation();post({k:'key',key:id});
+},true);
+var last='';
+document.addEventListener('mouseover',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');var u=a?a.href:'';if(u!==last){last=u;post({k:'hover',u:u})}},true);
+})();"#
+}
+
+/// my:// links inside the served pages, as the engine knows them
+fn rewrite_text(s: &str) -> String {
+    s.replace("my://", engine_prefix())
+}
+
+fn mime_of(p: &str) -> &'static str {
+    match p.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+const PAGES: &[&str] = &[
+    "bookmarks", "profiles", "import", "passwords", "history", "panel", "error", "start", "settings", "library", "downloads",
+    "welcome", "addprofile", "notes", "server-admin",
+];
+
+fn theme_css(br: &Br) -> String {
+    let t = theme_vars(br);
+    let mut vars = String::new();
+    for k in ["bg", "tab", "active", "fg", "muted", "line", "accent", "onaccent"] {
+        vars.push_str(&format!("--{k}:{};", t[k].as_str().unwrap_or("#000")));
+    }
+    format!(":root{{{vars}color-scheme:{}}}", if t["dark"].as_bool().unwrap_or(true) { "dark" } else { "light" })
+}
+
+fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
+    let rest = uri.trim_start_matches("my://");
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = host.split(['?', '#']).next().unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("/");
+    let br = b.borrow();
+    let root = br.root.clone();
+    let read = |p: PathBuf| std::fs::read(p).ok();
+    let nf = (b"Not found".to_vec(), "text/plain");
+    if path.contains("..") {
+        return nf;
+    }
+    let text = |d: Vec<u8>, m: &'static str| (rewrite_text(&String::from_utf8_lossy(&d)).into_bytes(), m);
+    match host {
+        "chrome" => {
+            let f = path.trim_start_matches('/');
+            if matches!(f, "ui.html" | "overlay.html" | "resizer.html" | "gate.html") {
+                if let Some(d) = read(root.join(f)) {
+                    return text(d, "text/html; charset=utf-8");
+                }
+            }
+            nf
+        }
+        "assets" => {
+            if path == "/theme.css" {
+                return (theme_css(&br).into_bytes(), "text/css");
+            }
+            if path == "/common.css" {
+                return read(root.join("pages/common.css")).map(|d| text(d, "text/css")).unwrap_or(nf);
+            }
+            if path == "/logo.png" {
+                return read(root.join("assets/icon.png")).map(|d| (d, "image/png")).unwrap_or(nf);
+            }
+            if let Some(n) = path.strip_prefix("/icon/") {
+                let n = n.trim_end_matches(".png");
+                for f in [format!("assets/icons/{n}-128.png"), format!("assets/icons/{n}.png"), "assets/icon.png".to_string()] {
+                    if let Some(d) = read(root.join(f)) {
+                        return (d, "image/png");
+                    }
+                }
+            }
+            let f = path.trim_start_matches('/');
+            if !f.is_empty() && !f.contains('/') {
+                if let Some(d) = read(root.join("assets").join(f)) {
+                    let m = mime_of(f);
+                    return if m.starts_with("text") { text(d, m) } else { (d, m) };
+                }
+            }
+            nf
+        }
+        "wallpaper" => {
+            let id = path.trim_start_matches('/');
+            read(root.join(format!("assets/wallpapers/{id}.jpg"))).map(|d| (d, "image/jpeg")).unwrap_or(nf)
+        }
+        h if PAGES.contains(&h) => read(root.join(format!("pages/{h}.html"))).map(|d| text(d, "text/html; charset=utf-8")).unwrap_or(nf),
+        _ => nf,
+    }
+}
+
+fn answer_proto(b: &B, uri: &str, resp: RequestAsyncResponder) {
+    let (data, mime) = serve_my(b, &from_engine(uri));
+    let status = if data == b"Not found" { 404 } else { 200 };
+    let r = http::Response::builder()
+        .status(status)
+        .header("Content-Type", mime)
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cache-Control", "no-store")
+        .body(data)
+        .unwrap_or_else(|_| http::Response::new(vec![]));
+    resp.respond(r);
+}
+
+// ---------------------------------------------------------------- theme and state
+
+fn on_color(hex: &str) -> &'static str {
+    let h = hex.trim_start_matches('#');
+    if h.len() != 6 {
+        return "#000000";
+    }
+    let n = u32::from_str_radix(h, 16).unwrap_or(0);
+    let (r, g, b) = (((n >> 16) & 255) as f64, ((n >> 8) & 255) as f64, (n & 255) as f64);
+    if 0.299 * r + 0.587 * g + 0.114 * b > 150.0 {
+        "#000000"
+    } else {
+        "#ffffff"
+    }
+}
+
+fn theme_vars(br: &Br) -> Value {
+    let id = s_str(&br.settings, "appearance.themeId");
+    let custom = br.settings["appearance"]["customThemes"].as_array().cloned().unwrap_or_default();
+    let want = if id == "system" || id.is_empty() { "mbrowser".to_string() } else { id };
+    let t = br.themes.iter().chain(custom.iter()).find(|t| t["id"].as_str() == Some(&want)).or(br.themes.first()).cloned().unwrap_or(json!({}));
+    let ov = s_str(&br.settings, "appearance.accentOverride");
+    let accent = if ov.starts_with('#') && ov.len() == 7 { ov } else { t["accent"].as_str().unwrap_or("#5b8cff").to_string() };
+    json!({
+        "bg": t["bg"], "tab": t["tab"], "active": t["active"], "fg": t["fg"], "muted": t["muted"], "line": t["line"],
+        "accent": accent, "onaccent": on_color(&accent), "dark": t["dark"].as_bool().unwrap_or(true)
+    })
+}
+
+fn favicon_of(url: &str) -> Value {
+    if is_web(url) {
+        let scheme = if url.starts_with("https") { "https" } else { "http" };
+        json!(format!("{scheme}://{}/favicon.ico", host_of(url)))
+    } else {
+        Value::Null
+    }
+}
+
+fn build_state(br: &Br) -> Value {
+    let act = br.tabs.iter().find(|t| t.id == br.active);
+    let url = act.map(|t| t.url.clone()).unwrap_or_default();
+    let security = if is_web(&url) {
+        if url.starts_with("https") { json!({"level":"secure","label":""}) } else { json!({"level":"insecure","label":"Not secure"}) }
+    } else {
+        json!({"level":"internal","label":""})
+    };
+    let bookmarked = br.bookmarks.iter().any(|b| b["url"].as_str() == Some(&url) && !b["deleted"].as_bool().unwrap_or(false));
+    let e = engine(&br.settings, None);
+    let origin = {
+        let u = e["url"].as_str().unwrap_or("").replace("%s", "x");
+        let scheme = u.split("://").next().unwrap_or("https");
+        format!("{scheme}://{}", host_of(&u))
+    };
+    let tabs: Vec<Value> = br
+        .tabs
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "title": t.custom.clone().unwrap_or_else(|| if t.title.is_empty() { if t.url.starts_with("my://start") { "New Tab".to_string() } else { t.url.clone() } } else { t.title.clone() }),
+                "renamed": t.custom.is_some(),
+                "favicon": favicon_of(&t.url),
+                "pinned": t.pinned,
+                "group": t.group,
+                "inSplit": false,
+                "private": t.private,
+                "audible": false,
+                "muted": t.muted,
+                "loading": t.loading,
+            })
+        })
+        .collect();
+    let dls: Vec<Value> = br.downloads.iter().rev().take(5).cloned().collect();
+    let shown = if url.starts_with("my://start") { String::new() } else { url.clone() };
+    json!({
+        "activeId": br.active,
+        "url": url,
+        "shown": shown,
+        "canBack": act.is_some_and(|t| t.view.can_go_back().unwrap_or(false)),
+        "canForward": act.is_some_and(|t| t.view.can_go_forward().unwrap_or(false)),
+        "bookmarked": bookmarked,
+        "tabBar": s_str(&br.settings, "appearance.tabBar"),
+        "security": security,
+        "frameless": false,
+        "logins": Value::Null,
+        "profile": {"id": extra::profile_id(), "name": "Default", "color": "#5b8cff", "count": 1},
+        "maximized": br.win.is_maximized(),
+        "zoom": act.map_or(100, |t| (t.zoom * 100.0).round() as i64),
+        "statusText": "",
+        "hover": act.map(|t| t.hover.clone()).unwrap_or_default(),
+        "loading": act.is_some_and(|t| t.loading),
+        "tabCount": br.tabs.len(),
+        "wheelScrollTabs": s_bool(&br.settings, "tabs.wheelScrolls", true),
+        "clickTabScrollsTop": true,
+        "toolbarButtons": br.settings["appearance"]["toolbar"],
+        "engine": {"name": e["name"], "origin": origin},
+        "detectedLang": "",
+        "systemLang": "en",
+        "defaultBarVisible": false,
+        "bmBar": Value::Null,
+        "translateBarVisible": false,
+        "theme": theme_vars(br),
+        "blocked": 0,
+        "blockerOn": s_bool(&br.settings, "privacy.blockTrackers", true),
+        "home": {"avail": false, "on": false, "ready": false},
+        "reader": {"avail": act.is_some_and(|t| t.readable), "on": act.is_some_and(|t| t.reader_on)},
+        "exts": [],
+        "siteAllowed": false,
+        "private": act.is_some_and(|t| t.private),
+        "downloadCount": br.downloads.len(),
+        "downloads": dls,
+        "tabs": tabs,
+    })
+}
+
+pub fn emit(v: &WebView, ch: &str, args: Value) {
+    let js = format!("window.__emit&&window.__emit({},{});", json!(ch), args);
+    v.run_js(&js);
+}
+
+fn push_now(b: &B) {
+    let (state, views, title) = {
+        let br = b.borrow();
+        let t = br.tabs.iter().find(|t| t.id == br.active).map(|t| t.title.clone()).unwrap_or_default();
+        (build_state(&br), vec![br.tabs_v.clone(), br.tool_v.clone(), br.status_v.clone(), br.overlay_v.clone()], t)
+    };
+    for v in views {
+        emit(&v, "state", json!([state]));
+    }
+    b.borrow().win.set_title(&if title.is_empty() { "mbrowser".to_string() } else { format!("{title} – mbrowser") });
+}
+
+pub fn push(b: &B) {
+    if b.borrow().push_pending {
+        return;
+    }
+    b.borrow_mut().push_pending = true;
+    let b = b.clone();
+    glib::timeout_add_local_once(Duration::from_millis(40), move || {
+        b.borrow_mut().push_pending = false;
+        push_now(&b);
+    });
+}
+
+// ---------------------------------------------------------------- layout
+
+fn size(b: &B) -> (f64, f64) {
+    let br = b.borrow();
+    let s: LogicalSize<f64> = br.win.inner_size().to_logical(br.win.scale_factor());
+    (s.width.max(400.0), s.height.max(300.0))
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(w.max(1.0), h.max(1.0)).into() }
+}
+
+fn page_rect(b: &B) -> Rect {
+    let (w, h) = size(b);
+    rect(0.0, TAB_H + TOOL_H, w, h - TAB_H - TOOL_H - STATUS_H)
+}
+
+fn layout(b: &B) {
+    let (w, h) = size(b);
+    let br = b.borrow();
+    let _ = br.tabs_v.set_bounds(rect(0.0, 0.0, w, TAB_H));
+    let _ = br.tool_v.set_bounds(rect(0.0, TAB_H, w, TOOL_H));
+    let _ = br.status_v.set_bounds(rect(0.0, h - STATUS_H, w, STATUS_H));
+    let pr = rect(0.0, TAB_H + TOOL_H, w, h - TAB_H - TOOL_H - STATUS_H);
+    for t in &br.tabs {
+        let _ = t.view.set_bounds(pr);
+    }
+}
+
+/// The overlay goes above the page views (they are created later, so they would otherwise cover it).
+fn raise(v: &wry::WebView) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+        use wry::WebViewExtWindows;
+        unsafe {
+            let _ = SetWindowPos(v.hwnd(), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = v;
+    }
+}
+
+// ---------------------------------------------------------------- tabs
+
+fn new_tab_url(br: &Br) -> String {
+    match s_str(&br.settings, "general.newTab").as_str() {
+        "blank" => "about:blank".into(),
+        "home" => s_str(&br.settings, "general.homepage"),
+        _ => "my://start".into(),
+    }
+}
+
+pub fn active_view(b: &B) -> Option<WebView> {
+    let br = b.borrow();
+    br.tabs.iter().find(|t| t.id == br.active).map(|t| t.view.clone())
+}
+
+pub fn with_tab<F: FnOnce(&mut Tab)>(b: &B, id: u32, f: F) {
+    if let Some(t) = b.borrow_mut().tabs.iter_mut().find(|t| t.id == id) {
+        f(t);
+    }
+}
+
+fn downloads_dir() -> String {
+    if cfg!(windows) {
+        if let Ok(h) = std::env::var("USERPROFILE") {
+            return format!("{h}\\Downloads");
+        }
+    }
+    std::env::var("XDG_DOWNLOAD_DIR").unwrap_or_else(|_| format!("{}/Downloads", std::env::var("HOME").unwrap_or_else(|_| ".".into())))
+}
+
+fn unique_path(dir: &str, name: &str) -> PathBuf {
+    let name = if name.is_empty() { "download" } else { name };
+    let mut path = PathBuf::from(dir).join(name);
+    let mut n = 1;
+    while path.exists() {
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) => (s.to_string(), format!(".{e}")),
+            None => (name.to_string(), String::new()),
+        };
+        path = PathBuf::from(dir).join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    path
+}
+
+/// A web view inside the window. `src` names it in messages ("tabs", "toolbar", "tab:5" ...).
+fn make_view(b: &B, src: &str, url: &str, private: bool, chrome: bool, bounds: Rect, visible: bool) -> WebView {
+    let (proxy, root, filter) = {
+        let br = b.borrow();
+        (br.proxy.clone(), br.root.clone(), if chrome { None } else { extra::filter_script(b) })
+    };
+    let mut br = b.borrow_mut();
+    let Br { ctx, pctx, win, .. } = &mut *br;
+    let ctx = if private { pctx } else { ctx };
+    make_view_raw(ctx, win, &proxy, &root, filter, src, url, private, chrome, bounds, visible)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>, root: &std::path::Path, filter: Option<String>, src: &str, url: &str, private: bool, chrome: bool, bounds: Rect, visible: bool) -> WebView {
+    let pre = std::fs::read_to_string(root.join(if chrome { "preload.js" } else { "page-preload.js" })).unwrap_or_default();
+    let mut script = String::from(keys_script());
+    script.push('\n');
+    script.push_str(&shim(src, &pre, chrome));
+    if let Some(f) = filter {
+        script.push('\n');
+        script.push_str(&f);
+    }
+    if debug() {
+        let _ = std::fs::write(format!("/tmp/mbshim-{}.js", src.replace(':', "_")), &script);
+    }
+    let registered = ctx.is_custom_protocol_registered(SCHEME);
+    let mut wb = WebViewBuilder::new_with_web_context(ctx)
+        .with_url(to_engine(url))
+        .with_bounds(bounds)
+        .with_visible(visible)
+        .with_initialization_script(script)
+        .with_devtools(true)
+        .with_clipboard(true)
+        .with_incognito(private)
+        .with_hotkeys_zoom(false);
+    #[cfg(windows)]
+    {
+        use wry::WebViewBuilderExtWindows;
+        wb = wb.with_browser_accelerator_keys(false);
+        if chrome {
+            wb = wb.with_default_context_menus(false);
+        }
+    }
+    if !registered {
+        let p = Arc::new(Mutex::new(proxy.clone()));
+        wb = wb.with_asynchronous_custom_protocol(SCHEME.into(), move |_id, req, resp| {
+            let _ = p.lock().unwrap().send_event(Ev::Proto { uri: req.uri().to_string(), resp });
+        });
+    }
+    if chrome {
+        wb = wb.with_transparent(src == "overlay");
+    }
+    {
+        let p = proxy.clone();
+        let s = src.to_string();
+        wb = wb.with_ipc_handler(move |req| {
+            let _ = p.send_event(Ev::Ipc { src: s.clone(), uri: req.uri().to_string(), body: req.body().clone() });
+        });
+    }
+    {
+        let p = proxy.clone();
+        let s = src.to_string();
+        wb = wb.with_on_page_load_handler(move |ev, url| {
+            let _ = p.send_event(Ev::Load { src: s.clone(), started: matches!(ev, PageLoadEvent::Started), url });
+        });
+    }
+    if let Some(id) = src.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok()) {
+        let p = proxy.clone();
+        wb = wb.with_document_title_changed_handler(move |title| {
+            let _ = p.send_event(Ev::Title { tab: id, title });
+        });
+        let p = proxy.clone();
+        wb = wb.with_new_window_req_handler(move |url, _| {
+            let _ = p.send_event(Ev::Open { url });
+            NewWindowResponse::Deny
+        });
+        let p = proxy.clone();
+        wb = wb.with_download_started_handler(move |url, path| {
+            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string());
+            let dir = downloads_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            *path = unique_path(&dir, &name);
+            let _ = p.send_event(Ev::DlStart { url, path: path.clone() });
+            true
+        });
+        let p = proxy.clone();
+        wb = wb.with_download_completed_handler(move |url, path, ok| {
+            let _ = p.send_event(Ev::DlDone { url, path, ok });
+        });
+        wb = wb.with_navigation_handler(move |url| {
+            // links to other programs (mailto:, magnet: ...) go to the system
+            let scheme = url.split(':').next().unwrap_or("").to_lowercase();
+            if matches!(scheme.as_str(), "http" | "https" | "about" | "data" | "blob" | "file" | "mbrowser" | "javascript" | "view-source") {
+                return true;
+            }
+            open_external(&url);
+            false
+        });
+    }
+    #[cfg(target_os = "linux")]
+    let v = {
+        // Linux is only a test target: wry's X11 child windows never get the keyboard, so the views go
+        // into a GtkFixed inside the window instead (set_bounds positions them there)
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let fixed = FIXED.with(|f| {
+            f.borrow_mut()
+                .get_or_insert_with(|| {
+                    let fx = gtk::Fixed::new();
+                    fx.set_vexpand(true);
+                    fx.set_hexpand(true);
+                    let vbox = win.default_vbox().expect("no vbox");
+                    vbox.pack_start(&fx, true, true, 0);
+                    fx.show_all();
+                    fx
+                })
+                .clone()
+        });
+        let v = wb.build_gtk(&fixed).expect("could not create a web view");
+        let _ = v.set_bounds(bounds);
+        v
+    };
+    #[cfg(not(target_os = "linux"))]
+    let v = wb.build_as_child(win).expect("could not create a web view");
+    Rc::new(v)
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static FIXED: RefCell<Option<gtk::Fixed>> = const { RefCell::new(None) };
+}
+
+fn debug() -> bool {
+    std::env::var_os("MB_DEBUG").is_some()
+}
+
+fn open_external(target: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+}
+
+pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> WebView {
+    let (id, target) = {
+        let mut br = b.borrow_mut();
+        let id = br.next;
+        br.next += 1;
+        (id, url.map(|u| u.to_string()).unwrap_or_else(|| new_tab_url(&br)))
+    };
+    let pr = page_rect(b);
+    let view = make_view(b, &format!("tab:{id}"), &target, private, false, pr, false);
+    let pos = {
+        let br = b.borrow();
+        let after = s_str(&br.settings, "tabs.newTabPosition") == "afterCurrent";
+        if after { br.tabs.iter().position(|t| t.id == br.active).map(|p| p + 1).unwrap_or(br.tabs.len()) } else { br.tabs.len() }
+    };
+    b.borrow_mut().tabs.insert(pos, Tab {
+        id, view: view.clone(), title: String::new(), url: target, loading: true, pinned: false, private, muted: false, hover: String::new(),
+        custom: None, group: None, readable: false, reader_on: false, zoom: 1.0,
+    });
+    if !background {
+        switch_tab(b, id);
+    }
+    raise_overlay(b);
+    push(b);
+    view
+}
+
+fn raise_overlay(b: &B) {
+    let ov = b.borrow().overlay_v.clone();
+    raise(&ov);
+}
+
+pub fn switch_tab(b: &B, id: u32) {
+    let (old, new) = {
+        let br = b.borrow();
+        if !br.tabs.iter().any(|t| t.id == id) {
+            return;
+        }
+        (br.tabs.iter().find(|t| t.id == br.active).map(|t| t.view.clone()), br.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone()))
+    };
+    if let Some(n) = &new {
+        let _ = n.set_bounds(page_rect(b));
+        let _ = n.set_visible(true);
+    }
+    if let Some(o) = old {
+        if new.as_ref().is_none_or(|n| !Rc::ptr_eq(n, &o)) {
+            let _ = o.set_visible(false);
+        }
+    }
+    b.borrow_mut().active = id;
+    hide_overlay(b, false);
+    if let Some(n) = new {
+        n.grab_focus();
+    }
+    push(b);
+}
+
+pub fn close_tab(b: &B, id: u32) {
+    let (next, empty, gone) = {
+        let mut br = b.borrow_mut();
+        let Some(pos) = br.tabs.iter().position(|t| t.id == id) else { return };
+        let t = br.tabs.remove(pos);
+        if is_web(&t.url) && !t.private {
+            br.closed.push(t.url.clone());
+        }
+        let next = if br.active == id { br.tabs.get(pos.min(br.tabs.len().saturating_sub(1))).map(|t| t.id) } else { None };
+        (next, br.tabs.is_empty(), t.view)
+    };
+    let _ = gone.set_visible(false);
+    drop(gone);
+    if empty {
+        save_all(&b.borrow());
+        quit();
+        return;
+    }
+    if let Some(n) = next {
+        switch_tab(b, n);
+    }
+    push(b);
+    schedule_save(b);
+}
+
+fn go(b: &B, text: &str) {
+    let url = normalize(&b.borrow().settings, text);
+    if let Some(v) = active_view(b) {
+        v.load_uri(&url);
+        v.grab_focus();
+    }
+}
+
+fn reopen_closed(b: &B) {
+    let u = b.borrow_mut().closed.pop();
+    if let Some(u) = u {
+        new_tab(b, Some(&u), false, false);
+    }
+}
+
+fn cycle(b: &B, dir: i32) {
+    let target = {
+        let br = b.borrow();
+        let n = br.tabs.len() as i32;
+        if n < 2 {
+            return;
+        }
+        let i = br.tabs.iter().position(|t| t.id == br.active).unwrap_or(0) as i32;
+        br.tabs[((i + dir + n) % n) as usize].id
+    };
+    switch_tab(b, target);
+}
+
+fn set_zoom(b: &B, z: f64) {
+    let v = {
+        let mut br = b.borrow_mut();
+        let a = br.active;
+        br.tabs.iter_mut().find(|t| t.id == a).map(|t| {
+            t.zoom = z.clamp(0.3, 3.0);
+            (t.view.clone(), t.zoom)
+        })
+    };
+    if let Some((v, z)) = v {
+        let _ = v.zoom(z);
+    }
+    push(b);
+}
+
+fn zoom(b: &B, dir: i32) {
+    let cur = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).map_or(1.0, |t| t.zoom);
+    set_zoom(b, if dir == 0 { 1.0 } else { cur + 0.1 * dir as f64 });
+}
+
+fn reload(b: &B) {
+    if let Some(v) = active_view(b) {
+        let _ = v.reload();
+    }
+}
+
+fn focus_url(b: &B) {
+    let t = b.borrow().tool_v.clone();
+    t.grab_focus();
+    emit(&t, "focus-url", json!([]));
+}
+
+// ---------------------------------------------------------------- overlay
+
+fn show_overlay(b: &B, mode: &str, data: Value, r: (f64, f64, f64, f64)) {
+    let ov = {
+        let mut br = b.borrow_mut();
+        br.mode = Some(mode.to_string());
+        br.overlay_rect = r;
+        br.overlay_v.clone()
+    };
+    let _ = ov.set_bounds(rect(r.0, r.1, r.2, r.3));
+    let _ = ov.set_visible(true);
+    raise(&ov);
+    emit(&ov, "overlay:open", json!([mode, data]));
+    if mode != "suggest" {
+        ov.grab_focus();
+    }
+}
+
+fn set_overlay_size(b: &B, w: f64, h: f64) {
+    let (ov, r) = {
+        let mut br = b.borrow_mut();
+        br.overlay_rect.2 = w;
+        br.overlay_rect.3 = h;
+        (br.overlay_v.clone(), br.overlay_rect)
+    };
+    let _ = ov.set_bounds(rect(r.0, r.1, r.2, r.3));
+}
+
+pub fn hide_overlay(b: &B, refocus: bool) {
+    let (ov, had, mode) = {
+        let mut br = b.borrow_mut();
+        let m = br.mode.take();
+        (br.overlay_v.clone(), m.is_some(), m)
+    };
+    if !had {
+        return;
+    }
+    let _ = ov.set_visible(false);
+    if mode.as_deref() == Some("find") {
+        if let Some(v) = active_view(b) {
+            v.run_js("try{window.getSelection().removeAllRanges()}catch(e){}");
+        }
+    }
+    if refocus {
+        if let Some(v) = active_view(b) {
+            v.grab_focus();
+        }
+    }
+}
+
+fn open_find(b: &B) {
+    let (w, _) = size(b);
+    show_overlay(b, "find", json!({}), (w - 400.0, TAB_H + TOOL_H + 6.0, 390.0, 48.0));
+}
+
+fn open_palette(b: &B) {
+    let (w, h) = size(b);
+    let ww = 680f64.min(w - 40.0);
+    show_overlay(b, "palette", json!({}), ((w - ww) / 2.0, 60.0, ww, 470f64.min((h - 90.0).max(120.0))));
+}
+
+fn open_bookmark_popup(b: &B) {
+    let (url, title, saved, folder, folders) = {
+        let br = b.borrow();
+        let Some(t) = br.tabs.iter().find(|t| t.id == br.active) else { return };
+        if !is_web(&t.url) {
+            return;
+        }
+        let ex = br.bookmarks.iter().find(|x| x["url"].as_str() == Some(&t.url) && !x["deleted"].as_bool().unwrap_or(false));
+        let mut folders: Vec<String> = br.bookmarks.iter().filter_map(|x| x["folder"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string())).collect();
+        folders.sort();
+        folders.dedup();
+        (t.url.clone(), t.title.clone(), ex.is_some(), ex.and_then(|x| x["folder"].as_str()).unwrap_or("").to_string(), folders)
+    };
+    if b.borrow().mode.as_deref() == Some("bookmark") {
+        hide_overlay(b, true);
+        return;
+    }
+    let (w, _) = size(b);
+    show_overlay(b, "bookmark", json!({"url": url, "title": title, "bookmarked": saved, "folder": folder, "folders": folders, "inSpeedDial": false}), (w - 332.0, TAB_H + TOOL_H, 320.0, 300.0));
+}
+
+// ---------------------------------------------------------------- suggestions and the palette
+
+pub fn matches(terms: &[String], fields: &[&str]) -> bool {
+    let s = fields.join(" ").to_lowercase();
+    terms.iter().all(|t| s.contains(t))
+}
+
+fn suggest_items(br: &Br, text: &str) -> Vec<Value> {
+    let q = text.trim();
+    if q.is_empty() {
+        return vec![];
+    }
+    let terms: Vec<String> = q.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
+    let mut out: Vec<Value> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |it: Value, key: String, out: &mut Vec<Value>| {
+        if seen.insert(key) {
+            out.push(it);
+        }
+    };
+    let urlish = is_scheme_url(q) || looks_like_domain(q) || host_port(q) || q.to_lowercase().starts_with("localhost");
+    let eng = q.split_once(' ').map(|(f, r)| (engine(&br.settings, Some(f)), f.to_string(), r.to_string())).filter(|(e, f, _)| e["nick"].as_str() == Some(f.as_str()));
+    if urlish {
+        add(json!({"kind":"search","text":q,"label":normalize(&br.settings, q),"detail":"Go to address","icon":"→"}), format!("q:{q}"), &mut out);
+    } else if let Some((e, _, r)) = eng {
+        add(json!({"kind":"search","text":q,"label":format!("Search {} for “{}”", e["name"].as_str().unwrap_or(""), r),"detail":e["name"],"icon":"🔍"}), format!("q:{q}"), &mut out);
+    } else {
+        let e = engine(&br.settings, None);
+        add(json!({"kind":"search","text":q,"label":format!("Search for “{q}”"),"detail":e["name"],"icon":"🔍"}), format!("q:{q}"), &mut out);
+    }
+    for t in br.tabs.iter().filter(|t| t.id != br.active && matches(&terms, &[&t.title, &t.url])).take(3) {
+        add(json!({"kind":"tab","id":t.id,"url":t.url,"label":if t.title.is_empty(){&t.url}else{&t.title},"detail":"Switch to tab","icon":"▭"}), t.url.clone(), &mut out);
+    }
+    for b in br.bookmarks.iter().filter(|b| !b["deleted"].as_bool().unwrap_or(false) && matches(&terms, &[b["title"].as_str().unwrap_or(""), b["url"].as_str().unwrap_or("")])).take(4) {
+        let u = b["url"].as_str().unwrap_or("").to_string();
+        let t = b["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&u).to_string();
+        add(json!({"kind":"url","url":u,"label":t,"detail":u,"icon":"★"}), u.clone(), &mut out);
+    }
+    let now = now_ms() as f64;
+    let mut agg: std::collections::HashMap<String, (f64, String)> = std::collections::HashMap::new();
+    for h in &br.history {
+        if h["deleted"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let (u, t) = (h["url"].as_str().unwrap_or(""), h["title"].as_str().unwrap_or(""));
+        if !matches(&terms, &[t, u]) {
+            continue;
+        }
+        let age = now - h["time"].as_f64().unwrap_or(0.0);
+        let e = agg.entry(u.to_string()).or_insert((0.0, t.to_string()));
+        e.0 += (-age / (14.0 * 864e5)).exp() + 0.2;
+        if !t.is_empty() {
+            e.1 = t.to_string();
+        }
+    }
+    let mut h: Vec<(String, (f64, String))> = agg.into_iter().collect();
+    h.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+    for (u, (_, t)) in h.into_iter().take(5) {
+        add(json!({"kind":"url","url":u,"label":if t.is_empty(){u.clone()}else{t},"detail":u,"icon":"🕘","forgettable":true}), u.clone(), &mut out);
+    }
+    out.truncate(10);
+    out
+}
+
+fn palette_items(br: &Br, q: &str) -> Vec<Value> {
+    let terms: Vec<String> = q.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
+    let mut out = vec![];
+    for t in br.tabs.iter().filter(|t| matches(&terms, &[&t.title, &t.url])).take(8) {
+        out.push(json!({"kind":"tab","id":t.id,"label":if t.title.is_empty(){&t.url}else{&t.title},"detail":format!("Open tab · {}", t.url)}));
+    }
+    for b in br.bookmarks.iter().filter(|b| !b["deleted"].as_bool().unwrap_or(false) && matches(&terms, &[b["title"].as_str().unwrap_or(""), b["url"].as_str().unwrap_or("")])).take(8) {
+        out.push(json!({"kind":"url","url":b["url"],"label":b["title"],"detail":b["url"]}));
+    }
+    out
+}
+
+fn run_item(b: &B, item: &Value) {
+    hide_overlay(b, false);
+    match item["kind"].as_str() {
+        Some("tab") => {
+            if let Some(id) = item["id"].as_u64() {
+                switch_tab(b, id as u32);
+            }
+        }
+        Some("url") => {
+            if let (Some(u), Some(v)) = (item["url"].as_str(), active_view(b)) {
+                v.load_uri(u);
+                v.grab_focus();
+            }
+        }
+        Some("search") => go(b, item["text"].as_str().unwrap_or("")),
+        _ => {}
+    }
+}
+
+fn show_suggestions(b: &B) {
+    let (ov, items, sel) = {
+        let br = b.borrow();
+        (br.overlay_v.clone(), br.suggest.clone(), br.sel)
+    };
+    let w = size(b).0;
+    set_overlay_size(b, 760f64.min((w - 190.0).max(200.0)), items.len() as f64 * 36.0 + 12.0);
+    emit(&ov, "suggest:items", json!([items, sel]));
+}
+
+// ---------------------------------------------------------------- menus (native, through muda)
+
+fn popup(b: &B, items: &[(&str, String)]) {
+    use muda::{ContextMenu, Menu, MenuItem, PredefinedMenuItem};
+    let m = Menu::new();
+    for (label, id) in items {
+        if label.is_empty() {
+            let _ = m.append(&PredefinedMenuItem::separator());
+        } else {
+            let _ = m.append(&MenuItem::with_id(id.clone(), *label, true, None));
+        }
+    }
+    {
+        let br = b.borrow();
+        #[cfg(windows)]
+        unsafe {
+            use tao::platform::windows::WindowExtWindows;
+            m.show_context_menu_for_hwnd(br.win.hwnd() as isize, None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use tao::platform::unix::WindowExtUnix;
+            m.show_context_menu_for_gtk_window(br.win.gtk_window().as_ref(), None);
+        }
+    }
+    b.borrow_mut().menu = Some(m);
+}
+
+fn main_menu(b: &B) {
+    let s = |x: &str| x.to_string();
+    popup(b, &[
+        ("New tab", s("newtab")),
+        ("New private tab", s("privatetab")),
+        ("Reopen closed tab", s("reopen")),
+        ("", s("-")),
+        ("Bookmarks", s("open:my://bookmarks")),
+        ("History", s("open:my://history")),
+        ("Downloads", s("open:my://downloads")),
+        ("", s("-")),
+        ("Find in page", s("find")),
+        ("Zoom in", s("zoom:1")),
+        ("Zoom out", s("zoom:-1")),
+        ("Reset zoom", s("zoom:0")),
+        ("Print…", s("print")),
+        ("Developer tools", s("devtools")),
+        ("", s("-")),
+        ("Settings", s("open:my://settings")),
+        ("About mbrowser", s("open:my://settings#about")),
+        ("Quit", s("quit")),
+    ]);
+}
+
+fn tab_menu(b: &B, id: u32) {
+    let (pinned, muted, grouped) = b.borrow().tabs.iter().find(|t| t.id == id).map_or((false, false, false), |t| (t.pinned, t.muted, t.group.is_some()));
+    let f = |x: &str| format!("tab:{id}:{x}");
+    let mut items = vec![
+        ("New tab", "newtab".to_string()),
+        ("Reload", f("reload")),
+        ("Duplicate", f("dup")),
+        (if pinned { "Unpin tab" } else { "Pin tab" }, f("pin")),
+        (if muted { "Unmute tab" } else { "Mute tab" }, f("mute")),
+    ];
+    if grouped {
+        items.push(("Unstack tabs", f("unstack")));
+    }
+    items.extend([("", "-".to_string()), ("Reopen closed tab", "reopen".to_string()), ("Close other tabs", f("others")), ("Close tab", f("close"))]);
+    popup(b, &items);
+}
+
+fn menu_cmd(b: &B, id: &str) {
+    if let Some(u) = id.strip_prefix("open:") {
+        new_tab(b, Some(u), false, false);
+        return;
+    }
+    if let Some(rest) = id.strip_prefix("tab:") {
+        let (n, what) = rest.split_once(':').unwrap_or(("", ""));
+        let Ok(n) = n.parse::<u32>() else { return };
+        let view = b.borrow().tabs.iter().find(|t| t.id == n).map(|t| (t.view.clone(), t.url.clone()));
+        match what {
+            "reload" => {
+                if let Some((v, _)) = view {
+                    let _ = v.reload();
+                }
+            }
+            "dup" => {
+                if let Some((_, u)) = view {
+                    new_tab(b, Some(&u), false, false);
+                }
+            }
+            "pin" => {
+                with_tab(b, n, |t| t.pinned = !t.pinned);
+                push(b);
+            }
+            "mute" => mute_tab(b, n),
+            "unstack" => {
+                let g = b.borrow().tabs.iter().find(|t| t.id == n).and_then(|t| t.group.clone());
+                for t in b.borrow_mut().tabs.iter_mut().filter(|t| t.group.is_some() && t.group == g) {
+                    t.group = None;
+                }
+                push(b);
+            }
+            "others" => {
+                let ids: Vec<u32> = b.borrow().tabs.iter().filter(|t| t.id != n && !t.pinned).map(|t| t.id).collect();
+                for i in ids {
+                    close_tab(b, i);
+                }
+            }
+            "close" => close_tab(b, n),
+            _ => {}
+        }
+        return;
+    }
+    match id {
+        "newtab" => {
+            new_tab(b, None, false, false);
+        }
+        "privatetab" => {
+            new_tab(b, None, true, false);
+        }
+        "reopen" => reopen_closed(b),
+        "find" => open_find(b),
+        "zoom:1" => zoom(b, 1),
+        "zoom:-1" => zoom(b, -1),
+        "zoom:0" => zoom(b, 0),
+        "print" => {
+            if let Some(v) = active_view(b) {
+                let _ = v.print();
+            }
+        }
+        "devtools" => {
+            if let Some(v) = active_view(b) {
+                v.open_devtools();
+            }
+        }
+        "quit" => {
+            save_all(&b.borrow());
+            quit();
+        }
+        _ => {}
+    }
+}
+
+fn mute_tab(b: &B, id: u32) {
+    let v = {
+        let mut br = b.borrow_mut();
+        br.tabs.iter_mut().find(|t| t.id == id).map(|t| {
+            t.muted = !t.muted;
+            (t.view.clone(), t.muted)
+        })
+    };
+    if let Some((v, m)) = v {
+        v.run_js(&format!("document.querySelectorAll('video,audio').forEach(function(x){{x.muted={m}}})"));
+    }
+    push(b);
+}
+
+// ---------------------------------------------------------------- keyboard
+
+fn key(b: &B, k: &str) {
+    match k {
+        "Escape" => {
+            if b.borrow().mode.is_some() {
+                hide_overlay(b, true);
+            }
+        }
+        "a:ArrowLeft" => {
+            if let Some(v) = active_view(b) {
+                let _ = v.go_back();
+            }
+        }
+        "a:ArrowRight" => {
+            if let Some(v) = active_view(b) {
+                let _ = v.go_forward();
+            }
+        }
+        "a:Home" => {
+            let h = s_str(&b.borrow().settings, "general.homepage");
+            go(b, &h);
+        }
+        "F5" | "c:r" | "c:F5" => reload(b),
+        "F6" | "c:l" => focus_url(b),
+        "F12" => {
+            if let Some(v) = active_view(b) {
+                v.open_devtools();
+            }
+        }
+        "F11" => {
+            let full = b.borrow().win.fullscreen().is_some();
+            b.borrow().win.set_fullscreen(if full { None } else { Some(tao::window::Fullscreen::Borderless(None)) });
+        }
+        "c:t" => {
+            new_tab(b, None, false, false);
+            focus_url(b);
+        }
+        "cs:t" => reopen_closed(b),
+        "cs:n" | "cs:p" => {
+            new_tab(b, None, true, false);
+        }
+        "c:w" => {
+            let id = b.borrow().active;
+            close_tab(b, id);
+        }
+        "c:f" => open_find(b),
+        "c:d" => open_bookmark_popup(b),
+        "cs:a" => open_palette(b),
+        "c:h" => {
+            new_tab(b, Some("my://history"), false, false);
+        }
+        "c:j" => {
+            new_tab(b, Some("my://downloads"), false, false);
+        }
+        "cs:o" | "cs:b" => {
+            new_tab(b, Some("my://bookmarks"), false, false);
+        }
+        "c:p" => {
+            if let Some(v) = active_view(b) {
+                let _ = v.print();
+            }
+        }
+        "c:+" | "c:=" => zoom(b, 1),
+        "c:-" => zoom(b, -1),
+        "c:0" => zoom(b, 0),
+        "c:Tab" | "c:PageDown" => cycle(b, 1),
+        "cs:Tab" | "c:PageUp" => cycle(b, -1),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- IPC from the pages
+
+pub fn arg_str(a: &[Value], i: usize) -> String {
+    a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+pub fn view_for(b: &B, src: &str) -> Option<WebView> {
+    let br = b.borrow();
+    match src {
+        "tabs" => Some(br.tabs_v.clone()),
+        "toolbar" => Some(br.tool_v.clone()),
+        "status" => Some(br.status_v.clone()),
+        "overlay" => Some(br.overlay_v.clone()),
+        s => s.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok()).and_then(|id| br.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone())),
+    }
+}
+
+fn ipc(b: &B, src: &str, uri: &str, text: &str) {
+    let Ok(mut m) = serde_json::from_str::<Value>(text) else { return };
+    let tab = src.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok());
+    match m["k"].as_str() {
+        Some("key") => return key(b, m["key"].as_str().unwrap_or("")),
+        Some("err") => {
+            if debug() {
+                eprintln!("js error in {src}: {}", m["m"].as_str().unwrap_or(""));
+            }
+            return;
+        }
+        Some("hover") => {
+            if let Some(id) = tab {
+                let u = m["u"].as_str().unwrap_or("").to_string();
+                with_tab(b, id, |t| t.hover = u);
+                push(b);
+            }
+            return;
+        }
+        _ => {}
+    }
+    from_engine_deep(&mut m);
+    let ch = m["ch"].as_str().unwrap_or("").to_string();
+    // a web page may only report its reader-view / find results; everything else needs one of our pages
+    if tab.is_some() && !from_engine(uri).starts_with("my://") && !matches!(ch.as_str(), "reader:found" | "reader:toggled" | "find:count") {
+        return;
+    }
+    let args: Vec<Value> = m["a"].as_array().cloned().unwrap_or_default();
+    if m["k"] == "i" {
+        let id = m["id"].as_u64().unwrap_or(0);
+        if sync::async_invoke(b, &ch, &args, src, id) {
+            return;
+        }
+        let r = invoke(b, &ch, &args);
+        if let Some(v) = view_for(b, src) {
+            v.run_js(&format!("window.__res({id},{});", r));
+        }
+    } else if !extra::send(b, &ch, &args, src) {
+        send(b, &ch, &args);
+    }
+}
+
+fn send(b: &B, ch: &str, a: &[Value]) {
+    match ch {
+        "tab:new" => {
+            let u = arg_str(a, 0);
+            new_tab(b, if u.is_empty() { None } else { Some(&u) }, false, false);
+            if u.is_empty() {
+                focus_url(b);
+            }
+        }
+        "tab:new-private" => {
+            new_tab(b, None, true, false);
+        }
+        "tab:switch" => {
+            if let Some(id) = a.first().and_then(|v| v.as_u64()) {
+                switch_tab(b, id as u32);
+            }
+        }
+        "tab:close" => {
+            if let Some(id) = a.first().and_then(|v| v.as_u64()) {
+                close_tab(b, id as u32);
+            }
+        }
+        "tab:next" => cycle(b, 1),
+        "tab:prev" => cycle(b, -1),
+        "tab:mute" => {
+            if let Some(id) = a.first().and_then(|v| v.as_u64()) {
+                mute_tab(b, id as u32);
+            }
+        }
+        "tab:menu" => {
+            if let Some(id) = a.first().and_then(|v| v.as_u64()) {
+                tab_menu(b, id as u32);
+            }
+        }
+        "tab:strip-menu" => popup(b, &[("New tab", "newtab".into()), ("Reopen closed tab", "reopen".into())]),
+        "tab:move" => {
+            if let Some(id) = a.first().and_then(|v| v.as_u64()) {
+                let before = a.get(1).and_then(|v| v.as_u64());
+                let mut br = b.borrow_mut();
+                if let Some(pos) = br.tabs.iter().position(|t| t.id as u64 == id) {
+                    let t = br.tabs.remove(pos);
+                    let to = before.and_then(|bid| br.tabs.iter().position(|x| x.id as u64 == bid)).unwrap_or(br.tabs.len());
+                    br.tabs.insert(to, t);
+                }
+                drop(br);
+                push(b);
+            }
+        }
+        "tab:active-click" => {
+            if let Some(v) = active_view(b) {
+                v.run_js("window.scrollTo({top:0,behavior:'smooth'})");
+            }
+        }
+        "nav:go" => go(b, &arg_str(a, 0)),
+        "nav:back" => {
+            if let Some(v) = active_view(b) {
+                let _ = v.go_back();
+            }
+        }
+        "nav:forward" => {
+            if let Some(v) = active_view(b) {
+                let _ = v.go_forward();
+            }
+        }
+        "nav:reload" => {
+            let loading = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).is_some_and(|t| t.loading);
+            if let Some(v) = active_view(b) {
+                if loading {
+                    v.run_js("window.stop()");
+                } else {
+                    let _ = v.reload();
+                }
+            }
+        }
+        "nav:stop" => {
+            if let Some(v) = active_view(b) {
+                v.run_js("window.stop()");
+            }
+        }
+        "url:enter" => {
+            let (item, text) = {
+                let br = b.borrow();
+                (if br.sel >= 0 { br.suggest.get(br.sel as usize).cloned() } else { None }, arg_str(a, 0))
+            };
+            hide_overlay(b, false);
+            {
+                let mut br = b.borrow_mut();
+                br.suggest.clear();
+                br.sel = -1;
+            }
+            match item {
+                Some(it) => run_item(b, &it),
+                None => go(b, &text),
+            }
+        }
+        "suggest:query" => {
+            let text = arg_str(a, 0);
+            if matches!(b.borrow().mode.as_deref(), Some(m) if m != "suggest") {
+                return;
+            }
+            let items = suggest_items(&b.borrow(), &text);
+            if items.is_empty() {
+                b.borrow_mut().suggest.clear();
+                if b.borrow().mode.as_deref() == Some("suggest") {
+                    hide_overlay(b, false);
+                }
+                return;
+            }
+            let was = b.borrow().mode.as_deref() == Some("suggest");
+            {
+                let mut br = b.borrow_mut();
+                br.suggest = items.clone();
+                br.sel = -1;
+                br.typed = text;
+            }
+            if !was {
+                let w = size(b).0;
+                show_overlay(b, "suggest", json!({}), (150.0, TAB_H + TOOL_H - 2.0, 760f64.min((w - 190.0).max(200.0)), items.len() as f64 * 36.0 + 12.0));
+            }
+            show_suggestions(b);
+        }
+        "suggest:nav" => {
+            let dir = a.first().and_then(|v| v.as_i64()).unwrap_or(1);
+            let (fill, tool) = {
+                let mut br = b.borrow_mut();
+                if br.mode.as_deref() != Some("suggest") || br.suggest.is_empty() {
+                    return;
+                }
+                let n = br.suggest.len() as i64;
+                let mut sel = br.sel + if dir > 0 { 1 } else { -1 };
+                if sel >= n {
+                    sel = -1;
+                }
+                if sel < -1 {
+                    sel = n - 1;
+                }
+                br.sel = sel;
+                let fill = if sel >= 0 {
+                    let it = &br.suggest[sel as usize];
+                    if it["kind"] == "search" { it["text"].clone() } else { it["url"].clone() }
+                } else {
+                    json!(br.typed)
+                };
+                (fill, br.tool_v.clone())
+            };
+            show_suggestions(b);
+            emit(&tool, "url:fill", json!([fill]));
+        }
+        "suggest:forget" => {
+            let u = arg_str(a, 0);
+            b.borrow_mut().history.retain(|h| h["url"].as_str() != Some(&u));
+            let typed = b.borrow().typed.clone();
+            let items = suggest_items(&b.borrow(), &typed);
+            if items.is_empty() {
+                hide_overlay(b, false);
+            } else {
+                {
+                    let mut br = b.borrow_mut();
+                    br.suggest = items;
+                    br.sel = -1;
+                }
+                show_suggestions(b);
+            }
+            schedule_save(b);
+        }
+        "suggest:close" => {
+            let b = b.clone();
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if b.borrow().mode.as_deref() == Some("suggest") {
+                    hide_overlay(&b, false);
+                }
+            });
+        }
+        "overlay:close" => hide_overlay(b, true),
+        "overlay:resize" => {
+            let h = a.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if h > 0.0 && b.borrow().mode.as_deref() == Some("bookmark") {
+                set_overlay_size(b, 320.0, h.clamp(150.0, 520.0));
+            }
+        }
+        "palette:run" => {
+            if let Some(it) = a.first() {
+                run_item(b, &it.clone());
+            }
+        }
+        "menu:main" => main_menu(b),
+        "bookmark:toggle" => open_bookmark_popup(b),
+        "find:do" => {
+            let text = arg_str(a, 0);
+            let forward = a.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+            if let Some(v) = active_view(b) {
+                if text.is_empty() {
+                    v.run_js("try{window.getSelection().removeAllRanges()}catch(e){}");
+                } else {
+                    let q = json!(text);
+                    v.run_js(&format!(
+                        "(function(){{var q={q};var t=(document.body&&document.body.innerText||'').toLowerCase(),s=q.toLowerCase(),n=0,i=0;while(s&&(i=t.indexOf(s,i))>=0){{n++;i+=s.length}}\
+window.find(q,false,{back},true,false,false,false);window.ipc.postMessage(JSON.stringify({{k:'s',ch:'find:count',a:[n]}}))}})()",
+                        back = !forward
+                    ));
+                }
+            }
+        }
+        "find:count" => {
+            let n = a.first().and_then(|v| v.as_u64()).unwrap_or(0);
+            let ov = b.borrow().overlay_v.clone();
+            emit(&ov, "find:result", json!([{"matches": n, "activeMatchOrdinal": 0, "finalUpdate": true}]));
+        }
+        "zoom:reset" => zoom(b, 0),
+        "zoom:set" => {
+            if let Some(p) = a.first().and_then(|v| v.as_f64()) {
+                set_zoom(b, p / 100.0);
+            }
+        }
+        "win:min" => b.borrow().win.set_minimized(true),
+        "win:max" => {
+            let m = b.borrow().win.is_maximized();
+            b.borrow().win.set_maximized(!m);
+        }
+        "win:close" => {
+            save_all(&b.borrow());
+            quit();
+        }
+        "panel:open" => {
+            let u = arg_str(a, 0);
+            if !u.is_empty() {
+                let how = arg_str(a, 1);
+                if how == "here" {
+                    go(b, &u);
+                } else {
+                    new_tab(b, Some(&u), false, how == "background");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bookmark_add_or_update(b: &B, url: &str, title: &str, folder: &str) {
+    let now = now_ms();
+    let mut br = b.borrow_mut();
+    if let Some(x) = br.bookmarks.iter_mut().find(|x| x["url"].as_str() == Some(url)) {
+        x["deleted"] = json!(false);
+        x["folder"] = json!(folder);
+        x["updated"] = json!(now);
+        if !title.is_empty() {
+            x["title"] = json!(title);
+        }
+        if let Some(o) = x.as_object_mut() {
+            o.remove("recycleBin");
+        }
+    } else {
+        br.bookmarks.push(json!({"url": url, "title": if title.is_empty() { url } else { title }, "folder": folder, "added": now, "updated": now, "deleted": false}));
+    }
+}
+
+fn bookmark_remove(b: &B, url: &str) {
+    let now = now_ms();
+    let mut br = b.borrow_mut();
+    for x in br.bookmarks.iter_mut().filter(|x| x["url"].as_str() == Some(url)) {
+        x["deleted"] = json!(true);
+        x["updated"] = json!(now);
+    }
+}
+
+fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
+    if let Some(v) = data::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = extra::invoke(b, ch, a) {
+        return v;
+    }
+    match ch {
+        "sync:status" => json!(sync::status(b)),
+        "settings:get" => b.borrow().settings.clone(),
+        "settings:set" => {
+            let p = arg_str(a, 0);
+            if let Some(v) = a.get(1) {
+                data::apply_setting(b, &p, v.clone());
+            }
+            json!(true)
+        }
+        "themes:list" => {
+            let br = b.borrow();
+            json!({"presets": br.themes, "custom": br.settings["appearance"]["customThemes"], "current": br.settings["appearance"]["themeId"]})
+        }
+        "commands:list" => json!([]),
+        "bookmark:popup-save" => {
+            bookmark_add_or_update(b, &arg_str(a, 0), &arg_str(a, 1), arg_str(a, 2).trim());
+            data::touch(b);
+            json!({"ok": true})
+        }
+        "bookmark:popup-remove" => {
+            bookmark_remove(b, &arg_str(a, 0));
+            data::touch(b);
+            json!(true)
+        }
+        "palette:query" => Value::Array(palette_items(&b.borrow(), &arg_str(a, 0))),
+        "downloads:list" => Value::Array(b.borrow().downloads.clone()),
+        "downloads:dir" => json!(downloads_dir()),
+        "downloads:action" => {
+            let id = a.first().and_then(|v| v.as_u64()).unwrap_or(0);
+            let act = arg_str(a, 1);
+            let path = b.borrow().downloads.iter().find(|d| d["id"].as_u64() == Some(id)).and_then(|d| d["path"].as_str().map(|s| s.to_string()));
+            match (act.as_str(), path) {
+                ("open", Some(p)) => open_external(&p),
+                ("show", Some(p)) => {
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new("explorer").arg(format!("/select,{p}")).spawn();
+                    #[cfg(not(windows))]
+                    open_external(&PathBuf::from(&p).parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
+                }
+                ("remove", _) => {
+                    b.borrow_mut().downloads.retain(|d| d["id"].as_u64() != Some(id));
+                    push(b);
+                }
+                ("removeAll", _) => {
+                    b.borrow_mut().downloads.retain(|d| d["state"] == "progressing");
+                    push(b);
+                }
+                _ => {}
+            }
+            json!(true)
+        }
+        "app:versions" => json!({"app": "rust-win", "version": env!("CARGO_PKG_VERSION"), "build": option_env!("MB_BUILD").unwrap_or("0"), "data": data_dir().to_string_lossy()}),
+        "app:build-number" => json!(option_env!("MB_BUILD").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)),
+        "vault:open" | "vault:list" | "vault:folders" | "vault:listCards" | "vault:listAddresses" => json!([]),
+        "panel:state" => json!({"open": false}),
+        "extensions:list" => json!([]),
+        _ => Value::Null,
+    }
+}
+
+// ---------------------------------------------------------------- events from the web views
+
+fn on_event(b: &B, ev: Ev) {
+    match ev {
+        Ev::Ipc { src, uri, body } => {
+            if debug() {
+                eprintln!("ipc {src} {uri} {}", body.chars().take(200).collect::<String>());
+            }
+            ipc(b, &src, &uri, &body)
+        }
+        Ev::Proto { uri, resp } => {
+            if debug() {
+                eprintln!("proto {uri}");
+            }
+            answer_proto(b, &uri, resp)
+        }
+        Ev::Title { tab, title } => {
+            let url = b.borrow().tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone()).unwrap_or_default();
+            // WebKit reports the address as the title until the page names itself
+            let title = if from_engine(&title) == url { String::new() } else { title };
+            with_tab(b, tab, |t| t.title = title.clone());
+            if is_web(&url) && !title.is_empty() {
+                let mut br = b.borrow_mut();
+                if let Some(h) = br.history.iter_mut().rev().take(5).find(|h| h["url"].as_str() == Some(&url)) {
+                    h["title"] = json!(title);
+                }
+            }
+            push(b);
+        }
+        Ev::Load { src, started, url } => {
+            if debug() {
+                eprintln!("load {src} {started} {url}");
+            }
+            let url = from_engine(&url);
+            let Some(id) = src.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok()) else {
+                // a chrome page finished loading: give it the state
+                if !started && debug() {
+                    let br = b.borrow();
+                    let v = match src.as_str() { "tabs" => &br.tabs_v, "toolbar" => &br.tool_v, "status" => &br.status_v, _ => &br.overlay_v };
+                    let _ = v.evaluate_script("window.ipc.postMessage(JSON.stringify({k:'err',m:'probe '+innerWidth+'x'+innerHeight+' bg='+getComputedStyle(document.body).backgroundColor+' tabs='+document.querySelectorAll('.tab').length+' txt='+document.body.innerText.slice(0,80)}))");
+                }
+                if !started {
+                    layout(b);
+                    push(b);
+                }
+                return;
+            };
+            let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
+            if started {
+                with_tab(b, id, |t| {
+                    t.loading = true;
+                    t.url = url.clone();
+                    t.readable = false;
+                    t.reader_on = false;
+                });
+            } else {
+                let (zoom, muted, view) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.zoom, t.muted, t.view.clone())).unzip3();
+                with_tab(b, id, |t| {
+                    t.loading = false;
+                    t.url = url.clone();
+                });
+                if let Some(v) = view {
+                    if let Some(z) = zoom.filter(|z| (*z - 1.0).abs() > 0.01) {
+                        let _ = v.zoom(z);
+                    }
+                    if muted == Some(true) {
+                        v.run_js("document.querySelectorAll('video,audio').forEach(function(x){x.muted=true})");
+                    }
+                }
+                if is_web(&url) && !private {
+                    let dup = b.borrow().history.last().is_some_and(|h| h["url"].as_str() == Some(&url));
+                    if !dup {
+                        let title = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.title.clone()).unwrap_or_default();
+                        b.borrow_mut().history.push(json!({"url": url, "title": title, "time": now_ms()}));
+                        schedule_save(b);
+                    }
+                }
+                extra::detect_reader(b, id);
+            }
+            push(b);
+        }
+        Ev::Open { url } => {
+            let bg = s_str(&b.borrow().settings, "tabs.newTabFocus") == "background";
+            new_tab(b, Some(&from_engine(&url)), false, bg);
+        }
+        Ev::DlStart { url, path } => {
+            let id = {
+                let mut br = b.borrow_mut();
+                br.dl_next += 1;
+                br.dl_next
+            };
+            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            b.borrow_mut().downloads.push(json!({"id": id, "name": name, "url": url, "total": 0, "received": 0, "state": "progressing", "path": path.to_string_lossy(), "started": now_ms()}));
+            push(b);
+        }
+        Ev::DlDone { url, path, ok } => {
+            let p = path.map(|p| p.to_string_lossy().to_string());
+            let size = p.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+            for x in b.borrow_mut().downloads.iter_mut().rev().filter(|x| x["state"] == "progressing" && (x["url"].as_str() == Some(&url) || p.as_deref().is_some_and(|p| x["path"].as_str() == Some(p)))).take(1) {
+                x["state"] = json!(if ok { "completed" } else { "cancelled" });
+                x["received"] = json!(size);
+                x["total"] = json!(size);
+            }
+            push(b);
+        }
+        Ev::Menu(id) => menu_cmd(b, &id),
+    }
+}
+
+trait Unzip3<A, B2, C> {
+    fn unzip3(self) -> (Option<A>, Option<B2>, Option<C>);
+}
+impl<A, B2, C> Unzip3<A, B2, C> for Option<(A, B2, C)> {
+    fn unzip3(self) -> (Option<A>, Option<B2>, Option<C>) {
+        match self {
+            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+            None => (None, None, None),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- start up
+
+fn main() {
+    let root = find_root();
+    let data = data_dir();
+    let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    {
+        let p = Arc::new(Mutex::new(proxy.clone()));
+        muda::MenuEvent::set_event_handler(Some(Arc::new(move |e: muda::MenuEvent| {
+            let _ = p.lock().unwrap().send_event(Ev::Menu(e.id.0.clone()));
+        })));
+    }
+
+    let mut wb = WindowBuilder::new().with_title("mbrowser").with_inner_size(LogicalSize::new(1280.0, 820.0)).with_min_inner_size(LogicalSize::new(480.0, 360.0));
+    if let Ok(img) = std::fs::read(root.join("assets/icons/blue-64.png")).or_else(|_| std::fs::read(root.join("assets/icon.png"))) {
+        if let Some(icon) = png_icon(&img) {
+            wb = wb.with_window_icon(Some(icon));
+        }
+    }
+    let window = wb.build(&event_loop).expect("could not open a window");
+
+    // settings: the defaults from the Electron version, with what was saved on top
+    let mut settings: Value = serde_json::from_str(include_str!("../data/defaults.json")).unwrap_or(json!({}));
+    if let Some(saved) = read_json(&data.join("settings.json")) {
+        merge(&mut settings, &saved);
+    }
+    let themes: Vec<Value> = serde_json::from_str(include_str!("../data/themes.json")).unwrap_or_default();
+    let bookmarks: Vec<Value> = read_json(&data.join("bookmarks.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    let history: Vec<Value> = read_json(&data.join("history.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+
+    let web_dir = data.join("web");
+    let _ = std::fs::create_dir_all(&web_dir);
+    let ctx = WebContext::new(Some(web_dir));
+    let pctx = WebContext::new(None);
+
+    let mut ctx = ctx;
+    let s0 = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let (w, h) = (s0.width, s0.height);
+    let mk = |ctx: &mut WebContext, src: &str, url: &str, r: Rect, vis: bool| make_view_raw(ctx, &window, &proxy, &root, None, src, url, false, true, r, vis);
+    let tabs_v = mk(&mut ctx, "tabs", "my://chrome/ui.html?part=tabs", rect(0.0, 0.0, w, TAB_H), true);
+    let tool_v = mk(&mut ctx, "toolbar", "my://chrome/ui.html?part=toolbar", rect(0.0, TAB_H, w, TOOL_H), true);
+    let status_v = mk(&mut ctx, "status", "my://chrome/ui.html?part=status", rect(0.0, h - STATUS_H, w, STATUS_H), true);
+    let overlay_v = mk(&mut ctx, "overlay", "my://chrome/overlay.html", rect(0.0, 0.0, 10.0, 10.0), false);
+    let br = Br {
+        win: window,
+        tabs_v,
+        tool_v,
+        status_v,
+        overlay_v,
+        ctx,
+        pctx,
+        proxy: proxy.clone(),
+        tabs: vec![],
+        active: 0,
+        next: 1,
+        settings,
+        bookmarks,
+        history,
+        downloads: vec![],
+        closed: vec![],
+        themes,
+        root: root.clone(),
+        data: data.clone(),
+        mode: None,
+        overlay_rect: (0.0, 0.0, 10.0, 10.0),
+        suggest: vec![],
+        sel: -1,
+        typed: String::new(),
+        push_pending: false,
+        save_pending: false,
+        dl_next: 0,
+        menu: None,
+        x: Ext::default(),
+    };
+    let b: B = Rc::new(RefCell::new(br));
+    {
+        let mut br = b.borrow_mut();
+        br.x.defaults = serde_json::from_str(include_str!("../data/defaults.json")).unwrap_or(json!({}));
+        data::load_files(&mut br);
+    }
+    extra::init_blocker(&b);
+    sync::init(&b);
+
+    // tabs: from the command line, else the last session, else a new tab
+    let cli: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+    if !cli.is_empty() {
+        for u in &cli {
+            let n = normalize(&b.borrow().settings, u);
+            new_tab(&b, Some(&n), false, false);
+        }
+    } else {
+        let restore = s_str(&b.borrow().settings, "general.startup") == "restore" || s_bool(&b.borrow().settings, "general.restore", false);
+        let saved = read_json(&data.join("session.json")).and_then(|v| v["tabs"].as_array().cloned()).unwrap_or_default();
+        if restore && !saved.is_empty() {
+            for t in &saved {
+                if let Some(u) = t["url"].as_str() {
+                    new_tab(&b, Some(u), false, true);
+                    let id = b.borrow().tabs.last().map(|x| x.id).unwrap_or(0);
+                    with_tab(&b, id, |x| {
+                        x.pinned = t["pinned"].as_bool().unwrap_or(false);
+                        x.custom = t["title"].as_str().map(|s| s.to_string());
+                        x.group = t["group"].as_str().map(|s| s.to_string());
+                    });
+                }
+            }
+            let first = b.borrow().tabs.first().map(|t| t.id);
+            if let Some(f) = first {
+                switch_tab(&b, f);
+            }
+        } else {
+            new_tab(&b, None, false, false);
+        }
+    }
+
+    if debug() {
+        let bp = b.clone();
+        glib::timeout_add_local(Duration::from_secs(3), move || {
+            let br = bp.borrow();
+            for v in [&br.tool_v, &br.tabs.iter().find(|t| t.id == br.active).map(|t| t.view.clone()).unwrap_or(br.tool_v.clone())] {
+                let _ = v.evaluate_script("window.ipc.postMessage(JSON.stringify({k:'err',m:'focus '+document.hasFocus()+' '+(document.activeElement&&(document.activeElement.id||document.activeElement.tagName))}))");
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    let b2 = b.clone();
+    event_loop.run(move |event, _target, control_flow| {
+        let b = &b2;
+        match event {
+            Event::UserEvent(ev) => on_event(b, ev),
+            // sizes given before the window was shown do not always stick (WebKitGTK): set them again
+            Event::WindowEvent { event: WindowEvent::KeyboardInput { event: ref k, .. }, .. } if debug() => eprintln!("tao key {:?}", k.logical_key),
+            Event::WindowEvent { event: WindowEvent::Focused(f), .. } if debug() => eprintln!("tao focused {f}"),
+            Event::NewEvents(tao::event::StartCause::Init) => {
+                layout(b);
+                let _ = b.borrow().overlay_v.set_visible(false);
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
+                layout(b);
+                let mode = b.borrow().mode.clone();
+                if mode.is_some() {
+                    hide_overlay(b, false);
+                }
+                push(b);
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                save_all(&b.borrow());
+                quit();
+            }
+            _ => {}
+        }
+        let next = glib::run_due();
+        if QUIT.with(|q| q.get()) {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+        *control_flow = match next {
+            Some(t) => ControlFlow::WaitUntil(t.max(Instant::now() + Duration::from_millis(1))),
+            None => ControlFlow::Wait,
+        };
+    });
+}
+
+/// Windows: the icon compiled into the program (mbrowser.rc). Linux test builds go without one.
+fn png_icon(_png: &[u8]) -> Option<tao::window::Icon> {
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::IconExtWindows;
+        return tao::window::Icon::from_resource(1, None).ok();
+    }
+    #[cfg(not(windows))]
+    None
+}
