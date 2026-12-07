@@ -20,6 +20,7 @@ mod more;
 mod pw;
 mod sync;
 mod thumbs;
+mod dl;
 mod update;
 mod vault;
 mod wallpaper;
@@ -275,7 +276,10 @@ pub enum Ev {
     Open { url: String },
     Proto { uri: String, resp: RequestAsyncResponder },
     DlStart { url: String, path: PathBuf },
+    #[allow(dead_code)]
     DlDone { url: String, path: Option<PathBuf>, ok: bool },
+    #[allow(dead_code)]
+    DlProgress { path: String, received: i64, total: i64, state: String },
     Menu(String),
     /// another start of this profile handed over its command line
     Remote(Vec<String>),
@@ -932,6 +936,7 @@ fn build_state(br: &Br) -> Value {
         "private": act.is_some_and(|t| t.private),
         "downloadCount": br.downloads.len(),
         "downloads": dls,
+        "fxOverlay": true,
         "tabs": tabs,
     })
 }
@@ -1173,8 +1178,11 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
             let _ = p.send_event(Ev::Open { url });
             NewWindowResponse::Deny
         });
-        let p = proxy.clone();
-        wb = wb.with_download_started_handler(move |url, path| {
+        // Windows: our own handler on WebView2 (dl.rs) reports progress and resumes interrupted downloads
+        #[cfg(not(windows))]
+        {
+            let p = proxy.clone();
+            wb = wb.with_download_started_handler(move |url, path| {
             let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string());
             let dir = downloads_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -1186,6 +1194,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         wb = wb.with_download_completed_handler(move |url, path, ok| {
             let _ = p.send_event(Ev::DlDone { url, path, ok });
         });
+        }
         wb = wb.with_navigation_handler(move |url| {
             // links to other programs (mailto:, magnet: ...) go to the system
             let scheme = url.split(':').next().unwrap_or("").to_lowercase();
@@ -1222,6 +1231,9 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
     };
     #[cfg(not(target_os = "linux"))]
     let v = wb.build_as_child(win).expect("could not create a web view");
+    if !chrome {
+        dl::attach(&v, proxy);
+    }
     Rc::new(v)
 }
 
@@ -1442,7 +1454,7 @@ fn show_overlay(b: &B, mode: &str, data: Value, r: (f64, f64, f64, f64)) {
     let _ = ov.set_visible(true);
     raise(&ov);
     emit(&ov, "overlay:open", json!([mode, data]));
-    if mode != "suggest" {
+    if mode != "suggest" && mode != "fx" {
         ov.grab_focus();
     }
 }
@@ -2247,6 +2259,27 @@ pub fn invoke_pub(b: &B, ch: &str, a: &[Value]) -> Value {
 }
 
 fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
+    if ch == "fx:whoosh" {
+        // the download "whoosh" (as in the Linux build): a comet from the pointer into the downloads button,
+        // drawn in the transparent overlay over the whole window; skipped while the overlay shows something else
+        let (ex, ey) = (a.first().and_then(|v| v.as_f64()).unwrap_or(0.0), a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) + TAB_H);
+        if b.borrow().mode.is_some() || ex <= 0.0 {
+            return json!(false);
+        }
+        let (w, h) = size(b);
+        let (mut sx, mut sy) = more::pointer(b);
+        if sx < 0.0 || sy < 0.0 || sx > w || sy > h {
+            (sx, sy) = (w / 2.0, h / 2.0);
+        }
+        show_overlay(b, "fx", json!({"sx": sx, "sy": sy, "ex": ex, "ey": ey}), (0.0, 0.0, w, h));
+        return json!(true);
+    }
+    if ch == "fx:done" {
+        if b.borrow().mode.as_deref() == Some("fx") {
+            hide_overlay(b, false);
+        }
+        return json!(true);
+    }
     if ch == "menu:pick" {
         let id = arg_str(a, 0);
         hide_overlay(b, true);
@@ -2317,6 +2350,11 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             let act = arg_str(a, 1);
             let path = b.borrow().downloads.iter().find(|d| d["id"].as_u64() == Some(id)).and_then(|d| d["path"].as_str().map(|s| s.to_string()));
             match (act.as_str(), path) {
+                ("pause" | "resume" | "cancel", Some(p)) => {
+                    if !dl::action(&p, &act) && act == "cancel" {
+                        dl::progress(b, &p, 0, 0, "cancelled");
+                    }
+                }
                 ("open", Some(p)) => open_external(&p),
                 ("show", Some(p)) => {
                     #[cfg(windows)]
@@ -2483,6 +2521,7 @@ fn on_event(b: &B, ev: Ev) {
             }
             push(b);
         }
+        Ev::DlProgress { path, received, total, state } => dl::progress(b, &path, received, total, &state),
         Ev::Menu(id) => menu_cmd(b, &id),
         Ev::Remote(args) => {
             {

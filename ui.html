@@ -521,6 +521,12 @@
     if (!tr.width) return; // button not visible yet
     const targetX = tr.left + tr.width / 2;
     const targetY = tr.top + tr.height / 2;
+    if (lastState && lastState.fxOverlay) {
+      // Rust builds draw it over the whole window (from the pointer into this button), as the Linux build does
+      api.invoke('fx:whoosh', targetX, targetY);
+      setTimeout(() => { btn.classList.add('dl-pop'); btn.addEventListener('animationend', () => btn.classList.remove('dl-pop'), { once: true }); }, 620);
+      return;
+    }
     // a glowing streak sweeps across the whole window to the download button, which then pops and shows a label
     const trail = document.createElement('div');
     trail.className = 'dl-whoosh-trail';

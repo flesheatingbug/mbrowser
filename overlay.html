@@ -175,6 +175,7 @@
   </div>
 </div>
 <div id="mbmenu"></div>
+<canvas id="fxc" style="display:none;position:fixed;inset:0;pointer-events:none"></canvas>
 <script>
   const $ = (id) => document.getElementById(id);
   let mode = null, items = [], sel = 0, seq = 0, lastText = '';
@@ -196,6 +197,8 @@
     $('auth').style.display = m === 'auth' ? 'block' : 'none';
     $('mbmenu').style.display = m === 'menu' ? 'block' : 'none';
     document.querySelector('.card').style.display = m === 'menu' ? 'none' : '';
+    $('fxc').style.display = m === 'fx' ? 'block' : 'none';
+    if (m === 'fx') { document.querySelector('.card').style.display = 'none'; whoosh(data || {}); return; }
     if (m === 'menu') { openMenu(data || {}); return; }
     if (m === 'auth') {
       const d = data || {};
@@ -683,6 +686,31 @@
   });
   // a click on the empty (transparent) part of the overlay closes the menu
   document.addEventListener('mousedown', (e) => { if (mode === 'menu' && !e.target.closest('.mpanel')) api.closeOverlay(); });
+
+  // ---- download whoosh: ten fading dots along a curve that rises, then drops into the downloads button ----
+  function whoosh(d) {
+    const c = $('fxc'), dpr = window.devicePixelRatio || 1;
+    c.width = innerWidth * dpr; c.height = innerHeight * dpr;
+    const g = c.getContext('2d'); g.scale(dpr, dpr);
+    const col = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#7aa2f7';
+    const { sx, sy, ex, ey } = d, qx = (sx + ex) / 2, qy = Math.min(sy, ey) - 120;
+    const at = (t) => { const u = 1 - t; return [u * u * sx + 2 * u * t * qx + t * t * ex, u * u * sy + 2 * u * t * qy + t * t * ey]; };
+    const t0 = performance.now(), dur = 650;
+    const frame = (now) => {
+      if (mode !== 'fx') return;
+      const t = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - t, 3);
+      g.clearRect(0, 0, innerWidth, innerHeight);
+      g.fillStyle = col;
+      for (let k = 0; k < 10; k++) {
+        const [x, y] = at(Math.max(0, e - k * 0.035));
+        g.globalAlpha = (1 - k / 10) * (t > 0.85 ? (1 - t) / 0.15 : 1) * 0.9;
+        g.beginPath(); g.arc(x, y, 7 - k * 0.55, 0, Math.PI * 2); g.fill();
+      }
+      if (t < 1) requestAnimationFrame(frame);
+      else { g.clearRect(0, 0, innerWidth, innerHeight); api.invoke('fx:done'); }
+    };
+    requestAnimationFrame(frame);
+  }
 
   // palette closes when it loses focus; the find bar stays
   window.addEventListener('blur', () => { if (mode === 'palette' || mode === 'security' || mode === 'tablist' || mode === 'bookmark' || mode === 'menu') api.closeOverlay(); });
