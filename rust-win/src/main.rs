@@ -2711,6 +2711,11 @@ fn listen_instances(l: std::net::TcpListener, proxy: EventLoopProxy<Ev>) {
 }
 
 fn main() {
+    // a crash leaves its reason in mbrowser.log (More Tools > Open Log File); a GUI program has no console
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        dl::log(&format!("CRASH {info}\n{bt}"));
+    }));
     wizard::finish_reset();
     let root = find_root();
     let data = data_dir();
