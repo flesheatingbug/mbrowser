@@ -290,6 +290,32 @@ pub fn identity_for(b: &B, url: &str) -> Option<String> {
     ids(b).get(&h).and_then(|v| v.as_str()).map(String::from)
 }
 
+/// Settings > General > Identify as (`general.browserId`) for a page without its own choice. WebKit's own name
+/// gets refused by some sites (neowin's forum answered every post with 403; Firefox worked), and a Chrome name on
+/// WebKit is caught by Cloudflare's checks, so Automatic means Firefox here; "none" keeps WebKit's own.
+pub fn mode_identity(b: &B, _url: &str) -> Option<String> {
+    let mode = s_str(&b.borrow().settings, "general.browserId");
+    match mode.as_str() {
+        "none" => None,
+        "chrome" | "safari" | "firefox" => Some(mode),
+        _ => Some("firefox".into()),
+    }
+}
+
+/// A new view starts with the identity of Settings, so most pages never need the reload in `apply`.
+pub fn set_default(b: &B, v: &WebView) {
+    let Some(s) = WebViewExt::settings(v) else { return };
+    let now = s.user_agent().map(|x| x.to_string()).unwrap_or_default();
+    DEFAULT_UA.with(|d| {
+        if d.borrow().is_none() {
+            *d.borrow_mut() = Some(now.clone());
+        }
+    });
+    if let Some(id) = mode_identity(b, "") {
+        s.set_user_agent(Some(ua_of(&id)));
+    }
+}
+
 /// Give the view the identity its page's site wants. True when it changed (the page should load again).
 pub fn apply(b: &B, v: &WebView, url: &str) -> bool {
     if !is_web(url) {
@@ -302,7 +328,7 @@ pub fn apply(b: &B, v: &WebView, url: &str) -> bool {
             *d.borrow_mut() = Some(now.clone());
         }
     });
-    let want = match identity_for(b, url) {
+    let want = match identity_for(b, url).or_else(|| mode_identity(b, url)) {
         Some(id) => ua_of(&id).to_string(),
         None => DEFAULT_UA.with(|d| d.borrow().clone().unwrap_or_default()),
     };

@@ -1870,6 +1870,7 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
     view.set_hexpand(true);
     view.set_vexpand(true);
     ctxmenu::attach(b, &view, id);
+    ctxmenu::set_default(b, &view);
 
     {
         let b = b.clone();
