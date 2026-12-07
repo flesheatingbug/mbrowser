@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-07",
+    "items": [
+      "The downloads button opens a list of recent downloads (open, show in folder, cancel, remove) with \"See all downloads\" for the full page."
+    ]
+  },
+  {
     "date": "2026-12-06",
     "items": [
       "Saved passwords are offered and filled on sign-in forms built from web components (Reddit and others); the status bar is a little taller.",

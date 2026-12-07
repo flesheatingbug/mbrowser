@@ -25,6 +25,7 @@ mod favicons;
 mod wizard;
 mod addprofile;
 mod thumbs;
+mod dlpanel;
 mod homenet;
 
 use gtk::prelude::*;
@@ -760,6 +761,12 @@ const BASE_CSS: &str = r#"
 .mb-eng.mb-eng-pic { background: transparent; }
 .mb-eng.mb-eng-pic:hover { background: alpha(@mb_accent, 0.12); }
 .mb-siteinfo .heading { font-weight: bold; font-size: 1.05em; }
+.mb-dlpanel .heading { font-weight: bold; font-size: 1.1em; }
+.mb-dlrow { padding: 6px 8px; border-radius: 8px; }
+.mb-dlrow:hover { background: alpha(currentColor, 0.07); }
+.mb-dlfile { min-width: 26px; min-height: 30px; border: 1.5px solid alpha(currentColor, 0.5); border-radius: 4px; font-size: 7pt; font-weight: bold; opacity: 0.75; }
+.mb-dllink { padding: 0 2px; min-height: 0; color: @mb_accent; }
+.mb-dlpanel progressbar trough, .mb-dlpanel progressbar progress { min-height: 3px; }
 .mb-dlring, .mb-fx { color: @mb_accent; }
 .mb-urlprog { margin: 0 4px; color: alpha(@mb_accent, 0.25); }
 .mb-menu button { padding: 6px 14px; }
@@ -4165,7 +4172,7 @@ fn wire_ui(b: &B, wid: u32) {
         });
     }
     { let b = c(); ui.star.connect_clicked(move |_| open_bookmark_popup(&b)); }
-    { let b = c(); ui.dl.connect_clicked(move |_| open_page(&b, "my://downloads")); }
+    { let b = c(); ui.dl.connect_clicked(move |w| dlpanel::open(&b, w)); }
     { let b = c(); ui.profile.connect_clicked(move |btn| { set_cur(&b, wid); profile_menu(&b, btn); }); }
     { let b = c(); ui.reader.connect_clicked(move |_| extra::toggle_reader(&b)); }
     if let Some(k) = named_button(ui.urlbox.upcast_ref(), "url-key") {

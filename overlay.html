@@ -37,6 +37,26 @@
   .mrow.on, .mrow:hover { background:var(--active); }
   .mrow.dis { color:var(--muted); opacity:.55; background:none; }
   .msep { height:1px; background:var(--line); margin:5px 0; }
+  /* downloads dropdown under the toolbar button (Rust builds) */
+  #dlpanel { display:none; position:absolute; inset:0; border-radius:10px; background:var(--tab); color:var(--fg); border:1px solid var(--line); box-shadow:0 6px 22px rgba(0,0,0,.45); flex-direction:column; overflow:hidden; font:13px system-ui, "Segoe UI", sans-serif; }
+  #dlpanel .dh { display:flex; align-items:center; gap:4px; padding:10px 10px 8px 16px; }
+  #dlpanel .dh b { flex:1; font-size:15px; font-weight:600; }
+  #dlpanel .ib { width:30px; height:30px; border:0; border-radius:6px; background:none; color:var(--fg); cursor:pointer; display:grid; place-items:center; }
+  #dlpanel .ib:hover { background:var(--active); }
+  #dlpanel .dl { flex:1; overflow-y:auto; padding:0 6px; }
+  #dlpanel .dr { display:flex; gap:12px; align-items:center; padding:8px 10px; border-radius:8px; }
+  #dlpanel .dr:hover { background:var(--active); }
+  #dlpanel .dfi { width:26px; height:30px; flex:none; border-radius:4px; border:1.5px solid var(--muted); display:grid; place-items:center; font-size:8px; font-weight:700; color:var(--muted); text-transform:uppercase; overflow:hidden; }
+  #dlpanel .dm { flex:1; min-width:0; }
+  #dlpanel .dn { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #dlpanel .ds { font-size:12px; color:var(--muted); margin-top:3px; }
+  #dlpanel .ds a { color:var(--accent); cursor:pointer; text-decoration:none; } #dlpanel .ds a:hover { text-decoration:underline; }
+  #dlpanel .dbar { height:3px; border-radius:2px; background:var(--line); margin-top:5px; overflow:hidden; }
+  #dlpanel .dbar i { display:block; height:100%; background:var(--accent); }
+  #dlpanel .dx { opacity:0; } #dlpanel .dr:hover .dx { opacity:1; }
+  #dlpanel .df { border-top:1px solid var(--line); padding:10px 16px; color:var(--accent); cursor:pointer; }
+  #dlpanel .df:hover { background:var(--active); }
+  #dlpanel .dempty { padding:18px 16px; color:var(--muted); }
   html, body { margin:0; height:100%; background:transparent; color:var(--fg); font:14px system-ui, sans-serif; overflow:hidden; }
   .card { height:100%; background:var(--active); border:1px solid var(--line); border-radius:12px;
     box-shadow:0 8px 30px rgba(0,0,0,.45); display:flex; flex-direction:column; overflow:hidden; }
@@ -175,6 +195,7 @@
   </div>
 </div>
 <div id="mbmenu"></div>
+<div id="dlpanel"></div>
 <canvas id="fxc" style="display:none;position:fixed;inset:0;pointer-events:none"></canvas>
 <script>
   const $ = (id) => document.getElementById(id);
@@ -199,6 +220,8 @@
     document.querySelector('.card').style.display = m === 'menu' ? 'none' : '';
     $('fxc').style.display = m === 'fx' ? 'block' : 'none';
     if (m === 'fx') { document.querySelector('.card').style.display = 'none'; whoosh(data || {}); return; }
+    $('dlpanel').style.display = m === 'dlpanel' ? 'flex' : 'none';
+    if (m === 'dlpanel') { document.querySelector('.card').style.display = 'none'; dlPanel.maxH = (data || {}).maxH; dlPanel(); return; }
     if (m === 'menu') { openMenu(data || {}); return; }
     if (m === 'auth') {
       const d = data || {};
@@ -712,8 +735,56 @@
     requestAnimationFrame(frame);
   }
 
+  // ---- downloads dropdown ----
+  const ICO = {
+    folder: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    close: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    show: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5 12 16l2.5-2.5"/></svg>',
+  };
+  const fmtB = (n) => !n ? '0 B' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB';
+  async function dlPanel() {
+    const d = await api.invoke('dlpanel:list');
+    if (mode !== 'dlpanel') return;
+    const P = $('dlpanel'); P.innerHTML = '';
+    const mk = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+    const hd = mk('div', 'dh'); hd.append(mk('b', null, 'Downloads'));
+    const fb = mk('button', 'ib', ICO.folder); fb.title = 'Open downloads folder'; fb.onclick = () => api.invoke('dlpanel:folder');
+    const cb = mk('button', 'ib', ICO.close); cb.title = 'Close'; cb.onclick = () => api.closeOverlay();
+    hd.append(fb, cb); P.append(hd);
+    const L = mk('div', 'dl'); P.append(L);
+    const items = (d && d.items) || [];
+    if (!items.length) L.append(mk('div', 'dempty', 'No downloads yet'));
+    for (const it of items) {
+      const r = mk('div', 'dr');
+      const ext = ((it.name || '').split('.').pop() || '').slice(0, 4);
+      r.append(mk('div', 'dfi', ext.length < (it.name || '').length ? ext.replace(/[<>&]/g, '') : ''));
+      const m = mk('div', 'dm'); const n = mk('div', 'dn'); n.textContent = it.name || 'download'; n.title = it.path || ''; m.append(n);
+      const s = mk('div', 'ds');
+      const act = (a) => api.invoke('downloads:action', it.id, a).then(() => setTimeout(dlPanel, 150));
+      if (it.state === 'completed') { const a = mk('a', null, 'Open file'); a.onclick = () => { act('open'); api.closeOverlay(); }; s.append(a); r.ondblclick = () => { act('open'); api.closeOverlay(); }; }
+      else if (it.state === 'progressing' || it.state === 'paused') {
+        s.textContent = fmtB(it.received) + (it.total ? ' of ' + fmtB(it.total) : '') + (it.state === 'paused' ? ' · paused ' : ' · ');
+        const pz = mk('a', null, it.state === 'paused' ? 'Resume' : 'Pause'); pz.onclick = () => act(it.state === 'paused' ? 'resume' : 'pause');
+        const cx = mk('a', null, 'Cancel'); cx.onclick = () => act('cancel');
+        s.append(pz, document.createTextNode(' · '), cx);
+      } else s.textContent = it.error || (it.state === 'cancelled' ? 'Cancelled' : it.state || '');
+      m.append(s);
+      if ((it.state === 'progressing' || it.state === 'paused') && it.total) { const bar = mk('div', 'dbar'); const i = mk('i'); i.style.width = Math.min(100, it.received / it.total * 100).toFixed(1) + '%'; bar.append(i); m.append(bar); }
+      r.append(m);
+      if (it.state === 'completed') { const sh = mk('button', 'ib dx', ICO.show); sh.title = 'Show in folder'; sh.onclick = () => { act('show'); api.closeOverlay(); }; r.append(sh); }
+      const rm = mk('button', 'ib dx', ICO.close); rm.title = 'Remove from list'; rm.onclick = () => act('remove'); r.append(rm);
+      r.oncontextmenu = (e) => { e.preventDefault(); };
+      L.append(r);
+    }
+    const f = mk('div', 'df', 'See all downloads'); f.onclick = () => api.invoke('dlpanel:all'); P.append(f);
+    const want = hd.offsetHeight + Array.from(L.children).reduce((a, c) => a + c.offsetHeight, 0) + 8 + f.offsetHeight + 4;
+    if (Math.abs(want - innerHeight) > 2) api.overlayResize(Math.min(want, (dlPanel.maxH || 600)), 380);
+  }
+  api.onState(() => { if (mode === 'dlpanel') { clearTimeout(dlPanel.t); dlPanel.t = setTimeout(dlPanel, 120); } });
+  document.addEventListener('keydown', (e) => { if (mode === 'dlpanel' && e.key === 'Escape') api.closeOverlay(); });
+
   // palette closes when it loses focus; the find bar stays
-  window.addEventListener('blur', () => { if (mode === 'palette' || mode === 'security' || mode === 'tablist' || mode === 'bookmark' || mode === 'menu') api.closeOverlay(); });
+  window.addEventListener('blur', () => { if (mode === 'palette' || mode === 'security' || mode === 'tablist' || mode === 'bookmark' || mode === 'menu' || mode === 'dlpanel') api.closeOverlay(); });
 </script>
 </body>
 </html>

@@ -938,6 +938,7 @@ fn build_state(br: &Br) -> Value {
         "downloads": dls,
         "fxOverlay": true,
         "pointerTabDrag": true,
+        "dlPanel": true,
         "tabs": tabs,
     })
 }
@@ -1528,7 +1529,7 @@ pub fn hide_overlay(b: &B, refocus: bool) {
         return;
     }
     let _ = ov.set_visible(false);
-    if mode.as_deref() == Some("menu") {
+    if matches!(mode.as_deref(), Some("menu") | Some("dlpanel")) {
         more::menu_closed();
     }
     if mode.as_deref() == Some("find") {
@@ -2207,6 +2208,9 @@ fn send(b: &B, ch: &str, a: &[Value]) {
             if h > 0.0 && mode.as_deref() == Some("bookmark") {
                 set_overlay_size(b, 320.0, h.clamp(150.0, 520.0));
             }
+            if h > 0.0 && mode.as_deref() == Some("dlpanel") {
+                set_overlay_size(b, 380.0, h.max(120.0));
+            }
             if h > 0.0 && mode.as_deref() == Some("menu") {
                 let w = a.get(1).and_then(|v| v.as_f64()).unwrap_or(300.0);
                 set_overlay_size(b, w.clamp(120.0, 900.0), h);
@@ -2308,6 +2312,35 @@ pub fn invoke_pub(b: &B, ch: &str, a: &[Value]) -> Value {
 }
 
 fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
+    if ch == "dlpanel:open" {
+        // the downloads button: a list of recent downloads under it (as in Edge), "See all" opens the page
+        if b.borrow().mode.as_deref() == Some("dlpanel") || more::menu_just_closed() {
+            hide_overlay(b, true);
+            return json!(false);
+        }
+        let right = a.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let bottom = a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) + TAB_H;
+        let (w, h) = size(b);
+        let pw = 380.0;
+        let x = (right - pw + 8.0).clamp(4.0, (w - pw - 4.0).max(4.0));
+        let n = b.borrow().downloads.len().clamp(1, 7) as f64;
+        show_overlay(b, "dlpanel", json!({"maxH": h - bottom - 12.0}), (x, bottom + 2.0, pw, (n * 62.0 + 110.0).min(h - bottom - 12.0)));
+        return json!(true);
+    }
+    if ch == "dlpanel:list" {
+        let br = b.borrow();
+        return json!({"items": br.downloads.iter().rev().take(30).cloned().collect::<Vec<_>>(), "dir": downloads_dir()});
+    }
+    if ch == "dlpanel:all" {
+        hide_overlay(b, false);
+        new_tab(b, Some("my://downloads"), false, false);
+        return json!(true);
+    }
+    if ch == "dlpanel:folder" {
+        hide_overlay(b, false);
+        open_external(&downloads_dir());
+        return json!(true);
+    }
     if ch == "fx:whoosh" {
         // the download "whoosh" (as in the Linux build): a comet from the pointer into the downloads button,
         // drawn in the transparent overlay over the whole window; skipped while the overlay shows something else

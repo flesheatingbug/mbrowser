@@ -614,7 +614,10 @@
   }
 
   let _prevDlActive = false;
-  $('dlbtn').onclick = () => api.openDownloads();
+  $('dlbtn').onclick = () => {
+    if (lastState && lastState.dlPanel) { const r = $('dlbtn').getBoundingClientRect(); api.invoke('dlpanel:open', r.right, r.bottom); }
+    else api.openDownloads();
+  };
   $('dlbtn').oncontextmenu = (e) => {
     e.preventDefault();
     const dls = lastState && lastState.downloads || [];
