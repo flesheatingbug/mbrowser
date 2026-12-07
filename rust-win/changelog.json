@@ -2,6 +2,7 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Updating works: the update pill, Settings > About > Update now and Main menu > Check for updates now download and install the new build.",
       "The main menu and the other menus (tabs, profile, speed dial) are drawn in the browser's theme, with shortcuts and side menus, like the Electron ones.",
       "Settings > Appearance > Program icon now changes the window and taskbar icon.",
       "Closing the last tab opens the speed dial (Settings > Tabs to close the window instead).",

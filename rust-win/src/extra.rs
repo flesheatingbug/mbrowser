@@ -452,7 +452,7 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             crate::quit();
             json!(true)
         }
-        "app:check-updates" | "app:install-update" | "app:auto-install" => json!({"ok": true}),
+        "app:check-updates" => json!({"ok": true}),
         "app:update-info" => json!({"upToDate": true, "build": 0}),
         "lock:info" | "lock:has" => json!({"locked": false, "has": false}),
         "lock:set" | "lock:unlock" => json!({"error": "The lock screen is not part of the Rust build yet."}),

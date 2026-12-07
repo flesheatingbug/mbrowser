@@ -464,7 +464,7 @@ pub fn main_cmd(b: &B, id: &str) -> bool {
         "source" => key(b, "c:u"),
         "updates" => {
             flash_status(b, "Checking for updates…");
-            update::check(b);
+            update::check_and_install(b);
         }
         _ => {}
     }

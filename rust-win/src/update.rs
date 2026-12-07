@@ -69,6 +69,24 @@ pub fn check(b: &B) {
     });
 }
 
+/// Main menu > Check for updates: install a newer build straight away, else say there is none.
+pub fn check_and_install(b: &B) {
+    let b2 = b.clone();
+    vault::fetch_then(b, || latest().map(|n| json!(n)), move |r| match r {
+        Ok(n) => {
+            let n = n.as_u64().unwrap_or(0) as u32;
+            if n > build() {
+                b2.borrow_mut().x.upd.available = n;
+                flash_status(&b2, &format!("Installing build {n}…"));
+                install(&b2);
+            } else {
+                flash_status(&b2, &format!("mbrowser is up to date (build {}).", build()));
+            }
+        }
+        Err(e) => flash_status(&b2, &format!("Could not check for updates: {e}")),
+    });
+}
+
 /// Settings > About: "Check for updates".
 pub fn update_info(b: &B, src: &str, id: u64) {
     sync::job(b, src.to_string(), id, || match latest() {
