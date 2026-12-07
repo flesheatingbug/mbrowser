@@ -168,7 +168,8 @@ pub fn install(b: &B) {
             match r {
                 Ok(exe) => {
                     save_all(&b2.borrow());
-                    match std::process::Command::new(exe.as_str().unwrap_or("")).arg("--restore").spawn() {
+                    release_instance();
+                    match std::process::Command::new(exe.as_str().unwrap_or("")).args([format!("--profile={}", extra::profile_id()), "--restore".to_string()]).spawn() {
                         Ok(_) => quit(),
                         Err(e) => flash_status(&b2, &format!("Update installed; restart mbrowser to use it ({e}).")),
                     }

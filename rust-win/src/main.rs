@@ -12,8 +12,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod data;
+mod addprofile;
 mod extra;
 mod homenet;
+mod lock;
 mod pw;
 mod sync;
 mod update;
@@ -246,6 +248,10 @@ pub struct Br {
     save_pending: bool,
     dl_next: u64,
     menu: Option<muda::Menu>,
+    /// the lock screen (lock.html over the whole window), made on first use
+    lock_v: Option<WebView>,
+    /// our own title bar (no Windows frame); appearance.nativeTitleBar turns the frame back on
+    frameless: bool,
     x: Ext,
 }
 
@@ -263,6 +269,8 @@ pub enum Ev {
     DlStart { url: String, path: PathBuf },
     DlDone { url: String, path: Option<PathBuf>, ok: bool },
     Menu(String),
+    /// another start of this profile handed over its command line
+    Remote(Vec<String>),
 }
 
 pub fn now_ms() -> u64 {
@@ -297,7 +305,7 @@ fn find_root() -> PathBuf {
 }
 
 /// Windows' canonicalize gives \\?\C:\...; keep plain paths
-fn strip_verbatim(p: PathBuf) -> PathBuf {
+pub fn strip_verbatim(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy().to_string();
     match s.strip_prefix(r"\\?\") {
         Some(r) => PathBuf::from(r),
@@ -520,8 +528,9 @@ fn shim(src: &str, preload: &str, chrome: bool) -> String {
 var __mbMy=location.href.indexOf({prefix:?})===0,__mbWeb=/^https?:$/.test(location.protocol)&&!__mbMy;
 if(!({gate}))return;
 if(window.__mbshim)return;window.__mbshim=1;
-var SRC={src:?},L={{}},P={{}},n=0;
-function post(o){{try{{window.ipc.postMessage(JSON.stringify(o))}}catch(e){{}}}}
+var SRC={src:?},L={{}},P={{}},sub=window!==window.top,n=sub?Math.floor(Math.random()*1e9):0;
+function post(o){{window.__mbpost(o)}}
+function fwd(o){{document.querySelectorAll('iframe').forEach(function(f){{var u=f.src||'';if(u.indexOf({prefix:?})!==0)return;try{{f.contentWindow.postMessage(o,{win}?new URL(u).origin:'*')}}catch(e){{}}}})}}
 var ipcRenderer={{
  send:function(ch){{post({{k:'s',ch:ch,a:Array.prototype.slice.call(arguments,1),src:SRC}})}},
  sendSync:function(){{return null}},
@@ -531,26 +540,51 @@ var ipcRenderer={{
 }};
 var webFrame={{insertCSS:function(){{}},executeJavaScript:function(){{}},setZoomFactor:function(){{}}}};
 var process={{argv:[],platform:{platform:?},versions:{{chrome:'130.0.0.0'}},getSystemVersion:function(){{return '10.0.0'}}}};
-window.__emit=function(ch,args){{(L[ch]||[]).forEach(function(f){{try{{f.apply(null,[{{}}].concat(args))}}catch(e){{console.error(e)}}}})}};
-window.__res=function(i,v){{var r=P[i];delete P[i];if(r)r(v)}};
+function emit(ch,args){{(L[ch]||[]).forEach(function(f){{try{{f.apply(null,[{{}}].concat(args))}}catch(e){{console.error(e)}}}});fwd({{__mbemit:ch,args:args}})}}
+function res(i,v){{var r=P[i];if(r){{delete P[i];r(v)}}else fwd({{__mbres:i,v:v}})}}
+// my:// pages in an iframe (Settings > Profiles, Passwords, Import): WebView2 gives frames no ipc, so their
+// calls go up through the top page (__mbpost) and the answers come back down here
+if(sub)window.addEventListener('message',function(e){{if(e.source!==window.parent||!e.data)return;var d=e.data;if('__mbres' in d)res(d.__mbres,d.v);else if('__mbemit' in d)emit(d.__mbemit,d.args)}});
+else{{window.__emit=emit;window.__res=res}}
+{drag}
 function require(){{return {{contextBridge:{{exposeInMainWorld:function(k,o){{window[k]=o}}}},ipcRenderer:ipcRenderer,webFrame:webFrame}}}}
 (function(){{
 {pre}
 }})();
 }})();"#,
         prefix = engine_prefix(),
+        drag = if chrome { DRAG_JS } else { "" },
+        win = cfg!(windows),
         platform = if cfg!(windows) { "win32" } else { "linux" },
     )
 }
 
+/// Our own title bar: a press on a drag area of ui.html (`-webkit-app-region: drag`, or the empty tab strip
+/// where the engine does not know that property) moves the window; a double click maximises (ui.html).
+const DRAG_JS: &str = r#"document.addEventListener('mousedown',function(e){
+if(e.button!==0||e.detail>1||!document.body.classList.contains('frameless'))return;
+for(var el=e.target;el&&el.nodeType===1;el=el.parentElement){
+ var r='';try{var cs=getComputedStyle(el);r=cs.getPropertyValue('-webkit-app-region')||cs.getPropertyValue('app-region')||''}catch(x){}
+ if(r==='no-drag'||el.matches('button,input,a,select,textarea,.tab,#urlwrap'))return;
+ if(r==='drag'||el.id==='tabs'||el.id==='winbar'){window.__mbpost({k:'s',ch:'win:drag',a:[],src:'chrome'});return}
+}},true);"#;
+
 /// Keyboard shortcuts (the web view has the keyboard, not the window) and the link under the pointer.
-fn keys_script() -> &'static str {
+/// `__mbpost` sends to the program: from a sub-frame through its parent (same origin only), as WebView2
+/// gives frames no ipc.
+fn keys_script() -> String {
     r#"(function(){
 if(window.__mbkeys)return;window.__mbkeys=1;
-function post(o){try{window.ipc.postMessage(JSON.stringify(o))}catch(e){}}
+var sub=window!==window.top,PRE=%PRE%,my=location.href.indexOf(PRE)===0;
+function myOrigin(o){return o.indexOf(PRE)===0||(%NULLOK%&&o==='null')}
+// a my:// page in a frame talks to the program through its my:// parent (other hosts, so any my:// origin);
+// a web page's frame only through a parent of its own origin
+Object.defineProperty(window,'__mbpost',{value:function(o){try{if(sub)window.parent.postMessage({__mbreq:o},my?'*':location.origin);else window.ipc.postMessage(JSON.stringify(o))}catch(e){}}});
+window.addEventListener('message',function(e){if(!e.data||!e.data.__mbreq)return;if(!(e.origin===location.origin||(my&&myOrigin(e.origin))))return;for(var k=0;k<window.frames.length;k++){if(window.frames[k]===e.source){window.__mbpost(e.data.__mbreq);return}}});
+function post(o){window.__mbpost(o)}
 window.addEventListener('error',function(e){post({k:'err',m:String(e.message)+' @'+e.filename+':'+e.lineno})});
 window.addEventListener('unhandledrejection',function(e){post({k:'err',m:'rejection '+String(e.reason&&(e.reason.stack||e.reason))})});
-var OURS=/^(c:[tnwlrfdhjkpo0=+\-]|cs:[tnpbdeoja]|c:Tab|cs:Tab|c:PageUp|c:PageDown|a:ArrowLeft|a:ArrowRight|a:Home|F5|F6|F11|F12|Escape|c:F5)$/;
+var OURS=/^(c:[tnwlrfdhjkpo0=+\-]|cs:[tnpbdeojal]|c:Tab|cs:Tab|c:PageUp|c:PageDown|a:ArrowLeft|a:ArrowRight|a:Home|F5|F6|F11|F12|Escape|c:F5)$/;
 window.addEventListener('keydown',function(e){
  var k=e.key.length===1?e.key.toLowerCase():e.key;
  var p=(e.ctrlKey||e.metaKey?'c':'')+(e.shiftKey&&(e.ctrlKey||e.metaKey)?'s':'')+(e.altKey?'a':'');
@@ -562,6 +596,9 @@ window.addEventListener('keydown',function(e){
 var last='';
 document.addEventListener('mouseover',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');var u=a?a.href:'';if(u!==last){last=u;post({k:'hover',u:u})}},true);
 })();"#
+        .replace("%PRE%", &json!(engine_prefix()).to_string())
+        // WebKitGTK gives custom-scheme pages an opaque origin
+        .replace("%NULLOK%", if cfg!(windows) { "false" } else { "true" })
 }
 
 /// my:// links inside the served pages, as the engine knows them
@@ -617,7 +654,7 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
     match host {
         "chrome" => {
             let f = path.trim_start_matches('/');
-            if matches!(f, "ui.html" | "overlay.html" | "resizer.html" | "gate.html") {
+            if matches!(f, "ui.html" | "overlay.html" | "resizer.html" | "gate.html" | "lock.html") {
                 if let Some(d) = read(root.join(f)) {
                     return text(d, "text/html; charset=utf-8");
                 }
@@ -779,6 +816,15 @@ pub fn apply_profile_meta(b: &B, applied: bool) {
     }
 }
 
+/// The profile button: this profile's name, colour and picture, and how many there are.
+fn profile_state() -> Value {
+    let id = extra::profile_id();
+    let reg = extra::load_profiles();
+    let list = reg["profiles"].as_array().cloned().unwrap_or_default();
+    let p = lock::public(&list.iter().find(|p| p["id"].as_str() == Some(id.as_str())).cloned().unwrap_or(json!({"id": id})));
+    json!({"id": id, "name": p["name"], "color": p["color"], "avatar": p["avatar"], "count": list.len()})
+}
+
 fn build_state(br: &Br) -> Value {
     let act = br.tabs.iter().find(|t| t.id == br.active);
     let url = act.map(|t| t.url.clone()).unwrap_or_default();
@@ -824,9 +870,9 @@ fn build_state(br: &Br) -> Value {
         "bookmarked": bookmarked,
         "tabBar": s_str(&br.settings, "appearance.tabBar"),
         "security": security,
-        "frameless": false,
+        "frameless": br.frameless,
         "logins": logins_state(br, act),
-        "profile": {"id": extra::profile_id(), "name": "Default", "color": "#5b8cff", "count": 1},
+        "profile": profile_state(),
         "maximized": br.win.is_maximized(),
         "zoom": act.map_or(100, |t| (t.zoom * 100.0).round() as i64),
         "statusText": br.x.status_text,
@@ -897,6 +943,11 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(w.max(1.0), h.max(1.0)).into() }
 }
 
+pub fn full_rect(b: &B) -> Rect {
+    let (w, h) = size(b);
+    rect(0.0, 0.0, w, h)
+}
+
 fn page_rect(b: &B) -> Rect {
     let (w, h) = size(b);
     rect(0.0, TAB_H + TOOL_H, w, h - TAB_H - TOOL_H - STATUS_H)
@@ -911,6 +962,9 @@ fn layout(b: &B) {
     let pr = rect(0.0, TAB_H + TOOL_H, w, h - TAB_H - TOOL_H - STATUS_H);
     for t in &br.tabs {
         let _ = t.view.set_bounds(pr);
+    }
+    if let Some(v) = &br.lock_v {
+        let _ = v.set_bounds(rect(0.0, 0.0, w, h));
     }
 }
 
@@ -987,10 +1041,23 @@ fn make_view(b: &B, src: &str, url: &str, private: bool, chrome: bool, bounds: R
     make_view_raw(ctx, win, &proxy, &root, filter, src, url, private, chrome, bounds, visible)
 }
 
+/// Every view must start the browser with the same options (WebView2 shares one browser per data folder):
+/// the PAC script for home network mode.
+#[cfg(windows)]
+fn browser_args() -> String {
+    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required");
+    if let Some(pac) = homenet::pac_script() {
+        use base64::Engine as _;
+        args.push_str(" --proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,");
+        args.push_str(&base64::engine::general_purpose::STANDARD.encode(pac));
+    }
+    args
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>, root: &std::path::Path, filter: Option<String>, src: &str, url: &str, private: bool, chrome: bool, bounds: Rect, visible: bool) -> WebView {
     let pre = std::fs::read_to_string(root.join(if chrome { "preload.js" } else { "page-preload.js" })).unwrap_or_default();
-    let mut script = String::from(keys_script());
+    let mut script = keys_script();
     script.push('\n');
     script.push_str(&shim(src, &pre, chrome));
     if let Some(f) = filter {
@@ -1005,7 +1072,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         .with_url(to_engine(url))
         .with_bounds(bounds)
         .with_visible(visible)
-        .with_initialization_script(script)
+        .with_initialization_script_for_main_only(script, false)
         .with_devtools(true)
         .with_clipboard(true)
         .with_incognito(private)
@@ -1013,14 +1080,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
-        // every view must start the browser with the same options: the PAC script for home network mode
-        let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required");
-        if let Some(pac) = homenet::pac_script() {
-            use base64::Engine as _;
-            args.push_str(" --proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,");
-            args.push_str(&base64::engine::general_purpose::STANDARD.encode(pac));
-        }
-        wb = wb.with_additional_browser_args(args);
+        wb = wb.with_additional_browser_args(browser_args());
         wb = wb.with_browser_accelerator_keys(false);
         if chrome {
             wb = wb.with_default_context_menus(false);
@@ -1155,6 +1215,7 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
         switch_tab(b, id);
     }
     raise_overlay(b);
+    lock::keep_on_top(b);
     push(b);
     view
 }
@@ -1184,7 +1245,9 @@ pub fn switch_tab(b: &B, id: u32) {
     b.borrow_mut().active = id;
     hide_overlay(b, false);
     if let Some(n) = new {
-        n.grab_focus();
+        if !lock::is_locked() {
+            n.grab_focus();
+        }
     }
     push(b);
 }
@@ -1508,9 +1571,53 @@ fn main_menu(b: &B) {
         ("Developer tools", s("devtools")),
         ("", s("-")),
         ("Settings", s("open:my://settings")),
+        ("Profiles", s("open:my://settings#profiles")),
+        ("Lock profile\tCtrl+Shift+L", s("lock")),
         ("About mbrowser", s("open:my://settings#about")),
         ("Quit", s("quit")),
     ]);
+}
+
+/// The profile button: sync status, every profile (click opens it), manage, sync settings, quit.
+fn profile_menu(b: &B) {
+    let (signed, status) = {
+        let br = b.borrow();
+        let st = &br.settings;
+        (!s_str(st, "sync.token").is_empty() && !s_str(st, "sync.server").is_empty(), br.x.sync_status.clone())
+    };
+    let ok = signed && status.starts_with("Last synced");
+    let sync_label = if !signed {
+        "\u{26aa}  Sync not signed in".to_string()
+    } else if ok {
+        format!("\u{1f7e2}  {status}")
+    } else {
+        format!("\u{1f534}  Sync: {}", if status.is_empty() { "waiting" } else { &status })
+    };
+    let me = extra::profile_id();
+    let reg = extra::load_profiles();
+    let list: Vec<Value> = reg["profiles"].as_array().map(|a| a.iter().map(lock::public).collect()).unwrap_or_default();
+    let labels: Vec<(String, String)> = list
+        .iter()
+        .map(|p| {
+            let id = p["id"].as_str().unwrap_or("default");
+            let mark = if id == me { "\u{25cf}  " } else { "      " };
+            let pw = if p["locked"].as_bool().unwrap_or(false) { "   (password)" } else { "" };
+            (format!("{mark}{}{pw}", p["name"].as_str().unwrap_or("Profile")), if id == me { "-none".to_string() } else { format!("profile:{id}") })
+        })
+        .collect();
+    let mut items: Vec<(&str, String)> = vec![(sync_label.as_str(), if signed { "sync:now".to_string() } else { "wizard".to_string() }), ("", "-".into())];
+    for (l, id) in &labels {
+        items.push((l.as_str(), id.clone()));
+    }
+    items.extend([
+        ("", "-".to_string()),
+        ("Add a profile…", "open:my://addprofile".to_string()),
+        ("Manage profiles…", "open:my://settings#profiles".to_string()),
+        ("Settings \u{2192} Sync", "open:my://settings#sync".to_string()),
+        ("", "-".to_string()),
+        ("Quit this profile", "quit".to_string()),
+    ]);
+    popup(b, &items);
 }
 
 fn tab_menu(b: &B, id: u32) {
@@ -1599,7 +1706,16 @@ fn menu_cmd(b: &B, id: &str) {
             save_all(&b.borrow());
             quit();
         }
-        _ => {}
+        "lock" => lock::lock_now(b),
+        "sync:now" => sync::start(b, None),
+        "wizard" => {
+            new_tab(b, Some("my://welcome"), false, false);
+        }
+        _ => {
+            if let Some(p) = id.strip_prefix("profile:") {
+                let _ = extra::invoke(b, "profiles:open", &[json!(p)]);
+            }
+        }
     }
 }
 
@@ -1620,7 +1736,11 @@ fn mute_tab(b: &B, id: u32) {
 // ---------------------------------------------------------------- keyboard
 
 fn key(b: &B, k: &str) {
+    if lock::is_locked() {
+        return;
+    }
     match k {
+        "cs:l" => lock::lock_now(b),
         "Escape" => {
             if b.borrow().mode.is_some() {
                 hide_overlay(b, true);
@@ -1702,6 +1822,7 @@ pub fn view_for(b: &B, src: &str) -> Option<WebView> {
         "toolbar" => Some(br.tool_v.clone()),
         "status" => Some(br.status_v.clone()),
         "overlay" => Some(br.overlay_v.clone()),
+        "lock" => br.lock_v.clone(),
         s => s.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok()).and_then(|id| br.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone())),
     }
 }
@@ -1746,7 +1867,12 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
     let args: Vec<Value> = m["a"].as_array().cloned().unwrap_or_default();
     if m["k"] == "i" {
         let id = m["id"].as_u64().unwrap_or(0);
-        if sync::async_invoke(b, &ch, &args, src, id) || vault::async_invoke(b, &ch, &args, src, id) || homenet::async_invoke(b, &ch, &args, src, id) {
+        if sync::async_invoke(b, &ch, &args, src, id)
+            || vault::async_invoke(b, &ch, &args, src, id)
+            || homenet::async_invoke(b, &ch, &args, src, id)
+            || addprofile::async_invoke(b, &ch, &args, src, id)
+            || lock::async_invoke(b, &ch, &args, src, id)
+        {
             return;
         }
         if ch == "app:update-info" {
@@ -1985,6 +2111,11 @@ window.find(q,false,{back},true,false,false,false);window.ipc.postMessage(JSON.s
             }
         }
         "win:min" => b.borrow().win.set_minimized(true),
+        "win:drag" => {
+            let _ = b.borrow().win.drag_window();
+        }
+        "lock:now" => lock::lock_now(b),
+        "profile:menu" => profile_menu(b),
         "win:max" => {
             let m = b.borrow().win.is_maximized();
             b.borrow().win.set_maximized(!m);
@@ -2046,6 +2177,12 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
         return v;
     }
     if let Some(v) = homenet::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = lock::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = addprofile::invoke(b, ch, a) {
         return v;
     }
     if let Some(v) = extra::invoke(b, ch, a) {
@@ -2154,6 +2291,12 @@ fn on_event(b: &B, ev: Ev) {
                 eprintln!("load {src} {started} {url}");
             }
             let url = from_engine(&url);
+            if src == "lock" {
+                if !started {
+                    lock::lock_loaded(b);
+                }
+                return;
+            }
             let Some(id) = src.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok()) else {
                 // a chrome page finished loading: give it the state
                 if !started && debug() {
@@ -2227,6 +2370,19 @@ fn on_event(b: &B, ev: Ev) {
             push(b);
         }
         Ev::Menu(id) => menu_cmd(b, &id),
+        Ev::Remote(args) => {
+            {
+                let br = b.borrow();
+                br.win.set_minimized(false);
+                br.win.set_visible(true);
+                br.win.set_focus();
+            }
+            let urls: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+            for u in urls {
+                let n = normalize(&b.borrow().settings, &u);
+                new_tab(b, Some(&n), false, false);
+            }
+        }
     }
 }
 
@@ -2244,9 +2400,69 @@ impl<A, B2, C> Unzip3<A, B2, C> for Option<(A, B2, C)> {
 
 // ---------------------------------------------------------------- start up
 
+/// One copy per profile (two would fight over the web data folder): a later start hands its command line to
+/// the running copy through a local socket named in `instance.lock` (port and a random key) and ends.
+fn single_instance(data: &std::path::Path) -> Option<std::net::TcpListener> {
+    use std::io::{Read, Write};
+    let f = data.join("instance.lock");
+    if let Some((port, key)) = std::fs::read_to_string(&f).ok().and_then(|t| {
+        let mut it = t.split_whitespace();
+        Some((it.next()?.parse::<u16>().ok()?, it.next()?.to_string()))
+    }) {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let _ = c.write_all(format!("{key}\n{}", args.join("\n")).as_bytes());
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let mut ok = String::new();
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = c.read_to_string(&mut ok);
+            if ok.starts_with("ok") {
+                std::process::exit(0);
+            }
+        }
+    }
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let key: String = vault::rand_bytes(16).iter().map(|x| format!("{x:02x}")).collect();
+    homenet::write_private(&f, &format!("{} {key}", l.local_addr().ok()?.port()));
+    let l2 = l.try_clone().ok()?;
+    INSTANCE_KEY.with(|k| *k.borrow_mut() = key);
+    Some(l2)
+}
+
+/// This copy is about to end and start again: the next one must not hand over to it.
+pub fn release_instance() {
+    let _ = std::fs::remove_file(data_dir().join("instance.lock"));
+}
+
+thread_local! {
+    static INSTANCE_KEY: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn listen_instances(l: std::net::TcpListener, proxy: EventLoopProxy<Ev>) {
+    use std::io::{Read, Write};
+    let key = INSTANCE_KEY.with(|k| k.borrow().clone());
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let mut c = c;
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut t = String::new();
+            let _ = (&c).take(64 * 1024).read_to_string(&mut t);
+            let mut lines = t.split('\n');
+            if lines.next() != Some(key.as_str()) {
+                continue;
+            }
+            let args: Vec<String> = lines.filter(|x| !x.is_empty()).map(String::from).collect();
+            let _ = proxy.send_event(Ev::Remote(args));
+            let _ = c.write_all(b"ok");
+        }
+    });
+}
+
 fn main() {
     let root = find_root();
     let data = data_dir();
+    let instance = single_instance(&data);
     homenet::early_start(&data);
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -2257,11 +2473,33 @@ fn main() {
         })));
     }
 
-    let mut wb = WindowBuilder::new().with_title("mbrowser").with_inner_size(LogicalSize::new(1280.0, 820.0)).with_min_inner_size(LogicalSize::new(480.0, 360.0));
+    let mut event_loop = event_loop;
+    let web_dir = data.join("web");
+    let _ = std::fs::create_dir_all(&web_dir);
+    let mut ctx = WebContext::new(Some(web_dir.clone()));
+    // this profile's password, or "which profile?", before anything else opens
+    if let Some(mode) = lock::gate_mode() {
+        if !run_gate(&mut event_loop, &mut ctx, &root, mode, &proxy) {
+            return;
+        }
+    }
+    let frameless = {
+        let s = read_json(&data.join("settings.json")).unwrap_or(json!({}));
+        !s["appearance"]["nativeTitleBar"].as_bool().unwrap_or(false) && !std::env::args().any(|a| a == "--native-titlebar")
+    };
+    let prof = extra::profile_info(&extra::profile_id());
+    let title = if extra::profile_id() == "default" { "mbrowser".to_string() } else { format!("mbrowser - {}", prof["name"].as_str().unwrap_or("")) };
+    let mut wb = WindowBuilder::new().with_title(title).with_decorations(!frameless).with_inner_size(LogicalSize::new(1280.0, 820.0)).with_min_inner_size(LogicalSize::new(480.0, 360.0));
     if let Ok(img) = std::fs::read(root.join("assets/icons/blue-64.png")).or_else(|_| std::fs::read(root.join("assets/icon.png"))) {
         if let Some(icon) = png_icon(&img) {
             wb = wb.with_window_icon(Some(icon));
         }
+    }
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        // the invisible frame around an undecorated window keeps edge resizing and the shadow
+        wb = wb.with_undecorated_shadow(true);
     }
     let window = wb.build(&event_loop).expect("could not open a window");
 
@@ -2274,12 +2512,15 @@ fn main() {
     let bookmarks: Vec<Value> = read_json(&data.join("bookmarks.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
     let history: Vec<Value> = read_json(&data.join("history.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
 
-    let web_dir = data.join("web");
-    let _ = std::fs::create_dir_all(&web_dir);
-    let ctx = WebContext::new(Some(web_dir));
-    let pctx = WebContext::new(None);
-
-    let mut ctx = ctx;
+    // private tabs: WebView2 InPrivate in the same data folder (a second folder would need the same browser
+    // options as every other copy of the program using it); WebKitGTK makes its own ephemeral context
+    #[cfg(windows)]
+    let pctx = WebContext::new(Some(web_dir));
+    #[cfg(not(windows))]
+    let pctx = {
+        let _ = web_dir;
+        WebContext::new(None)
+    };
     let s0 = window.inner_size().to_logical::<f64>(window.scale_factor());
     let (w, h) = (s0.width, s0.height);
     let mk = |ctx: &mut WebContext, src: &str, url: &str, r: Rect, vis: bool| make_view_raw(ctx, &window, &proxy, &root, None, src, url, false, true, r, vis);
@@ -2316,6 +2557,8 @@ fn main() {
         save_pending: false,
         dl_next: 0,
         menu: None,
+        lock_v: None,
+        frameless,
         x: Ext::default(),
     };
     let b: B = Rc::new(RefCell::new(br));
@@ -2371,6 +2614,9 @@ fn main() {
             glib::ControlFlow::Continue
         });
     }
+    if let Some(l) = instance {
+        listen_instances(l, proxy.clone());
+    }
     #[cfg(target_os = "linux")]
     {
         let p = proxy.clone();
@@ -2417,6 +2663,67 @@ fn main() {
             None => ControlFlow::Wait,
         };
     });
+}
+
+/// gate.html in a small window of its own, before the browser: true = go on with this profile.
+fn run_gate(event_loop: &mut tao::event_loop::EventLoop<Ev>, ctx: &mut WebContext, root: &std::path::Path, mode: &str, proxy: &EventLoopProxy<Ev>) -> bool {
+    use tao::platform::run_return::EventLoopExtRunReturn;
+    let mut wb = WindowBuilder::new().with_title("mbrowser").with_inner_size(LogicalSize::new(460.0, 640.0)).with_resizable(false);
+    if let Some(icon) = png_icon(&[]) {
+        wb = wb.with_window_icon(Some(icon));
+    }
+    let Ok(win) = wb.build(event_loop) else { return true };
+    let p = Arc::new(Mutex::new(proxy.clone()));
+    let mut vb = WebViewBuilder::new_with_web_context(ctx)
+        .with_html(lock::gate_html(root, mode))
+        .with_bounds(rect(0.0, 0.0, 460.0, 640.0))
+        .with_ipc_handler(move |req: http::Request<String>| {
+            let _ = p.lock().unwrap().send_event(Ev::Ipc { src: "gate".into(), uri: String::new(), body: req.body().clone() });
+        });
+    #[cfg(windows)]
+    {
+        use wry::WebViewBuilderExtWindows;
+        vb = vb.with_additional_browser_args(browser_args());
+    }
+    #[cfg(target_os = "linux")]
+    let view = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        vb.build_gtk(win.default_vbox().expect("gtk box"))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let view = vb.build_as_child(&win);
+    let Ok(view) = view else { return true };
+    let mut result: Option<bool> = None;
+    event_loop.run_return(|event, _, cf| {
+        *cf = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(Ev::Ipc { src, body, .. }) if src == "gate" => {
+                let Ok(m) = serde_json::from_str::<Value>(&body) else { return };
+                let args: Vec<Value> = m["a"].as_array().cloned().unwrap_or_default();
+                let (v, done) = lock::gate_call(m["ch"].as_str().unwrap_or(""), &args);
+                if m["k"] == "i" {
+                    let _ = view.evaluate_script(&format!("window.__res({},{v});", m["id"].as_u64().unwrap_or(0)));
+                }
+                if let Some(d) = done {
+                    result = Some(d);
+                    *cf = ControlFlow::Exit;
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(sz), .. } => {
+                let l: LogicalSize<f64> = sz.to_logical(win.scale_factor());
+                let _ = view.set_bounds(rect(0.0, 0.0, l.width, l.height));
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                result = Some(false);
+                *cf = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+    drop(view);
+    drop(win);
+    result.unwrap_or(false)
 }
 
 /// Windows: the icon compiled into the program (mbrowser.rc). Linux test builds go without one.
