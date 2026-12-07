@@ -198,9 +198,8 @@ impl Vault {
 
     fn write_text(&self, text: &str) -> bool {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let tmp = self.file.with_extension("json.tmp");
-        let ok = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes())).is_ok();
+        let ok = open_private(&tmp).and_then(|mut f| f.write_all(text.as_bytes())).is_ok();
         ok && std::fs::rename(&tmp, &self.file).is_ok()
     }
 
@@ -682,12 +681,23 @@ fn read_key(b: &B, name: &str) -> Option<Vec<u8>> {
     let t = std::fs::read_to_string(key_path(b, name)).ok()?;
     B64.decode(t.trim()).ok().filter(|k| k.len() == 32)
 }
+/// A file only this user may read (Linux 0600; on Windows %APPDATA% is already private to the user).
+fn open_private(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(p)
+}
+
 fn write_key(b: &B, name: &str, b64: &str) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let p = key_path(b, name);
     let _ = std::fs::remove_file(&p);
-    let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p).and_then(|mut f| f.write_all(b64.as_bytes()));
+    let _ = open_private(&p).and_then(|mut f| f.write_all(b64.as_bytes()));
 }
 fn del_key(b: &B, name: &str) {
     let _ = std::fs::remove_file(key_path(b, name));
