@@ -46,6 +46,111 @@ mod imp {
         (got, total.max(0))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn start(args: &ICoreWebView2DownloadStartingEventArgs, op: &ICoreWebView2DownloadOperation, url: &str, suggested: &std::path::Path, path: PathBuf, p: &EventLoopProxy<Ev>, core9: Option<ICoreWebView2_9>) -> windows::core::Result<()> {
+        let url = url.to_string();
+        let op = op.clone();
+        let key = path.to_string_lossy().to_string();
+        {
+            let mut mime = windows::core::PWSTR::null();
+            let _ = op.MimeType(&mut mime);
+            let mut cd = windows::core::PWSTR::null();
+            let _ = op.ContentDisposition(&mut cd);
+            let (_, total) = bytes(&op);
+            log(&format!("download start {url} suggested={} -> {key} mime={} disposition={} size={total}", suggested.display(), webview2_com::take_pwstr(mime), webview2_com::take_pwstr(cd)));
+        }
+        args.SetResultFilePath(&windows::core::HSTRING::from(key.as_str()))?;
+        args.SetHandled(true)?;
+        OPS.with(|m| m.borrow_mut().insert(key.clone(), op.clone()));
+        let _ = p.send_event(Ev::DlStart { url: url.clone(), path: path.clone() });
+
+        // progress, at most every 250 ms
+        let p2 = p.clone();
+        let k2 = key.clone();
+        let last = std::cell::Cell::new(0u64);
+        let asked = std::cell::Cell::new(false);
+        let c9 = core9.clone();
+        let mut tok = 0i64;
+        let _ = op.add_BytesReceivedChanged(
+            &BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
+                let Some(op) = op else { return Ok(()) };
+                let now = now_ms();
+                let (got, total) = bytes(&op);
+                // all bytes are in but WebView2 holds the file (a check it wants the user to answer):
+                // show its own download list, where the user can keep it
+                if total > 0 && got >= total && !asked.get() {
+                    asked.set(true);
+                    log(&format!("download all bytes in ({got}) {k2}"));
+                    let k = k2.clone();
+                    let c9 = c9.clone();
+                    glib::timeout_add_local_once(Duration::from_secs(3), move || {
+                        if OPS.with(|m| m.borrow().contains_key(&k)) {
+                            log(&format!("download still not finished 3 s after the last byte, opening the download list {k}"));
+                            if let Some(c9) = &c9 {
+                                let _ = c9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
+                                let _ = c9.OpenDefaultDownloadDialog();
+                            }
+                        }
+                    });
+                }
+                if now - last.get() >= 250 {
+                    last.set(now);
+                    let _ = p2.send_event(Ev::DlProgress { path: k2.clone(), received: got, total, state: "progressing".into() });
+                }
+                Ok(())
+            })),
+            &mut tok,
+        );
+
+        // the end, or an interruption: resume where WebView2 allows it (a few times), else report it
+        let p3 = p.clone();
+        let k3 = key.clone();
+        let tries = std::cell::Cell::new(0u32);
+        let mut tok2 = 0i64;
+        let _ = op.add_StateChanged(
+            &StateChangedEventHandler::create(Box::new(move |op, _| {
+                let Some(op) = op else { return Ok(()) };
+                let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                op.State(&mut st)?;
+                let (got, total) = bytes(&op);
+                {
+                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                    let _ = op.InterruptReason(&mut reason);
+                    let mut can = windows::core::BOOL::default();
+                    let _ = op.CanResume(&mut can);
+                    log(&format!("download state {} reason={} ({}) canResume={} bytes={got}/{total} {k3}", st.0, reason.0, reason_text(reason), can.as_bool()));
+                }
+                if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    OPS.with(|m| m.borrow_mut().remove(&k3));
+                    let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total: total.max(got), state: "completed".into() });
+                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                    let _ = op.InterruptReason(&mut reason);
+                    let paused_by_user = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
+                    let canceled = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                    let mut can = windows::core::BOOL::default();
+                    let _ = op.CanResume(&mut can);
+                    if paused_by_user {
+                        let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "paused".into() });
+                    } else if !canceled && can.as_bool() && tries.get() < 5 {
+                        tries.set(tries.get() + 1);
+                        log(&format!("download resume attempt {} {k3}", tries.get()));
+                        let _ = op.Resume();
+                    } else {
+                        OPS.with(|m| m.borrow_mut().remove(&k3));
+                        let state = if canceled { "cancelled".to_string() } else { format!("interrupted:{}", reason_text(reason)) };
+                        let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state });
+                    }
+                } else {
+                    let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "progressing".into() });
+                }
+                Ok(())
+            })),
+            &mut tok2,
+        );
+        Ok(())
+    }
+
     pub fn attach(v: &wry::WebView, proxy: &EventLoopProxy<Ev>) {
         unsafe {
             let Ok(core) = v.controller().CoreWebView2() else { return };
@@ -66,108 +171,29 @@ mod imp {
                     PathBuf::from(webview2_com::take_pwstr(s))
                 };
                 let name = suggested.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string());
-                let dir = downloads_dir();
+                let (ask, set_dir) = crate::with_br(|br| (s_bool(&br.settings, "downloads.askWhere", false), s_str(&br.settings, "downloads.directory"))).unwrap_or((false, String::new()));
+                let dir = if set_dir.is_empty() { downloads_dir() } else { set_dir };
                 let _ = std::fs::create_dir_all(&dir);
-                let path = unique_path(&dir, &name);
-                let key = path.to_string_lossy().to_string();
-                {
-                    let mut mime = windows::core::PWSTR::null();
-                    let _ = op.MimeType(&mut mime);
-                    let mut cd = windows::core::PWSTR::null();
-                    let _ = op.ContentDisposition(&mut cd);
-                    let (_, total) = bytes(&op);
-                    log(&format!("download start {url} suggested={} -> {key} mime={} disposition={} size={total}", suggested.display(), webview2_com::take_pwstr(mime), webview2_com::take_pwstr(cd)));
-                }
-                args.SetResultFilePath(&windows::core::HSTRING::from(key.as_str()))?;
-                args.SetHandled(true)?;
-                OPS.with(|m| m.borrow_mut().insert(key.clone(), op.clone()));
-                let _ = p.send_event(Ev::DlStart { url: url.clone(), path: path.clone() });
-
-                // progress, at most every 250 ms
-                let p2 = p.clone();
-                let k2 = key.clone();
-                let last = std::cell::Cell::new(0u64);
-                let asked = std::cell::Cell::new(false);
-                let c9 = core9.clone();
-                let mut tok = 0i64;
-                let _ = op.add_BytesReceivedChanged(
-                    &BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
-                        let Some(op) = op else { return Ok(()) };
-                        let now = now_ms();
-                        let (got, total) = bytes(&op);
-                        // all bytes are in but WebView2 holds the file (a check it wants the user to answer):
-                        // show its own download list, where the user can keep it
-                        if total > 0 && got >= total && !asked.get() {
-                            asked.set(true);
-                            log(&format!("download all bytes in ({got}) {k2}"));
-                            let k = k2.clone();
-                            let c9 = c9.clone();
-                            glib::timeout_add_local_once(Duration::from_secs(3), move || {
-                                if OPS.with(|m| m.borrow().contains_key(&k)) {
-                                    log(&format!("download still not finished 3 s after the last byte, opening the download list {k}"));
-                                    if let Some(c9) = &c9 {
-                                        let _ = c9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
-                                        let _ = c9.OpenDefaultDownloadDialog();
-                                    }
-                                }
-                            });
-                        }
-                        if now - last.get() >= 250 {
-                            last.set(now);
-                            let _ = p2.send_event(Ev::DlProgress { path: k2.clone(), received: got, total, state: "progressing".into() });
-                        }
-                        Ok(())
-                    })),
-                    &mut tok,
-                );
-
-                // the end, or an interruption: resume where WebView2 allows it (a few times), else report it
-                let p3 = p.clone();
-                let k3 = key.clone();
-                let tries = std::cell::Cell::new(0u32);
-                let mut tok2 = 0i64;
-                let _ = op.add_StateChanged(
-                    &StateChangedEventHandler::create(Box::new(move |op, _| {
-                        let Some(op) = op else { return Ok(()) };
-                        let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                        op.State(&mut st)?;
-                        let (got, total) = bytes(&op);
-                        {
-                            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                            let _ = op.InterruptReason(&mut reason);
-                            let mut can = windows::core::BOOL::default();
-                            let _ = op.CanResume(&mut can);
-                            log(&format!("download state {} reason={} ({}) canResume={} bytes={got}/{total} {k3}", st.0, reason.0, reason_text(reason), can.as_bool()));
-                        }
-                        if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                            OPS.with(|m| m.borrow_mut().remove(&k3));
-                            let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total: total.max(got), state: "completed".into() });
-                        } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                            let _ = op.InterruptReason(&mut reason);
-                            let paused_by_user = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
-                            let canceled = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
-                            let mut can = windows::core::BOOL::default();
-                            let _ = op.CanResume(&mut can);
-                            if paused_by_user {
-                                let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "paused".into() });
-                            } else if !canceled && can.as_bool() && tries.get() < 5 {
-                                tries.set(tries.get() + 1);
-                                log(&format!("download resume attempt {} {k3}", tries.get()));
-                                let _ = op.Resume();
-                            } else {
-                                OPS.with(|m| m.borrow_mut().remove(&k3));
-                                let state = if canceled { "cancelled".to_string() } else { format!("interrupted:{}", reason_text(reason)) };
-                                let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state });
+                if ask {
+                    // "Ask where to save each file": a Save dialog, after this event returns (WebView2 waits on the deferral)
+                    let deferral = args.GetDeferral()?;
+                    let (args2, op2, p2, c92) = (args.clone(), op.clone(), p.clone(), core9.clone());
+                    glib::timeout_add_local_once(Duration::from_millis(1), move || {
+                        let pick = rfd::FileDialog::new().set_directory(&dir).set_file_name(&name).save_file();
+                        match pick {
+                            Some(path) => {
+                                let _ = start(&args2, &op2, &url, &suggested, path, &p2, c92);
                             }
-                        } else {
-                            let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "progressing".into() });
+                            None => {
+                                log(&format!("download cancelled at the Save dialog {url}"));
+                                let _ = args2.SetCancel(true);
+                            }
                         }
-                        Ok(())
-                    })),
-                    &mut tok2,
-                );
-                Ok(())
+                        let _ = deferral.Complete();
+                    });
+                    return Ok(());
+                }
+                start(&args, &op, &url, &suggested, unique_path(&dir, &name), &p, core9.clone())
             }));
             let mut tok = 0i64;
             let _ = core4.add_DownloadStarting(&handler, &mut tok);

@@ -1281,6 +1281,14 @@ thread_local! {
     static THE_BR: RefCell<std::rc::Weak<RefCell<Br>>> = RefCell::new(std::rc::Weak::new());
 }
 
+/// Read the browser state from places that have no handle on it (WebView2 callbacks); None while it is borrowed.
+#[cfg(windows)]
+pub fn with_br<R>(f: impl FnOnce(&Br) -> R) -> Option<R> {
+    let b = THE_BR.with(|w| w.borrow().upgrade())?;
+    let br = b.try_borrow().ok()?;
+    Some(f(&br))
+}
+
 /// A tab for a page's window.open / target=_blank, handed to WebView2 to load (None = do it the old way).
 #[cfg(windows)]
 fn opened_window(opener: u32, url: &str, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
@@ -2906,6 +2914,7 @@ fn main() {
         }
         let next = glib::run_due();
         if QUIT.with(|q| q.get()) {
+            update::apply_on_quit();
             *control_flow = ControlFlow::Exit;
             return;
         }
