@@ -68,7 +68,9 @@ mod imp {
         let p2 = p.clone();
         let k2 = key.clone();
         let last = std::cell::Cell::new(0u64);
-        let asked = std::cell::Cell::new(false);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let asked_poll = asked.clone();
+        let held_since = std::cell::Cell::new(0u64);
         let c9 = core9.clone();
         let mut tok = 0i64;
         let _ = op.add_BytesReceivedChanged(
@@ -161,11 +163,33 @@ mod imp {
         );
         let k4 = key.clone();
         let op4 = op.clone();
+        let c94 = core9.clone();
         glib::timeout_add_local(Duration::from_millis(500), move || {
             if !OPS.with(|m| m.borrow().contains_key(&k4)) {
                 return glib::ControlFlow::Break;
             }
             check(&op4);
+            // all bytes in but still "in progress": Windows holds the file for a check (an unsigned .exe) and wants
+            // the user to answer, so after 3 s show WebView2's own download list where they can Keep it.
+            // (BytesReceivedChanged, which also does this, did not fire for downloads saved through the Save dialog.)
+            let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            let _ = op4.State(&mut st);
+            let (got, total) = bytes(&op4);
+            if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && total > 0 && got >= total {
+                let now = now_ms();
+                if held_since.get() == 0 {
+                    held_since.set(now);
+                } else if now - held_since.get() >= 3000 && !asked_poll.get() {
+                    asked_poll.set(true);
+                    log(&format!("download held 3 s after the last byte, opening the download list {k4}"));
+                    if let Some(c9) = &c94 {
+                        let _ = c9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
+                        let _ = c9.OpenDefaultDownloadDialog();
+                    }
+                }
+            } else {
+                held_since.set(0);
+            }
             if OPS.with(|m| m.borrow().contains_key(&k4)) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
         });
         Ok(())
