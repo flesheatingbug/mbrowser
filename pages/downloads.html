@@ -99,7 +99,7 @@
       const active = d.state === 'progressing' || d.state === 'paused';
       sub.textContent = active
         ? `${fmt(d.received)} / ${d.total ? fmt(d.total) : '?'}${d.state === 'paused' ? ' (paused)' : ''}`
-        : d.state === 'completed' ? 'Completed \xb7 ' + d.path : d.state;
+        : d.state === 'completed' ? 'Completed \xb7 ' + d.path : (d.error || d.state);
       info.append(name, sub);
       if (active && d.total) { const p = document.createElement('progress'); p.max = d.total; p.value = d.received; info.append(p); }
 

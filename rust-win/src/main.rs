@@ -1118,8 +1118,18 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         let _ = std::fs::write(format!("/tmp/mbshim-{}.js", src.replace(':', "_")), &script);
     }
     let registered = ctx.is_custom_protocol_registered(SCHEME);
-    let mut wb = WebViewBuilder::new_with_web_context(ctx)
-        .with_url(to_engine(url))
+    let mut wb = WebViewBuilder::new_with_web_context(ctx);
+    // a view made for a page's own new window (opened_window) must not navigate: WebView2 loads it itself
+    #[cfg(windows)]
+    let opener_env = OPENER_ENV.with(|e| e.borrow_mut().take());
+    #[cfg(windows)]
+    let for_opener = opener_env.is_some();
+    #[cfg(not(windows))]
+    let for_opener = false;
+    if !for_opener {
+        wb = wb.with_url(to_engine(url));
+    }
+    wb = wb
         .with_bounds(bounds)
         .with_visible(visible)
         .with_initialization_script_for_main_only(script, false)
@@ -1135,6 +1145,9 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         use wry::WebViewBuilderExtWindows;
         wb = wb.with_additional_browser_args(browser_args());
         wb = wb.with_browser_accelerator_keys(false);
+        if let Some(env) = opener_env {
+            wb = wb.with_environment(env);
+        }
         if chrome {
             wb = wb.with_default_context_menus(false);
         }
@@ -1174,7 +1187,13 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
             let _ = p.send_event(Ev::Title { tab: id, title });
         });
         let p = proxy.clone();
-        wb = wb.with_new_window_req_handler(move |url, _| {
+        wb = wb.with_new_window_req_handler(move |url, _features| {
+            // Windows: give the page a real new tab, so downloads, POST forms and one-time links opened in a
+            // new window keep their request (re-opening the address in a tab of our own lost it)
+            #[cfg(windows)]
+            if let Some(core) = opened_window(id, &url, _features.opener.environment.clone()) {
+                return NewWindowResponse::Create { webview: core };
+            }
             let _ = p.send_event(Ev::Open { url });
             NewWindowResponse::Deny
         });
@@ -1251,6 +1270,33 @@ fn open_external(target: &str) {
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn();
     #[cfg(not(windows))]
     let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// the opener's environment for the next view (a page's own new window)
+    static OPENER_ENV: RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>> = const { RefCell::new(None) };
+    static THE_BR: RefCell<std::rc::Weak<RefCell<Br>>> = RefCell::new(std::rc::Weak::new());
+}
+
+/// A tab for a page's window.open / target=_blank, handed to WebView2 to load (None = do it the old way).
+#[cfg(windows)]
+fn opened_window(opener: u32, url: &str, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
+    use wry::WebViewExtWindows;
+    let b = THE_BR.with(|w| w.borrow().upgrade())?;
+    // never while something holds the browser state (the view is made while WebView2 pumps messages)
+    if b.try_borrow_mut().is_err() {
+        return None;
+    }
+    let (private, bg) = {
+        let br = b.borrow();
+        (br.tabs.iter().find(|t| t.id == opener).is_some_and(|t| t.private), s_str(&br.settings, "tabs.newTabFocus") == "background")
+    };
+    OPENER_ENV.with(|e| *e.borrow_mut() = Some(env));
+    let target = from_engine(url);
+    let v = new_tab(&b, Some(if target.is_empty() { "about:blank" } else { &target }), private, bg);
+    OPENER_ENV.with(|e| e.borrow_mut().take());
+    unsafe { v.controller().CoreWebView2().ok() }
 }
 
 pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> WebView {
@@ -2452,7 +2498,9 @@ fn on_event(b: &B, ev: Ev) {
                 return;
             };
             let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
-            if started && is_web(&url) {
+            // a site with another "Identify as" gets a fresh view, but only once its page has loaded: a link that
+            // turns into a download (and redirects to another site) must not lose its view mid-download
+            if !started && is_web(&url) {
                 let have = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.ua.clone());
                 if let Some(have) = have {
                     if more::identity_for(b, &url) != have {
@@ -2717,6 +2765,8 @@ fn main() {
         x: Ext::default(),
     };
     let b: B = Rc::new(RefCell::new(br));
+    #[cfg(windows)]
+    THE_BR.with(|w| *w.borrow_mut() = Rc::downgrade(&b));
     {
         let mut br = b.borrow_mut();
         br.x.defaults = serde_json::from_str(include_str!("../data/defaults.json")).unwrap_or(json!({}));

@@ -30,6 +30,7 @@ mod imp {
         unsafe {
             let Ok(core) = v.controller().CoreWebView2() else { return };
             let Ok(core4) = windows::core::Interface::cast::<ICoreWebView2_4>(&core) else { return };
+            let core9 = windows::core::Interface::cast::<ICoreWebView2_9>(&core).ok();
             let p = proxy.clone();
             let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -58,14 +59,31 @@ mod imp {
                 let p2 = p.clone();
                 let k2 = key.clone();
                 let last = std::cell::Cell::new(0u64);
+                let asked = std::cell::Cell::new(false);
+                let c9 = core9.clone();
                 let mut tok = 0i64;
                 let _ = op.add_BytesReceivedChanged(
                     &BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
                         let Some(op) = op else { return Ok(()) };
                         let now = now_ms();
+                        let (got, total) = bytes(&op);
+                        // all bytes are in but WebView2 holds the file (a check it wants the user to answer):
+                        // show its own download list, where the user can keep it
+                        if total > 0 && got >= total && !asked.get() {
+                            asked.set(true);
+                            let k = k2.clone();
+                            let c9 = c9.clone();
+                            glib::timeout_add_local_once(Duration::from_secs(3), move || {
+                                if OPS.with(|m| m.borrow().contains_key(&k)) {
+                                    if let Some(c9) = &c9 {
+                                        let _ = c9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
+                                        let _ = c9.OpenDefaultDownloadDialog();
+                                    }
+                                }
+                            });
+                        }
                         if now - last.get() >= 250 {
                             last.set(now);
-                            let (got, total) = bytes(&op);
                             let _ = p2.send_event(Ev::DlProgress { path: k2.clone(), received: got, total, state: "progressing".into() });
                         }
                         Ok(())
@@ -101,7 +119,7 @@ mod imp {
                                 let _ = op.Resume();
                             } else {
                                 OPS.with(|m| m.borrow_mut().remove(&k3));
-                                let state = if canceled { "cancelled".to_string() } else { format!("interrupted:{}", reason.0) };
+                                let state = if canceled { "cancelled".to_string() } else { format!("interrupted:{}", reason_text(reason)) };
                                 let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state });
                             }
                         } else {
@@ -116,6 +134,39 @@ mod imp {
             let mut tok = 0i64;
             let _ = core4.add_DownloadStarting(&handler, &mut tok);
         }
+    }
+
+    fn reason_text(r: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> String {
+        let names = [
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED, "could not write the file"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED, "no permission to save there"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE, "the disk is full"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG, "file name too long"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE, "file too large"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS, "flagged as malicious"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR, "temporary file error"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY, "blocked by policy"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED, "the security check failed"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT, "file too short"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH, "hash mismatch"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED, "network failed"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT, "network timeout"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED, "network disconnected"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN, "server down"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST, "invalid request"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED, "server failed"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE, "server can't resume"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT, "bad content from the server"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED, "unauthorized"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM, "certificate problem"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN, "forbidden"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNEXPECTED_RESPONSE, "unexpected response"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH, "size mismatch"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT, "cross-origin redirect"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN, "the browser closed"),
+            (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED, "the download process crashed"),
+        ];
+        names.iter().find(|(c, _)| *c == r).map(|(_, t)| t.to_string()).unwrap_or_else(|| format!("code {}", r.0))
     }
 
     /// pause / resume / cancel; false when this download is not running here
@@ -159,7 +210,7 @@ pub fn progress(b: &B, path: &str, received: i64, total: i64, state: &str) {
         }
         x["state"] = json!(st);
         if let Some(r) = reason {
-            x["error"] = json!(format!("Interrupted (reason {r})"));
+            x["error"] = json!(format!("Failed: {r}"));
         }
     }
     push(b);
