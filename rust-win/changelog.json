@@ -2,6 +2,7 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Downloads keep going when the tab that started them closes or reloads for \"Identify as\" (that tab used to take its downloads with it, which then showed as Cancelled).",
       "Downloads saved through the Save dialog now show their progress and finish in the downloads list (they stayed at 0 B before, although the file was saved); when Windows holds such a file at the end, its Keep prompt opens after 3 seconds.",
       "Updates download in the background; the status bar then says \"Restart to update\" (or the update goes in when you close mbrowser). Downloads ask where to save when that setting is on, and use your chosen downloads folder.",
       "The downloads button opens a list of recent downloads (open, show in folder, pause, cancel, remove) with \"See all downloads\" for the full page; a log file (More Tools > Open Log File) records page loads and downloads.",

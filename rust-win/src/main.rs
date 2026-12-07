@@ -1352,7 +1352,7 @@ pub fn renew_view(b: &B, id: u32) {
         })
     };
     if let Some(o) = old {
-        let _ = o.set_visible(false);
+        dl::park(o);
     }
     raise_overlay(b);
     lock::keep_on_top(b);
@@ -1410,8 +1410,7 @@ pub fn close_tab(b: &B, id: u32) {
         let next = if br.active == id { br.tabs.get(pos.min(br.tabs.len().saturating_sub(1))).map(|t| t.id) } else { None };
         (next, br.tabs.is_empty(), t.view)
     };
-    let _ = gone.set_visible(false);
-    drop(gone);
+    dl::park(gone);
     if empty {
         save_all(&b.borrow());
         quit();

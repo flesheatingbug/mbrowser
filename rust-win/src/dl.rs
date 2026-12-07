@@ -35,6 +35,29 @@ mod imp {
 
     thread_local! {
         static OPS: RefCell<HashMap<String, ICoreWebView2DownloadOperation>> = RefCell::new(HashMap::new());
+        /// web views of closed / renewed tabs, kept (hidden) while a download runs: WebView2 cancels the
+        /// downloads of a web view when it is destroyed (they showed as "Cancelled" in Edge's list)
+        static PARKED: RefCell<Vec<std::rc::Rc<wry::WebView>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn park(v: std::rc::Rc<wry::WebView>) {
+        let _ = v.set_visible(false);
+        if OPS.with(|m| m.borrow().is_empty()) {
+            drop(v);
+        } else {
+            log("keeping a closed tab's web view until the downloads finish");
+            PARKED.with(|p| p.borrow_mut().push(v));
+        }
+    }
+
+    fn unpark_if_idle() {
+        if OPS.with(|m| m.borrow().is_empty()) {
+            let gone = PARKED.with(|p| std::mem::take(&mut *p.borrow_mut()));
+            if !gone.is_empty() {
+                log(&format!("downloads done, closing {} kept web view(s)", gone.len()));
+            }
+            drop(gone);
+        }
     }
 
     fn bytes(op: &ICoreWebView2DownloadOperation) -> (i64, i64) {
@@ -166,6 +189,7 @@ mod imp {
         let c94 = core9.clone();
         glib::timeout_add_local(Duration::from_millis(500), move || {
             if !OPS.with(|m| m.borrow().contains_key(&k4)) {
+                unpark_if_idle();
                 return glib::ControlFlow::Break;
             }
             check(&op4);
@@ -190,7 +214,12 @@ mod imp {
             } else {
                 held_since.set(0);
             }
-            if OPS.with(|m| m.borrow().contains_key(&k4)) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            if OPS.with(|m| m.borrow().contains_key(&k4)) {
+                glib::ControlFlow::Continue
+            } else {
+                unpark_if_idle();
+                glib::ControlFlow::Break
+            }
         });
         Ok(())
     }
@@ -293,7 +322,12 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{action, attach};
+pub use imp::{action, attach, park};
+
+#[cfg(not(windows))]
+pub fn park(v: std::rc::Rc<wry::WebView>) {
+    let _ = v.set_visible(false);
+}
 
 #[cfg(not(windows))]
 pub fn attach(_v: &wry::WebView, _proxy: &EventLoopProxy<Ev>) {}
