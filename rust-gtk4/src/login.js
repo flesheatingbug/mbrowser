@@ -5,8 +5,15 @@
   if (!/^https?:$/.test(location.protocol) || window.__mbpw) return;
   const post = (ch, d) => { try { window.webkit.messageHandlers.mbpw.postMessage(JSON.stringify({ ch, d, href: location.href })); } catch (e) { /* gone */ } };
   const isVisible = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  const visibleInputs = () => [...document.querySelectorAll('input')].filter(isVisible);
-  const pwFields = (root) => [...(root || document).querySelectorAll('input[type=password]')].filter(isVisible);
+  // inputs inside open shadow roots count too (Reddit's sign-in fields are web components)
+  const deepAll = (root, sel, out = []) => {
+    root.querySelectorAll(sel).forEach((e) => out.push(e));
+    root.querySelectorAll('*').forEach((e) => { if (e.shadowRoot) deepAll(e.shadowRoot, sel, out); });
+    return out;
+  };
+  const visibleInputs = () => deepAll(document, 'input').filter(isVisible);
+  const pwFields = (root) => deepAll(root || document, 'input[type=password]').filter(isVisible);
+  const tgt = (e) => (e.composedPath && e.composedPath()[0]) || e.target;
   const textual = (el) => ['text', 'email', 'tel', ''].includes((el.type || 'text').toLowerCase());
   // the first step of a two-step sign-in (Amazon, Google…) has only the email / username field
   const looksLikeUser = (el) => {
@@ -24,7 +31,7 @@
   };
   // a username typed on the first page of a two-step sign-in, for the password on the next one
   let lastUser = '';
-  window.addEventListener('change', (e) => { if (looksLikeUser(e.target) && e.target.value) lastUser = e.target.value; }, true);
+  window.addEventListener('change', (e) => { const t = tgt(e); if (looksLikeUser(t) && t.value) lastUser = t.value; }, true);
 
   function capture(scope) {
     const pws = pwFields(scope).filter((p) => p.value);
@@ -38,10 +45,12 @@
   }
   window.addEventListener('submit', (e) => capture(e.target instanceof HTMLFormElement ? e.target : document), true);
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type === 'password') capture(e.target.form || document);
+    const t = tgt(e);
+    if (e.key === 'Enter' && t instanceof HTMLInputElement && t.type === 'password') capture(t.form || document);
   }, true);
   window.addEventListener('click', (e) => {
-    const b = e.target && e.target.closest && e.target.closest('button, input[type=submit], [role=button]');
+    const t = tgt(e);
+    const b = t && t.closest && t.closest('button, input[type=submit], [role=button]');
     if (b && pwFields(b.form || document).some((p) => p.value)) capture(b.form || document);
   }, true);
 
@@ -67,7 +76,8 @@
   const rectOf = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, bottom: r.bottom, width: r.width }; };
   let lastField = null;
   window.addEventListener('focusin', (e) => {
-    const el = e.target;
+    const el = tgt(e);
+    checkForm();
     if (!(el instanceof HTMLInputElement) || !isVisible(el)) return;
     if (isCardField(el)) { post('card', rectOf(el)); return; }
     if (isAddressField(el)) { post('addr', rectOf(el)); return; }
@@ -85,8 +95,8 @@
   const setValue = (el, v) => {
     const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set;
     setter.call(el, v);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   };
   const isCardField = (el) => {
     const ac = (el.getAttribute('autocomplete') || '').toLowerCase();

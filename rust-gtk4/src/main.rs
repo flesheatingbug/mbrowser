@@ -740,13 +740,13 @@ const BASE_CSS: &str = r#"
 .mb-sug .mb-dim { opacity: 0.6; font-size: 0.92em; }
 .mb-progress, .mb-progress trough, .mb-progress progress { min-height: 2px; }
 .mb-progress trough { background: transparent; }
-.mb-status { padding: 0 8px; min-height: 24px; font-size: 0.85em; }
+.mb-status { padding: 0 8px; min-height: 30px; font-size: 0.88em; }
 .mb-lock { background: linear-gradient(to bottom, #3c3c42, #26262b); color: #f2f2f4; }
 .mb-lockbtn { min-width: 160px; min-height: 160px; border-radius: 40px; background: rgba(255,255,255,0.08); color: #f2f2f4; border: none; box-shadow: none; }
 .mb-lockbtn:hover { background: rgba(255,255,255,0.14); }
 .mb-lock entry { background: rgba(255,255,255,0.1); color: #f2f2f4; border-radius: 10px; min-height: 34px; }
 .mb-lockmsg { color: #ff8a8a; min-height: 1.3em; }
-.mb-status button { padding: 0 6px; min-height: 20px; min-width: 20px; }
+.mb-status button { padding: 0 6px; min-height: 24px; min-width: 24px; }
 .mb-status scale { padding: 0; margin: 0; }
 .mb-status scale trough { min-height: 3px; }
 .mb-status scale slider { min-width: 10px; min-height: 10px; margin: -4px; }

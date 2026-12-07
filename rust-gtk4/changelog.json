@@ -2,6 +2,7 @@
   {
     "date": "2026-12-06",
     "items": [
+      "Saved passwords are offered and filled on sign-in forms built from web components (Reddit and others); the status bar is a little taller.",
       "The close button on the bar at the top is a proper ×.",
       "The shield button turns the tracker blocker off for just the site you're on (and reloads); click it again to turn it back on there.",
       "Faster pages on NVIDIA again (video uses a different path instead); Hotmail works with the tracker blocker on; long history entries no longer stretch the address suggestions.",
