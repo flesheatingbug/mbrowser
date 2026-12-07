@@ -1500,7 +1500,9 @@ fn show_overlay(b: &B, mode: &str, data: Value, r: (f64, f64, f64, f64)) {
     let _ = ov.set_visible(true);
     raise(&ov);
     emit(&ov, "overlay:open", json!([mode, data]));
-    if mode != "suggest" && mode != "fx" {
+    // lists under a page's login / card / address field must leave the keyboard with that field
+    let under_field = matches!(mode, "card" | "addr") || (mode == "pw" && b.borrow().x.pw_view == "fill");
+    if mode != "suggest" && mode != "fx" && !under_field {
         ov.grab_focus();
     }
 }
