@@ -3553,7 +3553,38 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
                 // no name from the server: take the last part of the address
                 let fallback = d.request().and_then(|r| r.uri()).map(|u| u.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "download".into());
                 let name = if name.trim().is_empty() { fallback.as_str() } else { name };
-                let dir = downloads_dir();
+                let (ask, set_dir) = {
+                    let br = b.borrow();
+                    (s_bool(&br.settings, "downloads.askWhere", false), s_str(&br.settings, "downloads.directory"))
+                };
+                let dir = if set_dir.is_empty() { downloads_dir() } else { set_dir };
+                // the download waits until a destination is set
+                let begin = {
+                    let (b, url) = (b.clone(), url.clone());
+                    move |d: &webkit6::Download, path: PathBuf| {
+                        d.set_destination(&path.to_string_lossy());
+                        b.borrow_mut().downloads.push(json!({"id": id, "name": path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), "url": url, "total": 0, "received": 0, "state": "progressing", "path": path.to_string_lossy(), "started": now_ms()}));
+                        push(&b);
+                        // after the button has appeared: fly a dot from the page to it
+                        let b2 = b.clone();
+                        glib::timeout_add_local_once(Duration::from_millis(80), move || whoosh(&b2));
+                    }
+                };
+                if ask {
+                    // Settings > Downloads > Ask where to save each file
+                    let win = b.borrow().ui.win.clone();
+                    let fd = gtk::FileDialog::new();
+                    fd.set_title("Save file");
+                    fd.set_initial_name(Some(name));
+                    let _ = std::fs::create_dir_all(&dir);
+                    fd.set_initial_folder(Some(&gio::File::for_path(&dir)));
+                    let d2 = d.clone();
+                    fd.save(Some(&win), None::<&gio::Cancellable>, move |r| match r.ok().and_then(|f| f.path()) {
+                        Some(p) => begin(&d2, p),
+                        None => d2.cancel(),
+                    });
+                    return true;
+                }
                 let _ = std::fs::create_dir_all(&dir);
                 let mut path = PathBuf::from(&dir).join(name);
                 let mut n = 1;
@@ -3565,12 +3596,7 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
                     path = PathBuf::from(&dir).join(format!("{stem} ({n}){ext}"));
                     n += 1;
                 }
-                d.set_destination(&path.to_string_lossy());
-                b.borrow_mut().downloads.push(json!({"id": id, "name": path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), "url": url, "total": 0, "received": 0, "state": "progressing", "path": path.to_string_lossy(), "started": now_ms()}));
-                push(&b);
-                // after the button has appeared: fly a dot from the page to it
-                let b2 = b.clone();
-                glib::timeout_add_local_once(Duration::from_millis(80), move || whoosh(&b2));
+                begin(d, path);
                 true
             });
         }
