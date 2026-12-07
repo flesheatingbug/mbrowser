@@ -575,3 +575,22 @@ fn test(server: &str, token: &str, account: &Value) -> Value {
     }
     json!(out)
 }
+
+/// The All Tabs list opened: fetch the other devices' tabs fresh, then draw the list again.
+pub fn refresh_remote_tabs(b: &B) {
+    let (server, token, device) = {
+        let st = &b.borrow().settings;
+        (s_str(st, "sync.server"), s_str(st, "sync.token"), device_name(st))
+    };
+    if server.is_empty() || token.is_empty() {
+        return;
+    }
+    job(b, String::new(), 0, move || {
+        call(&server, &token, "GET", &format!("/api/tabs?exclude={}", pct(&device).replace('+', "%20")), None, false).map(|r| r["devices"].clone()).unwrap_or(Value::Null)
+    }, |b, v| {
+        if v.is_array() {
+            b.borrow_mut().x.remote_tabs = v.clone();
+            crate::more::refresh_tablist(b);
+        }
+    });
+}

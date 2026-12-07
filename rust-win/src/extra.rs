@@ -111,24 +111,35 @@ fn hosts_list(custom: &str) -> Vec<String> {
     hosts
 }
 
-/// WebKitGTK's content-filter API is not in the Rust bindings, so third-party tracker hosts are blocked by a script that
-/// runs before the page: it refuses fetch, XHR, beacons and script/img/iframe sources that point at a listed host.
-fn blocker_script(hosts: &[String]) -> String {
+/// Third-party tracker hosts are blocked by a script that runs before the page (in every frame): it refuses
+/// fetch, XHR, beacons and script/img/iframe sources that point at a listed host.
+/// Sites the blocker leaves alone: web mail and sign-in pages that break when their own ad or telemetry calls fail
+/// (Outlook / Hotmail), plus the user's own "allow" list (privacy.allowSites, the shield button).
+const ALLOW_BUILTIN: &[&str] = &["outlook.live.com", "outlook.office.com", "outlook.office365.com", "outlook.cloud.microsoft", "login.live.com", "login.microsoftonline.com", "account.live.com", "account.microsoft.com"];
+
+fn blocker_script(hosts: &[String], allow: &[String]) -> String {
     format!(
-        "(function(){{var H={};function bad(u){{try{{var x=new URL(u,location.href);if(x.hostname===location.hostname)return false;var h=x.hostname;for(var i=0;i<H.length;i++){{if(h===H[i]||h.endsWith('.'+H[i]))return true}}}}catch(e){{}}return false}}\
+        "(function(){{var A={},hn=location.hostname.replace(/^www\\./,'');for(var j=0;j<A.length;j++){{if(hn===A[j]||hn.endsWith('.'+A[j]))return}}var H={};function bad(u){{try{{var x=new URL(u,location.href);if(x.hostname===location.hostname)return false;var h=x.hostname;for(var i=0;i<H.length;i++){{if(h===H[i]||h.endsWith('.'+H[i]))return true}}}}catch(e){{}}return false}}\
 var f=window.fetch;if(f)window.fetch=function(a){{var u=a&&a.url||a;if(bad(String(u)))return Promise.reject(new TypeError('blocked'));return f.apply(this,arguments)}};\
 var o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){{if(bad(String(u)))u='about:blank';return o.apply(this,arguments)}};\
 if(navigator.sendBeacon){{var sb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){{return bad(String(u))?false:sb(u,d)}}}}\
 var sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(n,v){{if((n==='src'||n==='href')&&/^(SCRIPT|IMG|IFRAME|LINK)$/.test(this.tagName)&&bad(String(v)))return;return sa.apply(this,arguments)}};\
 ['src'].forEach(function(p){{[HTMLScriptElement,HTMLImageElement,HTMLIFrameElement].forEach(function(C){{var d=Object.getOwnPropertyDescriptor(C.prototype,p);if(d&&d.set)Object.defineProperty(C.prototype,p,{{get:d.get,set:function(v){{if(bad(String(v)))return;d.set.call(this,v)}},configurable:true}})}})}});}})();",
+        json!(allow),
         json!(hosts)
     )
 }
 
 pub fn init_blocker(b: &B) {
     let custom = s_str(&b.borrow().settings, "privacy.customBlocklist");
-    b.borrow_mut().x.filter = Some(blocker_script(&hosts_list(&custom)));
-    apply_blocker(b);
+    let mut allow: Vec<String> = ALLOW_BUILTIN.iter().map(|s| s.to_string()).collect();
+    if let Some(a) = b.borrow().settings["privacy"]["allowSites"].as_array() {
+        allow.extend(a.iter().filter_map(|x| x.as_str()).map(|x| x.trim_start_matches("www.").to_lowercase()));
+    }
+    // hosts the user allowed from the site-info list are never blocked
+    let never: Vec<String> = b.borrow().settings["privacy"]["allowHosts"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
+    let hosts: Vec<String> = hosts_list(&custom).into_iter().filter(|h| !never.contains(h)).collect();
+    b.borrow_mut().x.filter = Some(blocker_script(&hosts, &allow));
 }
 
 fn wanted(br: &Br) -> bool {
@@ -141,17 +152,51 @@ pub fn filter_script(b: &B) -> Option<String> {
     br.x.filter.clone().filter(|_| wanted(&br))
 }
 
-/// Already-open tabs keep the scripts they have; the setting applies to the next page load of new tabs.
-pub fn apply_blocker(_b: &B) {}
+/// A view keeps the scripts it was made with, so the active tab gets a new view with the current
+/// blocker (its back/forward list starts again).
+pub fn reload_with_blocker(b: &B) {
+    let id = b.borrow().active;
+    crate::renew_view(b, id);
+}
+
+/// The name a site is allowed under: its host without www.
+pub fn site_key(url: &str) -> String {
+    if !is_web(url) {
+        return String::new();
+    }
+    host_of(url).split(':').next().unwrap_or("").trim_start_matches("www.").to_lowercase()
+}
+
+pub fn site_allowed(settings: &Value, site: &str) -> bool {
+    settings["privacy"]["allowSites"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().map(|s| s.trim_start_matches("www.").to_lowercase()) == Some(site.to_string())))
+}
+
+/// The shield button: blocker off / on for this site (as Electron), then reload. With the blocker off everywhere it turns it on.
+pub fn toggle_site_blocking(b: &B) {
+    let on = s_bool(&b.borrow().settings, "privacy.blockTrackers", true);
+    let url = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).map(|t| t.url.clone()).unwrap_or_default();
+    let site = site_key(&url);
+    if !on {
+        data::apply_setting(b, "privacy.blockTrackers", json!(true));
+    } else if !site.is_empty() {
+        let mut list: Vec<Value> = b.borrow().settings["privacy"]["allowSites"].as_array().cloned().unwrap_or_default();
+        let before = list.len();
+        list.retain(|x| x.as_str().map(|s| s.trim_start_matches("www.").to_lowercase()) != Some(site.clone()));
+        if list.len() == before {
+            list.push(json!(site));
+        }
+        data::apply_setting(b, "privacy.allowSites", Value::Array(list));
+    } else {
+        return;
+    }
+    reload_with_blocker(b);
+}
 
 pub fn settings_changed(b: &B, path: &str) {
     if path == "general.homeNetwork" || path == "general" {
         crate::homenet::apply(b, false);
     }
-    if path.starts_with("privacy.blockTrackers") {
-        apply_blocker(b);
-    }
-    if path.starts_with("privacy.customBlocklist") {
+    if path.starts_with("privacy.customBlocklist") || path.starts_with("privacy.allowSites") || path.starts_with("privacy.allowHosts") || path == "privacy" {
         init_blocker(b);
     }
 }
@@ -388,7 +433,7 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             let _ = std::process::Command::new("cmd").args(["/c", "start", "ms-settings:defaultapps"]).spawn();
             json!(true)
         }
-        "thumb:refresh" | "icon:apply" | "wallpaper:pick" => json!(false),
+        "thumb:refresh" | "icon:apply" => json!(false),
         "folder:pick" => match rfd::FileDialog::new().set_title("Choose a folder").pick_folder() {
             Some(p) => json!({"path": p.to_string_lossy()}),
             None => json!({"canceled": true}),

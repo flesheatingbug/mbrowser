@@ -16,10 +16,13 @@ mod addprofile;
 mod extra;
 mod homenet;
 mod lock;
+mod more;
 mod pw;
 mod sync;
 mod update;
 mod vault;
+mod wallpaper;
+mod wizard;
 
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -217,6 +220,8 @@ pub struct Ext {
     /// a short message in the status bar ("Password saved ✓")
     status_text: String,
     status_gen: u32,
+    /// the search engine picked on the address bar for the next search only
+    engine_temp: Option<String>,
 }
 
 pub struct Br {
@@ -690,7 +695,8 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
         }
         "wallpaper" => {
             let id = path.trim_start_matches('/');
-            read(root.join(format!("assets/wallpapers/{id}.jpg"))).map(|d| (d, "image/jpeg")).unwrap_or(nf)
+            drop(br);
+            wallpaper::serve(b, &root, id).unwrap_or(nf)
         }
         h if PAGES.contains(&h) => read(root.join(format!("pages/{h}.html"))).map(|d| text(d, "text/html; charset=utf-8")).unwrap_or(nf),
         _ => nf,
@@ -834,7 +840,10 @@ fn build_state(br: &Br) -> Value {
         json!({"level":"internal","label":""})
     };
     let bookmarked = br.bookmarks.iter().any(|b| b["url"].as_str() == Some(&url) && !b["deleted"].as_bool().unwrap_or(false));
-    let e = engine(&br.settings, None);
+    let e = match &br.x.engine_temp {
+        Some(id) => br.settings["search"]["engines"].as_array().and_then(|l| l.iter().find(|x| x["id"].as_str() == Some(id)).cloned()).unwrap_or_else(|| engine(&br.settings, None)),
+        None => engine(&br.settings, None),
+    };
     let origin = {
         let u = e["url"].as_str().unwrap_or("").replace("%s", "x");
         let scheme = u.split("://").next().unwrap_or("https");
@@ -861,6 +870,10 @@ fn build_state(br: &Br) -> Value {
         .collect();
     let dls: Vec<Value> = br.downloads.iter().rev().take(5).cloned().collect();
     let shown = if url.starts_with("my://start") { String::new() } else { url.clone() };
+    let site_ok = {
+        let k = extra::site_key(&url);
+        !k.is_empty() && extra::site_allowed(&br.settings, &k)
+    };
     json!({
         "activeId": br.active,
         "url": url,
@@ -894,7 +907,7 @@ fn build_state(br: &Br) -> Value {
         "home": {"avail": br.x.home.active || br.x.home.ready || s_bool(&br.settings, "general.homeNetwork", false), "on": br.x.home.active, "ready": br.x.home.ready},
         "reader": {"avail": act.is_some_and(|t| t.readable), "on": act.is_some_and(|t| t.reader_on)},
         "exts": [],
-        "siteAllowed": false,
+        "siteAllowed": site_ok,
         "private": act.is_some_and(|t| t.private),
         "downloadCount": br.downloads.len(),
         "downloads": dls,
@@ -978,9 +991,19 @@ fn raise(v: &wry::WebView) {
             let _ = SetWindowPos(v.hwnd(), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = v;
+        // test builds: last child of the GtkFixed draws on top
+        use gtk::prelude::*;
+        use wry::WebViewExtUnix;
+        let w = v.webview();
+        FIXED.with(|f| {
+            if let Some(fx) = f.borrow().as_ref() {
+                let (x, y) = (fx.child_x(&w), fx.child_y(&w));
+                fx.remove(&w);
+                fx.put(&w, x, y);
+            }
+        });
     }
 }
 
@@ -1220,6 +1243,29 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
     view
 }
 
+/// Give a tab a new web view at its current address (it picks up the current blocker script).
+pub fn renew_view(b: &B, id: u32) {
+    let Some((url, private, active)) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.url.clone(), t.private, t.id == b.borrow().active)) else { return };
+    let pr = page_rect(b);
+    let view = make_view(b, &format!("tab:{id}"), &url, private, false, pr, active);
+    let old = {
+        let mut br = b.borrow_mut();
+        br.tabs.iter_mut().find(|t| t.id == id).map(|t| {
+            t.loading = true;
+            std::mem::replace(&mut t.view, view.clone())
+        })
+    };
+    if let Some(o) = old {
+        let _ = o.set_visible(false);
+    }
+    raise_overlay(b);
+    lock::keep_on_top(b);
+    if active {
+        view.grab_focus();
+    }
+    push(b);
+}
+
 fn raise_overlay(b: &B) {
     let ov = b.borrow().overlay_v.clone();
     raise(&ov);
@@ -1277,8 +1323,21 @@ pub fn close_tab(b: &B, id: u32) {
     schedule_save(b);
 }
 
+pub fn go_text(b: &B, text: &str) {
+    go(b, text)
+}
+
 fn go(b: &B, text: &str) {
-    let url = normalize(&b.borrow().settings, text);
+    let temp = b.borrow_mut().x.engine_temp.take();
+    let url = match temp {
+        Some(e) => {
+            let mut s = b.borrow().settings.clone();
+            s["search"]["default"] = json!(e);
+            normalize(&s, text)
+        }
+        None => normalize(&b.borrow().settings, text),
+    };
+    push(b);
     if let Some(v) = active_view(b) {
         v.load_uri(&url);
         v.grab_focus();
@@ -1638,6 +1697,9 @@ fn tab_menu(b: &B, id: u32) {
 }
 
 fn menu_cmd(b: &B, id: &str) {
+    if more::menu_cmd(b, id) {
+        return;
+    }
     if let Some(u) = id.strip_prefix("open:") {
         new_tab(b, Some(u), false, false);
         return;
@@ -1708,9 +1770,7 @@ fn menu_cmd(b: &B, id: &str) {
         }
         "lock" => lock::lock_now(b),
         "sync:now" => sync::start(b, None),
-        "wizard" => {
-            new_tab(b, Some("my://welcome"), false, false);
-        }
+        "wizard" => wizard::open(b),
         _ => {
             if let Some(p) = id.strip_prefix("profile:") {
                 let _ = extra::invoke(b, "profiles:open", &[json!(p)]);
@@ -1859,7 +1919,7 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
                 pw::page_send(b, id, &ch, &args);
                 return;
             }
-            if !matches!(ch.as_str(), "reader:found" | "reader:toggled" | "find:count") {
+            if !matches!(ch.as_str(), "reader:found" | "reader:toggled" | "find:count" | "zoom:ctrl-wheel") {
                 return;
             }
         }
@@ -1872,6 +1932,8 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
             || homenet::async_invoke(b, &ch, &args, src, id)
             || addprofile::async_invoke(b, &ch, &args, src, id)
             || lock::async_invoke(b, &ch, &args, src, id)
+            || wizard::async_invoke(b, &ch, &args, src, id)
+            || wallpaper::async_invoke(b, &ch, &args, src, id)
         {
             return;
         }
@@ -1883,7 +1945,7 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
         if let Some(v) = view_for(b, src) {
             v.run_js(&format!("window.__res({id},{});", r));
         }
-    } else if !extra::send(b, &ch, &args, src) {
+    } else if !extra::send(b, &ch, &args, src) && !more::send(b, &ch, &args) {
         send(b, &ch, &args);
     }
 }
@@ -2111,6 +2173,7 @@ window.find(q,false,{back},true,false,false,false);window.ipc.postMessage(JSON.s
             }
         }
         "win:min" => b.borrow().win.set_minimized(true),
+        "clip:set" => more::set_clipboard(&arg_str(a, 0)),
         "win:drag" => {
             let _ = b.borrow().win.drag_window();
         }
@@ -2166,6 +2229,10 @@ fn bookmark_remove(b: &B, url: &str) {
     }
 }
 
+pub fn invoke_pub(b: &B, ch: &str, a: &[Value]) -> Value {
+    invoke(b, ch, a)
+}
+
 fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
     if let Some(v) = data::invoke(b, ch, a) {
         return v;
@@ -2183,6 +2250,15 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
         return v;
     }
     if let Some(v) = addprofile::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = wizard::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = wallpaper::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = more::invoke(b, ch, a) {
         return v;
     }
     if let Some(v) = extra::invoke(b, ch, a) {
@@ -2460,6 +2536,7 @@ fn listen_instances(l: std::net::TcpListener, proxy: EventLoopProxy<Ev>) {
 }
 
 fn main() {
+    wizard::finish_reset();
     let root = find_root();
     let data = data_dir();
     let instance = single_instance(&data);
@@ -2604,6 +2681,9 @@ fn main() {
         }
     }
 
+    if std::env::args().any(|a| a == "--welcome") {
+        wizard::open(&b);
+    }
     if debug() {
         let bp = b.clone();
         glib::timeout_add_local(Duration::from_secs(3), move || {
