@@ -2477,7 +2477,9 @@ fn on_event(b: &B, ev: Ev) {
             push(b);
         }
         Ev::Load { src, started, url } => {
-            if debug() {
+            if src.starts_with("tab:") {
+                dl::log(&format!("load {src} {} {url}", if started { "started" } else { "finished" }));
+            } else if debug() {
                 eprintln!("load {src} {started} {url}");
             }
             let url = from_engine(&url);
@@ -2572,7 +2574,12 @@ fn on_event(b: &B, ev: Ev) {
             }
             push(b);
         }
-        Ev::DlProgress { path, received, total, state } => dl::progress(b, &path, received, total, &state),
+        Ev::DlProgress { path, received, total, state } => {
+            if state != "progressing" {
+                dl::log(&format!("download -> {state} {received}/{total} {path}"));
+            }
+            dl::progress(b, &path, received, total, &state)
+        }
         Ev::Menu(id) => menu_cmd(b, &id),
         Ev::Remote(args) => {
             {

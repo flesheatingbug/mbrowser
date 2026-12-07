@@ -4,6 +4,26 @@
 
 use super::*;
 
+/// A line in `mbrowser.log` in the profile folder (Main menu > More Tools > Open log file); kept under 2 MB.
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let f = data_dir().join("mbrowser.log");
+    if std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0) > 2_000_000 {
+        let _ = std::fs::rename(&f, f.with_extension("old.log"));
+    }
+    if let Ok(mut h) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let secs = now_ms() / 1000;
+        let _ = writeln!(h, "{:02}:{:02}:{:02} {msg}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    }
+    if debug() {
+        eprintln!("{msg}");
+    }
+}
+
+pub fn log_path() -> PathBuf {
+    data_dir().join("mbrowser.log")
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -50,6 +70,14 @@ mod imp {
                 let _ = std::fs::create_dir_all(&dir);
                 let path = unique_path(&dir, &name);
                 let key = path.to_string_lossy().to_string();
+                {
+                    let mut mime = windows::core::PWSTR::null();
+                    let _ = op.MimeType(&mut mime);
+                    let mut cd = windows::core::PWSTR::null();
+                    let _ = op.ContentDisposition(&mut cd);
+                    let (_, total) = bytes(&op);
+                    log(&format!("download start {url} suggested={} -> {key} mime={} disposition={} size={total}", suggested.display(), webview2_com::take_pwstr(mime), webview2_com::take_pwstr(cd)));
+                }
                 args.SetResultFilePath(&windows::core::HSTRING::from(key.as_str()))?;
                 args.SetHandled(true)?;
                 OPS.with(|m| m.borrow_mut().insert(key.clone(), op.clone()));
@@ -71,10 +99,12 @@ mod imp {
                         // show its own download list, where the user can keep it
                         if total > 0 && got >= total && !asked.get() {
                             asked.set(true);
+                            log(&format!("download all bytes in ({got}) {k2}"));
                             let k = k2.clone();
                             let c9 = c9.clone();
                             glib::timeout_add_local_once(Duration::from_secs(3), move || {
                                 if OPS.with(|m| m.borrow().contains_key(&k)) {
+                                    log(&format!("download still not finished 3 s after the last byte, opening the download list {k}"));
                                     if let Some(c9) = &c9 {
                                         let _ = c9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
                                         let _ = c9.OpenDefaultDownloadDialog();
@@ -102,6 +132,13 @@ mod imp {
                         let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
                         op.State(&mut st)?;
                         let (got, total) = bytes(&op);
+                        {
+                            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                            let _ = op.InterruptReason(&mut reason);
+                            let mut can = windows::core::BOOL::default();
+                            let _ = op.CanResume(&mut can);
+                            log(&format!("download state {} reason={} ({}) canResume={} bytes={got}/{total} {k3}", st.0, reason.0, reason_text(reason), can.as_bool()));
+                        }
                         if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                             OPS.with(|m| m.borrow_mut().remove(&k3));
                             let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total: total.max(got), state: "completed".into() });
@@ -116,6 +153,7 @@ mod imp {
                                 let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "paused".into() });
                             } else if !canceled && can.as_bool() && tries.get() < 5 {
                                 tries.set(tries.get() + 1);
+                                log(&format!("download resume attempt {} {k3}", tries.get()));
                                 let _ = op.Resume();
                             } else {
                                 OPS.with(|m| m.borrow_mut().remove(&k3));

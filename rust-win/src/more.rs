@@ -418,6 +418,7 @@ pub fn main_menu(b: &B) {
             it("Full Screen", "mm:full", Some("F11")),
             Mi::Item("View Page Source".into(), "mm:source".into(), Some("Ctrl+U"), web),
             it("Developer Tools", "devtools", Some("F12")),
+            it("Open Log File", "mm:log", None),
             Mi::Sep,
             it("Profiles", "open:my://settings#profiles", None),
             it("Library", "open:my://library", None),
@@ -462,6 +463,14 @@ pub fn main_cmd(b: &B, id: &str) -> bool {
         "palette" => open_palette(b),
         "full" => key(b, "F11"),
         "source" => key(b, "c:u"),
+        "log" => {
+            let f = dl::log_path();
+            dl::log("log opened from the menu");
+            #[cfg(windows)]
+            let _ = std::process::Command::new("notepad.exe").arg(&f).spawn();
+            #[cfg(not(windows))]
+            let _ = std::process::Command::new("xdg-open").arg(&f).spawn();
+        }
         "updates" => {
             flash_status(b, "Checking for updates…");
             update::check_and_install(b);
