@@ -3509,7 +3509,7 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
                 }
                 // the toolbar button disappears once the list is empty
                 "remove" => b.borrow_mut().downloads.retain(|d| d["id"].as_u64() != Some(id) || d["state"] == "progressing"),
-                "removeAll" => b.borrow_mut().downloads.retain(|d| d["state"] == "progressing"),
+                "removeAll" => b.borrow_mut().downloads.retain(|d| d["state"] == "progressing" || d["state"] == "paused"),
                 _ => {}
             }
             push(b);

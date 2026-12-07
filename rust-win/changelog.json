@@ -2,8 +2,9 @@
   {
     "date": "2026-12-07",
     "items": [
+      "More than one window: drag a tab off the tab strip to give it its own window (or onto another window's tabs to move it there), New Window (Ctrl+N) in the menu, and Move to new window on a tab's right-click menu. Every window comes back with Restore the last session.",
+      "The downloads list has a Clear finished button.",
       "Fixed a crash (\"event handler is re-entrant\") that could happen anywhere, often in Settings.",
-      "The downloads list drops down from the toolbar button when a download starts, as in Edge, in your theme's colours.",
       "The download whoosh can no longer leave an invisible layer over the page that blocked clicks.",
       "Downloads are now fetched by mbrowser itself (with the page's cookies), written as name.part until they finish and then renamed, like Chrome and Firefox. Pause keeps the .part file and Resume carries on from there; a dropped connection retries by itself.",
       "Downloads that reach 100% but never finish (a fault in the current WebView2) are now finished by mbrowser itself; Edge's own download list no longer pops up.",

@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('api', {
   tabMenu: send('tab:menu'),
   tabStripMenu: send('tab:strip-menu'),
   moveTab: send('tab:move'),
+  tearOffTab: send('tab:tearoff'),
   dragEnd: send('tab:dragend'),
   authSubmit: send('auth:submit'),
   dragStart: send('tab:dragstart'),

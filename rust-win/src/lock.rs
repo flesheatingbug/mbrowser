@@ -142,6 +142,14 @@ pub fn lock_now(b: &B) {
     if lock_pw(b).is_some() && !b.borrow().x.vault.is_device() {
         b.borrow_mut().x.vault.lock();
     }
+    // every window gets the cover; the current one last, so it keeps the keyboard
+    let cur = b.borrow().wid;
+    for w in crate::wins::all_wids(b).into_iter().filter(|w| *w != cur).chain([cur]) {
+        crate::wins::in_win(b, w, || cover(b));
+    }
+}
+
+fn cover(b: &B) {
     if b.borrow().mode.is_some() {
         hide_overlay(b, false);
     }
@@ -157,7 +165,7 @@ pub fn lock_now(b: &B) {
         }
         None => {
             let frameless = if b.borrow().frameless { "1" } else { "0" };
-            let v = make_view(b, "lock", &format!("my://chrome/lock.html?frameless={frameless}"), false, true, full_rect(b), true);
+            let v = make_view(b, &crate::wins::sname("lock", b.borrow().wid), &format!("my://chrome/lock.html?frameless={frameless}"), false, true, full_rect(b), true);
             b.borrow_mut().lock_v = Some(v.clone());
             v
         }
@@ -195,13 +203,16 @@ pub fn unlock_now(b: &B) {
         return;
     }
     LOCKED.with(|l| l.set(false));
-    if let Some(v) = b.borrow().lock_v.clone() {
-        let _ = v.set_visible(false);
-    }
-    let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
-    for v in views {
-        v.run_js(RESUME_JS);
-    }
+    crate::wins::for_each(b, || {
+        if let Some(v) = b.borrow().lock_v.clone() {
+            let _ = v.set_visible(false);
+        }
+        let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
+        for v in views {
+            v.run_js(RESUME_JS);
+        }
+        push(b);
+    });
     if let Some(v) = active_view(b) {
         v.grab_focus();
     }

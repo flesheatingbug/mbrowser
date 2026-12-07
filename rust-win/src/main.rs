@@ -22,6 +22,7 @@ mod sync;
 mod thumbs;
 mod dl;
 mod dlown;
+mod wins;
 mod update;
 mod vault;
 mod wallpaper;
@@ -254,7 +255,7 @@ pub struct Br {
     suggest: Vec<Value>,
     sel: i64,
     typed: String,
-    push_pending: bool,
+    push_pending: Vec<u32>,
     save_pending: bool,
     dl_next: u64,
     menu: Option<muda::Menu>,
@@ -263,6 +264,10 @@ pub struct Br {
     /// our own title bar (no Windows frame); appearance.nativeTitleBar turns the frame back on
     frameless: bool,
     x: Ext,
+    /// this window's number (1 = the first); the other windows wait in `others` (wins.rs)
+    wid: u32,
+    others: Vec<wins::WinPart>,
+    next_wid: u32,
 }
 
 pub type B = Rc<RefCell<Br>>;
@@ -405,14 +410,23 @@ fn save_all(br: &Br) {
     write_json(&br.data.join("bookmarks.json"), &Value::Array(br.bookmarks.clone()));
     let h = br.history.len().saturating_sub(20000);
     write_json(&br.data.join("history.json"), &Value::Array(br.history[h..].to_vec()));
-    let tabs: Vec<Value> = br
-        .tabs
-        .iter()
-        .filter(|t| !t.private && is_web(&t.url))
-        .map(|t| json!({"url": t.url, "pinned": t.pinned, "title": t.custom, "group": t.group}))
-        .collect();
-    if !tabs.is_empty() {
-        write_json(&br.data.join("session.json"), &json!({"tabs": tabs}));
+    // every window: session.json `windows[].tabs`, and `tabs` = the first window (older builds read that)
+    let mut windows: Vec<Value> = vec![];
+    let mut cur_w = 0u32;
+    for (w, t) in wins::all_tabs(br) {
+        if t.private || !is_web(&t.url) {
+            continue;
+        }
+        if windows.is_empty() || w != cur_w {
+            windows.push(json!({"tabs": []}));
+            cur_w = w;
+        }
+        if let Some(a) = windows.last_mut().and_then(|x| x["tabs"].as_array_mut()) {
+            a.push(json!({"url": t.url, "pinned": t.pinned, "title": t.custom, "group": t.group}));
+        }
+    }
+    if !windows.is_empty() {
+        write_json(&br.data.join("session.json"), &json!({"tabs": windows[0]["tabs"], "windows": windows}));
     }
     data::save_files(br);
 }
@@ -823,7 +837,7 @@ pub fn notify_pages(b: &B, p: &str) {
     if !p.is_empty() && !(p.starts_with("appearance") || p.starts_with("startPage.wallpaper") || p == "startPage") {
         return;
     }
-    let views: Vec<WebView> = b.borrow().tabs.iter().filter(|t| t.url.starts_with("my:")).map(|t| t.view.clone()).collect();
+    let views: Vec<WebView> = wins::all_tabs(&b.borrow()).into_iter().filter(|(_, t)| t.url.starts_with("my:")).map(|(_, t)| t.view.clone()).collect();
     for v in views {
         emit(&v, "settings:changed", json!([p]));
     }
@@ -940,6 +954,7 @@ fn build_state(br: &Br) -> Value {
         "fxOverlay": true,
         "pointerTabDrag": true,
         "dlPanel": true,
+        "multiWindow": true,
         "tabs": tabs,
     })
 }
@@ -962,14 +977,24 @@ fn push_now(b: &B) {
 }
 
 pub fn push(b: &B) {
-    if b.borrow().push_pending {
+    let first = {
+        let mut br = b.borrow_mut();
+        let w = br.wid;
+        if br.push_pending.contains(&w) {
+            return;
+        }
+        br.push_pending.push(w);
+        br.push_pending.len() == 1
+    };
+    if !first {
         return;
     }
-    b.borrow_mut().push_pending = true;
     let b = b.clone();
     glib::timeout_add_local_once(Duration::from_millis(40), move || {
-        b.borrow_mut().push_pending = false;
-        push_now(&b);
+        let wins: Vec<u32> = std::mem::take(&mut b.borrow_mut().push_pending);
+        for w in wins {
+            wins::in_win(&b, w, || push_now(&b));
+        }
     });
 }
 
@@ -1026,13 +1051,11 @@ fn raise(v: &wry::WebView) {
         use gtk::prelude::*;
         use wry::WebViewExtUnix;
         let w = v.webview();
-        FIXED.with(|f| {
-            if let Some(fx) = f.borrow().as_ref() {
-                let (x, y) = (fx.child_x(&w), fx.child_y(&w));
-                fx.remove(&w);
-                fx.put(&w, x, y);
-            }
-        });
+        if let Some(fx) = w.parent().and_then(|p| p.downcast::<gtk::Fixed>().ok()) {
+            let (x, y) = (fx.child_x(&w), fx.child_y(&w));
+            fx.remove(&w);
+            fx.put(&w, x, y);
+        }
     }
 }
 
@@ -1162,7 +1185,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         });
     }
     if chrome {
-        wb = wb.with_transparent(src == "overlay");
+        wb = wb.with_transparent(wins::split_src(src).0 == "overlay");
     }
     #[cfg(not(windows))]
     if !chrome {
@@ -1240,19 +1263,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         use gtk::prelude::*;
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
-        let fixed = FIXED.with(|f| {
-            f.borrow_mut()
-                .get_or_insert_with(|| {
-                    let fx = gtk::Fixed::new();
-                    fx.set_vexpand(true);
-                    fx.set_hexpand(true);
-                    let vbox = win.default_vbox().expect("no vbox");
-                    vbox.pack_start(&fx, true, true, 0);
-                    fx.show_all();
-                    fx
-                })
-                .clone()
-        });
+        let fixed = wins::fixed_for(win);
         let v = wb.build_gtk(&fixed).expect("could not create a web view");
         let _ = v.set_bounds(bounds);
         v
@@ -1267,7 +1278,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static FIXED: RefCell<Option<gtk::Fixed>> = const { RefCell::new(None) };
+    static FIXED: RefCell<std::collections::HashMap<tao::window::WindowId, gtk::Fixed>> = RefCell::new(Default::default());
 }
 
 pub fn debug() -> bool {
@@ -1403,7 +1414,8 @@ pub fn switch_tab(b: &B, id: u32) {
 
 pub fn close_tab(b: &B, id: u32) {
     // the last tab leaves a fresh speed dial instead of closing the window (tabs.lastTabSpeedDial)
-    let last = b.borrow().tabs.len() == 1 && b.borrow().tabs[0].id == id;
+    // (only in the last window: another window just closes with its last tab)
+    let last = b.borrow().tabs.len() == 1 && b.borrow().tabs[0].id == id && b.borrow().others.is_empty();
     if last && s_bool(&b.borrow().settings, "tabs.lastTabSpeedDial", true) {
         new_tab(b, Some("my://start"), false, false);
     }
@@ -1419,8 +1431,8 @@ pub fn close_tab(b: &B, id: u32) {
     };
     dl::park(gone);
     if empty {
-        save_all(&b.borrow());
-        quit();
+        let w = b.borrow().wid;
+        wins::close_window(b, w);
         return;
     }
     if let Some(n) = next {
@@ -1763,6 +1775,7 @@ fn tab_menu(b: &B, id: u32) {
         ("Duplicate", f("dup")),
         (if pinned { "Unpin tab" } else { "Pin tab" }, f("pin")),
         (if muted { "Unmute tab" } else { "Mute tab" }, f("mute")),
+        ("Move to new window", f("tonew")),
     ];
     if grouped {
         items.push(("Unstack tabs", f("unstack")));
@@ -1787,6 +1800,11 @@ fn menu_cmd(b: &B, id: &str) {
             "reload" => {
                 if let Some((v, _)) = view {
                     let _ = v.reload();
+                }
+            }
+            "tonew" => {
+                if b.borrow().tabs.len() > 1 {
+                    wins::request(wins::NewWin { tab: Some(n), at: None, urls: vec![] });
                 }
             }
             "dup" => {
@@ -1821,6 +1839,7 @@ fn menu_cmd(b: &B, id: &str) {
         "newtab" => {
             new_tab(b, None, false, false);
         }
+        "newwindow" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![] }),
         "privatetab" => {
             new_tab(b, None, true, false);
         }
@@ -1911,6 +1930,7 @@ fn key(b: &B, k: &str) {
             focus_url(b);
         }
         "cs:t" => reopen_closed(b),
+        "c:n" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![] }),
         "cs:n" | "cs:p" => {
             new_tab(b, None, true, false);
         }
@@ -1960,6 +1980,9 @@ pub fn arg_str(a: &[Value], i: usize) -> String {
 }
 
 pub fn view_for(b: &B, src: &str) -> Option<WebView> {
+    if src.contains('@') || src.starts_with("tab:") {
+        return wins::view_any(b, src);
+    }
     let br = b.borrow();
     match src {
         "tabs" => Some(br.tabs_v.clone()),
@@ -2077,6 +2100,19 @@ fn send(b: &B, ch: &str, a: &[Value]) {
             }
         }
         "tab:strip-menu" => popup(b, &[("New tab", "newtab".into()), ("Reopen closed tab", "reopen".into())]),
+        "tab:tearoff" => {
+            // a tab dragged off the strip: onto another window's strip = move it there, else a new window
+            if let Some(id) = a.first().and_then(|v| v.as_u64()).map(|v| v as u32) {
+                let sf = b.borrow().win.scale_factor();
+                let x = a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) * sf;
+                let y = a.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) * sf;
+                if let Some(w) = wins::strip_at(b, x, y) {
+                    wins::move_tab(b, id, w);
+                } else if b.borrow().tabs.len() > 1 {
+                    wins::request(wins::NewWin { tab: Some(id), at: Some((x, y)), urls: vec![] });
+                }
+            }
+        }
         "tab:move" => {
             if let Some(id) = a.first().and_then(|v| v.as_u64()) {
                 let before = a.get(1).and_then(|v| v.as_u64());
@@ -2276,8 +2312,8 @@ window.find(q,false,{back},true,false,false,false);window.ipc.postMessage(JSON.s
             b.borrow().win.set_maximized(!m);
         }
         "win:close" => {
-            save_all(&b.borrow());
-            quit();
+            let w = b.borrow().wid;
+            wins::close_window(b, w);
         }
         "panel:open" => {
             let u = arg_str(a, 0);
@@ -2470,7 +2506,7 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
                     push(b);
                 }
                 ("removeAll", _) => {
-                    b.borrow_mut().downloads.retain(|d| d["state"] == "progressing");
+                    b.borrow_mut().downloads.retain(|d| d["state"] == "progressing" || d["state"] == "paused");
                     push(b);
                 }
                 _ => {}
@@ -2506,6 +2542,7 @@ fn on_event(b: &B, ev: Ev) {
     match ev {
         Ev::Tick => {}
         Ev::Ipc { src, uri, body } => {
+            wins::route(b, &src);
             if debug() {
                 eprintln!("ipc {src} {uri} {}", body.chars().take(200).collect::<String>());
             }
@@ -2518,6 +2555,7 @@ fn on_event(b: &B, ev: Ev) {
             answer_proto(b, &uri, resp)
         }
         Ev::Title { tab, title } => {
+            wins::route(b, &format!("tab:{tab}"));
             let url = b.borrow().tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone()).unwrap_or_default();
             // WebKit reports the address as the title until the page names itself
             let title = if from_engine(&title) == url { String::new() } else { title };
@@ -2531,13 +2569,14 @@ fn on_event(b: &B, ev: Ev) {
             push(b);
         }
         Ev::Load { src, started, url } => {
+            wins::route(b, &src);
             if src.starts_with("tab:") {
                 dl::log(&format!("load {src} {} {url}", if started { "started" } else { "finished" }));
             } else if debug() {
                 eprintln!("load {src} {started} {url}");
             }
             let url = from_engine(&url);
-            if src == "lock" {
+            if wins::split_src(&src).0 == "lock" {
                 if !started {
                     lock::lock_loaded(b);
                 }
@@ -2547,7 +2586,7 @@ fn on_event(b: &B, ev: Ev) {
                 // a chrome page finished loading: give it the state
                 if !started && debug() {
                     let br = b.borrow();
-                    let v = match src.as_str() { "tabs" => &br.tabs_v, "toolbar" => &br.tool_v, "status" => &br.status_v, _ => &br.overlay_v };
+                    let v = match wins::split_src(&src).0 { "tabs" => &br.tabs_v, "toolbar" => &br.tool_v, "status" => &br.status_v, _ => &br.overlay_v };
                     let _ = v.evaluate_script("window.ipc.postMessage(JSON.stringify({k:'err',m:'probe '+innerWidth+'x'+innerHeight+' bg='+getComputedStyle(document.body).backgroundColor+' tabs='+document.querySelectorAll('.tab').length+' txt='+document.body.innerText.slice(0,80)}))");
                 }
                 if !started {
@@ -2617,11 +2656,6 @@ fn on_event(b: &B, ev: Ev) {
             let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             b.borrow_mut().downloads.push(json!({"id": id, "name": name, "url": url, "total": 0, "received": 0, "state": "progressing", "path": path.to_string_lossy(), "started": now_ms()}));
             push(b);
-            // as in Edge: the downloads list drops down from the button when a download starts (after the whoosh)
-            if b.borrow().mode.is_none() {
-                let tv = b.borrow().tool_v.clone();
-                let _ = tv.evaluate_script("setTimeout(()=>{const d=document.getElementById('dlbtn');if(d&&typeof lastState!=='undefined'&&lastState&&lastState.dlPanel&&d.offsetParent)d.click()},900)");
-            }
         }
         Ev::DlDone { url, path, ok } => {
             let p = path.map(|p| p.to_string_lossy().to_string());
@@ -2639,8 +2673,12 @@ fn on_event(b: &B, ev: Ev) {
             }
             dl::progress(b, &path, received, total, &state)
         }
-        Ev::Menu(id) => menu_cmd(b, &id),
+        Ev::Menu(id) => {
+            wins::use_focused(b);
+            menu_cmd(b, &id)
+        }
         Ev::Remote(args) => {
+            wins::use_focused(b);
             {
                 let br = b.borrow();
                 br.win.set_minimized(false);
@@ -2830,13 +2868,16 @@ fn main() {
         suggest: vec![],
         sel: -1,
         typed: String::new(),
-        push_pending: false,
+        push_pending: vec![],
         save_pending: false,
         dl_next: 0,
         menu: None,
         lock_v: None,
         frameless,
         x: Ext::default(),
+        wid: 1,
+        others: vec![],
+        next_wid: 1,
     };
     let b: B = Rc::new(RefCell::new(br));
     #[cfg(windows)]
@@ -2861,22 +2902,15 @@ fn main() {
         }
     } else {
         let restore = std::env::args().any(|a| a == "--restore") || s_str(&b.borrow().settings, "general.startup") == "restore" || s_bool(&b.borrow().settings, "general.restore", false);
-        let saved = read_json(&data.join("session.json")).and_then(|v| v["tabs"].as_array().cloned()).unwrap_or_default();
+        let session = read_json(&data.join("session.json")).unwrap_or(json!({}));
+        let saved = session["tabs"].as_array().cloned().unwrap_or_default();
         if restore && !saved.is_empty() {
-            for t in &saved {
-                if let Some(u) = t["url"].as_str() {
-                    new_tab(&b, Some(u), false, true);
-                    let id = b.borrow().tabs.last().map(|x| x.id).unwrap_or(0);
-                    with_tab(&b, id, |x| {
-                        x.pinned = t["pinned"].as_bool().unwrap_or(false);
-                        x.custom = t["title"].as_str().map(|s| s.to_string());
-                        x.group = t["group"].as_str().map(|s| s.to_string());
-                    });
+            wins::restore_tabs(&b, &saved);
+            // the other windows open once the event loop runs
+            for w in session["windows"].as_array().map(|a| &a[1.min(a.len())..]).unwrap_or(&[]) {
+                if let Some(t) = w["tabs"].as_array().filter(|t| !t.is_empty()) {
+                    wins::request(wins::NewWin { tab: None, at: None, urls: t.clone() });
                 }
-            }
-            let first = b.borrow().tabs.first().map(|t| t.id);
-            if let Some(f) = first {
-                switch_tab(&b, f);
             }
         } else {
             new_tab(&b, None, false, false);
@@ -2910,13 +2944,16 @@ fn main() {
         });
     }
     let b2 = b.clone();
-    event_loop.run(move |event, _target, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         let b = &b2;
+        if let Event::WindowEvent { window_id, .. } = &event {
+            wins::route_window(b, *window_id);
+        }
         match event {
             Event::UserEvent(ev) => on_event(b, ev),
             // sizes given before the window was shown do not always stick (WebKitGTK): set them again
             Event::WindowEvent { event: WindowEvent::KeyboardInput { event: ref k, .. }, .. } if debug() => eprintln!("tao key {:?}", k.logical_key),
-            Event::WindowEvent { event: WindowEvent::Focused(f), .. } if debug() => eprintln!("tao focused {f}"),
+            Event::WindowEvent { event: WindowEvent::Focused(true), .. } => wins::focused(b),
             Event::NewEvents(tao::event::StartCause::Init) => {
                 layout(b);
                 let _ = b.borrow().overlay_v.set_visible(false);
@@ -2930,11 +2967,12 @@ fn main() {
                 push(b);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                save_all(&b.borrow());
-                quit();
+                let w = b.borrow().wid;
+                wins::close_window(b, w);
             }
             _ => {}
         }
+        wins::open_pending(target, b);
         let next = glib::run_due();
         if QUIT.with(|q| q.get()) {
             update::apply_on_quit();

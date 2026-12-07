@@ -368,6 +368,7 @@
     if (!PD.on && Math.abs(dx) < 6 && Math.abs(e.clientY - PD.y0) < 6) return;
     if (!PD.on) { PD.on = true; PD.el.classList.add('pdrag'); PD.el.style.zIndex = '5'; PD.el.style.position = 'relative'; }
     PD.el.style.transform = 'translateX(' + dx + 'px)';
+    PD.el.style.opacity = (lastState && lastState.multiWindow && (e.clientY > innerHeight + 24 || e.clientY < -24)) ? '.45' : '';
     const hit = ptrTarget(e.clientX, e.clientY);
     document.querySelectorAll('.dropbefore, .dropafter, .stackdrop').forEach((n) => n.classList.remove('dropbefore', 'dropafter', 'stackdrop'));
     if (!hit) { clearTimeout(PD.timer); PD.target = null; PD.stack = false; return; }
@@ -382,12 +383,14 @@
     const d = PD; PD = null;
     clearTimeout(d.timer);
     document.querySelectorAll('.dropbefore, .dropafter, .stackdrop').forEach((n) => n.classList.remove('dropbefore', 'dropafter', 'stackdrop'));
-    d.el.style.transform = ''; d.el.classList.remove('pdrag'); d.el.style.zIndex = ''; d.el.style.position = '';
+    d.el.style.transform = ''; d.el.style.opacity = ''; d.el.classList.remove('pdrag'); d.el.style.zIndex = ''; d.el.style.position = '';
     if (!d.on) return;
     // the click that ends a drag must not switch tabs
     window.addEventListener('click', (c) => { c.stopPropagation(); c.preventDefault(); }, { capture: true, once: true });
     if (cancel) return;
     const id = d.t.id, hit = d.target;
+    // dropped well above or below the tab strip: its own window (or another window's strip)
+    if (lastState && lastState.multiWindow && api.tearOffTab && (e.clientY > innerHeight + 24 || e.clientY < -24)) { api.tearOffTab(id, e.screenX, e.screenY); return; }
     if (hit && d.stack) { api.stackTab(id, Number(hit.n.dataset.id)); return; }
     if (hit) {
       // left half: before that tab; right half: before the one after it (or the end)

@@ -54,7 +54,9 @@
   #dlpanel .dbar { height:3px; border-radius:2px; background:var(--line); margin-top:5px; overflow:hidden; }
   #dlpanel .dbar i { display:block; height:100%; background:var(--accent); }
   #dlpanel .dx { opacity:0; } #dlpanel .dr:hover .dx { opacity:1; }
-  #dlpanel .df { border-top:1px solid var(--line); padding:10px 16px; color:var(--accent); cursor:pointer; }
+  #dlpanel .dfoot { display:flex; border-top:1px solid var(--line); }
+  #dlpanel .df { flex:1; padding:10px 16px; color:var(--accent); cursor:pointer; }
+  #dlpanel .df.dclr { flex:none; color:var(--muted); }
   #dlpanel .df:hover { background:var(--active); }
   #dlpanel .dempty { padding:18px 16px; color:var(--muted); }
   html, body { margin:0; height:100%; background:transparent; color:var(--fg); font:14px system-ui, sans-serif; overflow:hidden; }
@@ -776,7 +778,13 @@
       r.oncontextmenu = (e) => { e.preventDefault(); };
       L.append(r);
     }
-    const f = mk('div', 'df', 'See all downloads'); f.onclick = () => api.invoke('dlpanel:all'); P.append(f);
+    const f = mk('div', 'dfoot');
+    const sa = mk('div', 'df', 'See all downloads'); sa.onclick = () => api.invoke('dlpanel:all'); f.append(sa);
+    if (items.some((it) => it.state !== 'progressing' && it.state !== 'paused')) {
+      const cl = mk('div', 'df dclr', 'Clear finished'); cl.title = 'Remove finished, failed and cancelled downloads from the list';
+      cl.onclick = () => api.invoke('downloads:action', 0, 'removeAll').then(() => setTimeout(dlPanel, 100)); f.append(cl);
+    }
+    P.append(f);
     const want = hd.offsetHeight + Array.from(L.children).reduce((a, c) => a + c.offsetHeight, 0) + 8 + f.offsetHeight + 4;
     if (Math.abs(want - innerHeight) > 2) api.overlayResize(Math.min(want, (dlPanel.maxH || 600)), 380);
   }

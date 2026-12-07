@@ -307,7 +307,7 @@ pub fn start(b: &B, reply: Option<(String, u64)>) {
             pending.push(json!({"url": e["url"], "title": "", "time": e["time"].as_f64().unwrap_or(0.0).round(), "deleted": e["del"].as_bool().unwrap_or(false)}));
         }
         let del_sent: Vec<(String, u64)> = changes.iter().map(|e| (data::hkey(e), e["at"].as_u64().unwrap_or(0))).collect();
-        let tabs: Vec<Value> = br.tabs.iter().filter(|t| !t.private && is_web(&t.url)).map(|t| json!({"title": t.title, "url": t.url})).collect();
+        let tabs: Vec<Value> = crate::wins::all_tabs(&br).into_iter().map(|(_, t)| t).filter(|t| !t.private && is_web(&t.url)).map(|t| json!({"title": t.title, "url": t.url})).collect();
         br.x.syncing = true;
         br.x.sync_status = "Syncing…".into();
         Job {
@@ -440,7 +440,7 @@ fn finish(b: &B, res: Result<Outcome, String>) {
             data::save_files(&b.borrow());
             schedule_save(b);
             push(b);
-            let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
+            let views: Vec<WebView> = crate::wins::all_views(b);
             for v in views {
                 emit(&v, "bookmarks:changed", json!([]));
             }

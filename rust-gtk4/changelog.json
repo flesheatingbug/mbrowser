@@ -2,6 +2,7 @@
   {
     "date": "2026-12-07",
     "items": [
+      "The downloads list has a Clear finished button.",
       "Downloads ask where to save when Settings > Downloads > Ask where to save each file is on, and use the chosen downloads folder.",
       "The downloads button opens a list of recent downloads (open, show in folder, cancel, remove) with \"See all downloads\" for the full page."
     ]

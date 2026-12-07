@@ -153,7 +153,7 @@ pub fn touch(b: &B) {
         save_files(&br);
     }
     push(b);
-    let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
+    let views: Vec<WebView> = crate::wins::all_views(b);
     for v in views {
         emit(&v, "bookmarks:changed", json!([]));
     }
@@ -175,7 +175,7 @@ pub fn apply_setting(b: &B, path: &str, value: Value) {
         }
     }
     schedule_save(b);
-    push(b);
+    crate::wins::push_all(b);
     super::notify_pages(b, path);
     super::sync::sync_soon(b);
     super::extra::settings_changed(b, path);

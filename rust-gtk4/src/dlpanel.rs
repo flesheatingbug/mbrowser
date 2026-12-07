@@ -159,7 +159,7 @@ pub fn open(b: &B, btn: &gtk::Button) {
     col.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let all = link("See all downloads");
     all.set_halign(gtk::Align::Start);
-    all.set_margin_top(4);
+    all.set_hexpand(true);
     {
         let (b, pop) = (b.clone(), pop.clone());
         all.connect_clicked(move |_| {
@@ -167,7 +167,20 @@ pub fn open(b: &B, btn: &gtk::Button) {
             open_page(&b, "my://downloads");
         });
     }
-    col.append(&all);
+    let foot = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    foot.set_margin_top(4);
+    foot.append(&all);
+    let clear = link("Clear finished");
+    clear.set_tooltip_text(Some("Remove finished, failed and cancelled downloads from the list"));
+    {
+        let (b, list, pop) = (b.clone(), list.clone(), pop.clone());
+        clear.connect_clicked(move |_| {
+            act(&b, 0, "removeAll");
+            fill(&b, &list, &pop);
+        });
+    }
+    foot.append(&clear);
+    col.append(&foot);
 
     pop.set_child(Some(&col));
     pop.set_parent(btn);
