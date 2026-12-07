@@ -102,52 +102,72 @@ mod imp {
             &mut tok,
         );
 
-        // the end, or an interruption: resume where WebView2 allows it (a few times), else report it
+        // the end, or an interruption: resume where WebView2 allows it (a few times), else report it.
+        // The same check runs from StateChanged and from a 500 ms poll: after a Save dialog (deferral) WebView2
+        // sent no events at all for the operation, so the list stayed at "0 B / ?" though the file was saved.
         let p3 = p.clone();
         let k3 = key.clone();
         let tries = std::cell::Cell::new(0u32);
+        let seen = std::cell::Cell::new((-1i32, -1i32));
+        let check: std::rc::Rc<dyn Fn(&ICoreWebView2DownloadOperation)> = std::rc::Rc::new(move |op: &ICoreWebView2DownloadOperation| {
+            let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            if op.State(&mut st).is_err() {
+                return;
+            }
+            let (got, total) = bytes(op);
+            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+            let _ = op.InterruptReason(&mut reason);
+            if seen.get() == (st.0, reason.0) {
+                if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                    let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "progressing".into() });
+                }
+                return;
+            }
+            seen.set((st.0, reason.0));
+            let mut can = windows::core::BOOL::default();
+            let _ = op.CanResume(&mut can);
+            log(&format!("download state {} reason={} ({}) canResume={} bytes={got}/{total} {k3}", st.0, reason.0, reason_text(reason), can.as_bool()));
+            if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                OPS.with(|m| m.borrow_mut().remove(&k3));
+                let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total: total.max(got), state: "completed".into() });
+            } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                let paused_by_user = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
+                let canceled = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                if paused_by_user {
+                    let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "paused".into() });
+                } else if !canceled && can.as_bool() && tries.get() < 5 {
+                    tries.set(tries.get() + 1);
+                    log(&format!("download resume attempt {} {k3}", tries.get()));
+                    let _ = op.Resume();
+                } else {
+                    OPS.with(|m| m.borrow_mut().remove(&k3));
+                    let state = if canceled { "cancelled".to_string() } else { format!("interrupted:{}", reason_text(reason)) };
+                    let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state });
+                }
+            } else {
+                let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "progressing".into() });
+            }
+        });
+        let c1 = check.clone();
         let mut tok2 = 0i64;
         let _ = op.add_StateChanged(
             &StateChangedEventHandler::create(Box::new(move |op, _| {
-                let Some(op) = op else { return Ok(()) };
-                let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                op.State(&mut st)?;
-                let (got, total) = bytes(&op);
-                {
-                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                    let _ = op.InterruptReason(&mut reason);
-                    let mut can = windows::core::BOOL::default();
-                    let _ = op.CanResume(&mut can);
-                    log(&format!("download state {} reason={} ({}) canResume={} bytes={got}/{total} {k3}", st.0, reason.0, reason_text(reason), can.as_bool()));
-                }
-                if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                    OPS.with(|m| m.borrow_mut().remove(&k3));
-                    let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total: total.max(got), state: "completed".into() });
-                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                    let _ = op.InterruptReason(&mut reason);
-                    let paused_by_user = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
-                    let canceled = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
-                    let mut can = windows::core::BOOL::default();
-                    let _ = op.CanResume(&mut can);
-                    if paused_by_user {
-                        let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "paused".into() });
-                    } else if !canceled && can.as_bool() && tries.get() < 5 {
-                        tries.set(tries.get() + 1);
-                        log(&format!("download resume attempt {} {k3}", tries.get()));
-                        let _ = op.Resume();
-                    } else {
-                        OPS.with(|m| m.borrow_mut().remove(&k3));
-                        let state = if canceled { "cancelled".to_string() } else { format!("interrupted:{}", reason_text(reason)) };
-                        let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state });
-                    }
-                } else {
-                    let _ = p3.send_event(Ev::DlProgress { path: k3.clone(), received: got, total, state: "progressing".into() });
+                if let Some(op) = op {
+                    c1(&op);
                 }
                 Ok(())
             })),
             &mut tok2,
         );
+        let k4 = key.clone();
+        let op4 = op.clone();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            if !OPS.with(|m| m.borrow().contains_key(&k4)) {
+                return glib::ControlFlow::Break;
+            }
+            check(&op4);
+            if OPS.with(|m| m.borrow().contains_key(&k4)) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+        });
         Ok(())
     }
 
