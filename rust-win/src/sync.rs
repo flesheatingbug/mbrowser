@@ -2,13 +2,15 @@
 //! The network work runs on a thread; the results are merged on the GTK thread.
 
 use super::*;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64W;
 use std::sync::mpsc;
 
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build()
 }
 
-fn call(server: &str, token: &str, method: &str, path: &str, body: Option<&Value>, allow409: bool) -> Result<Value, String> {
+pub fn call(server: &str, token: &str, method: &str, path: &str, body: Option<&Value>, allow409: bool) -> Result<Value, String> {
     let url = format!("{}{}", server.trim_end_matches('/'), path);
     let req = agent().request(method, &url).set("authorization", &format!("Bearer {token}")).set("content-type", "application/json");
     let res = match body {
@@ -37,7 +39,7 @@ fn call(server: &str, token: &str, method: &str, path: &str, body: Option<&Value
     }
 }
 
-fn device_name(s: &Value) -> String {
+pub fn device_name(s: &Value) -> String {
     let d = s_str(s, "sync.device");
     if !d.is_empty() {
         return d;
@@ -58,6 +60,8 @@ pub fn init(b: &B) {
         br.x.b_rev = st["bRev"].as_i64().unwrap_or(0);
         br.x.h_rev = st["hRev"].as_i64().unwrap_or(0);
         br.x.h_pushed = st["hPushed"].as_f64().unwrap_or(0.0);
+        br.x.vault_ver = st["vaultVer"].clone();
+        br.x.vault_hash = st["vaultHash"].as_str().unwrap_or("").to_string();
         br.x.sync_status = if ready(&br.settings) { "Not synced yet".into() } else { "Sync not configured (Settings → Sync)".into() };
     }
     // a first sync shortly after start, then every few minutes
@@ -71,7 +75,14 @@ pub fn init(b: &B) {
 }
 
 fn save_state(br: &Br) {
-    write_json(&br.data.join("syncstate.json"), &json!({"bRev": br.x.b_rev, "hRev": br.x.h_rev, "hPushed": br.x.h_pushed}));
+    write_json(
+        &br.data.join("syncstate.json"),
+        &json!({"bRev": br.x.b_rev, "hRev": br.x.h_rev, "hPushed": br.x.h_pushed, "vaultVer": br.x.vault_ver, "vaultHash": br.x.vault_hash}),
+    );
+}
+
+pub fn save_state_b(b: &B) {
+    save_state(&b.borrow());
 }
 
 pub fn status(b: &B) -> String {
@@ -99,10 +110,15 @@ struct Job {
     items: Vec<Value>,
     b_rev: i64,
     pending: Vec<Value>,
+    /// the removals in `pending` (key, when they were made), marked sent once the server has them
+    del_sent: Vec<(String, u64)>,
     h_rev: i64,
     tabs: Vec<Value>,
     settings: bool,
     groups: Vec<(String, u64, Value)>,
+    vault: Option<vault::VJob>,
+    /// your own start-page photo (`wallpaper-custom`), synced through /api/wallpaper like the Android app
+    wp_file: PathBuf,
 }
 
 struct Outcome {
@@ -111,9 +127,40 @@ struct Outcome {
     h_items: Vec<Value>,
     h_rev: i64,
     pushed_to: f64,
+    del_sent: Vec<(String, u64)>,
     remote_tabs: Value,
     applied: Vec<(String, Value, u64)>,
     note: String,
+    vault: Option<(Option<String>, Result<vault::VOut, String>)>,
+    /// a newer photo came from the server
+    wp_new: bool,
+}
+
+/// The newer copy of your own wallpaper photo wins, in either direction. Returns true when it was downloaded.
+fn sync_wallpaper(j: &Job) -> Result<bool, String> {
+    let ms = |m: std::fs::Metadata| m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let local = std::fs::metadata(&j.wp_file).map(ms).unwrap_or(0);
+    let r = call(&j.server, &j.token, "GET", "/api/wallpaper", None, false)?;
+    let ru = r["updated"].as_u64().unwrap_or(0);
+    if local > ru {
+        let bytes = std::fs::read(&j.wp_file).map_err(|e| e.to_string())?;
+        let data = B64W.encode(&bytes);
+        if data.len() <= 3_000_000 {
+            call(&j.server, &j.token, "PUT", "/api/wallpaper", Some(&json!({"updated": local, "data": data})), false)?;
+        }
+        return Ok(false);
+    }
+    if ru > local {
+        if let Some(d) = r["data"].as_str().filter(|d| !d.is_empty()) {
+            let bytes = B64W.decode(d.trim()).map_err(|e| e.to_string())?;
+            std::fs::write(&j.wp_file, &bytes).map_err(|e| e.to_string())?;
+            if let Ok(f) = std::fs::File::options().write(true).open(&j.wp_file) {
+                let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(ru));
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn run(j: Job) -> Result<Outcome, String> {
@@ -124,7 +171,7 @@ fn run(j: Job) -> Result<Outcome, String> {
     let r = call(&j.server, &j.token, "POST", "/api/history", Some(&json!({"since": j.h_rev, "items": j.pending})), false)?;
     let h_items = r["items"].as_array().cloned().unwrap_or_default();
     let h_rev = r["rev"].as_i64().unwrap_or(j.h_rev);
-    let pushed_to = j.pending.iter().filter_map(|h| h["time"].as_f64()).fold(0.0, f64::max);
+    let pushed_to = j.pending.iter().filter(|h| h.get("deleted").is_none()).filter_map(|h| h["time"].as_f64()).fold(0.0, f64::max);
 
     call(&j.server, &j.token, "PUT", "/api/tabs", Some(&json!({"device": j.device, "tabs": j.tabs})), false)?;
     let remote = call(&j.server, &j.token, "GET", &format!("/api/tabs?exclude={}", pct(&j.device).replace('+', "%20")), None, false)?;
@@ -141,7 +188,11 @@ fn run(j: Job) -> Result<Outcome, String> {
             Err(e) => note = if e.contains("HTTP 404") { " (update the sync server to sync settings)".into() } else { format!(" (settings: {e})") },
         }
     }
-    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, remote_tabs, applied, note })
+    // the password vault (only ciphertext goes to the server)
+    let vault = j.vault.as_ref().map(|v| (v.local.clone(), vault::sync_worker(&j.server, &j.token, v)));
+    // a server without the wallpaper endpoint, or a failed transfer, must not fail the rest
+    let wp_new = sync_wallpaper(&j).unwrap_or(false);
+    Ok(Outcome { b_items, b_rev, h_items, h_rev, pushed_to, del_sent: j.del_sent, remote_tabs, applied, note, vault, wp_new })
 }
 
 fn sync_settings(j: &Job) -> Result<(Vec<(String, Value, u64)>, String), String> {
@@ -249,12 +300,25 @@ pub fn start(b: &B, reply: Option<(String, u64)>) {
         let pushed = br.x.h_pushed;
         let skip = br.history.len().saturating_sub(5000);
         let pending: Vec<Value> = br.history.iter().skip(skip).filter(|h| h["time"].as_f64().unwrap_or(0.0) > pushed && is_web(h["url"].as_str().unwrap_or(""))).map(|h| json!({"url": h["url"], "title": h["title"].as_str().unwrap_or("").chars().take(900).collect::<String>(), "time": h["time"].as_f64().unwrap_or(0.0).round()})).collect();
+        // removals and restores travel as explicit state changes so every device hears about them
+        let changes: Vec<Value> = br.x.hdel.iter().filter(|e| !e["sent"].as_bool().unwrap_or(false) && is_web(e["url"].as_str().unwrap_or(""))).take(5000).cloned().collect();
+        let mut pending = pending;
+        for e in &changes {
+            pending.push(json!({"url": e["url"], "title": "", "time": e["time"].as_f64().unwrap_or(0.0).round(), "deleted": e["del"].as_bool().unwrap_or(false)}));
+        }
+        let del_sent: Vec<(String, u64)> = changes.iter().map(|e| (data::hkey(e), e["at"].as_u64().unwrap_or(0))).collect();
         let tabs: Vec<Value> = br.tabs.iter().filter(|t| !t.private && is_web(&t.url)).map(|t| json!({"title": t.title, "url": t.url})).collect();
         br.x.syncing = true;
         br.x.sync_status = "Syncing…".into();
         Job {
             server: s_str(&br.settings, "sync.server"), token: s_str(&br.settings, "sync.token"), device: device_name(&br.settings),
-            items, b_rev: br.x.b_rev, pending, h_rev: br.x.h_rev, tabs, settings: !groups.is_empty(), groups,
+            items, b_rev: br.x.b_rev, pending, del_sent, h_rev: br.x.h_rev, tabs, settings: !groups.is_empty(), groups, wp_file: br.data.join("wallpaper-custom"),
+            vault: s_bool(&br.settings, "passwords.sync", true).then(|| vault::VJob {
+                local: br.x.vault.file_text(),
+                ver: br.x.vault_ver.clone(),
+                hash: br.x.vault_hash.clone(),
+                key: br.x.vault.key(),
+            }),
         }
     };
     let (tx, rx) = mpsc::channel::<Result<Outcome, String>>();
@@ -303,12 +367,41 @@ fn finish(b: &B, res: Result<Outcome, String>) {
                     }
                 }
                 br.x.b_rev = o.b_rev;
-                let seen: std::collections::HashSet<String> = br.history.iter().map(|h| format!("{}|{}", h["url"], h["time"])).collect();
-                for r in o.h_items {
-                    if is_web(r["url"].as_str().unwrap_or("")) && !seen.contains(&format!("{}|{}", r["url"], r["time"])) {
-                        br.history.push(r);
+                // our removals reached the server (unless changed again meanwhile)
+                if !o.del_sent.is_empty() {
+                    let sent: std::collections::HashMap<&str, u64> = o.del_sent.iter().map(|(k, at)| (k.as_str(), *at)).collect();
+                    for e in br.x.hdel.iter_mut() {
+                        if sent.get(data::hkey(e).as_str()).is_some_and(|at| e["at"].as_u64().unwrap_or(0) == *at) {
+                            e["sent"] = json!(true);
+                        }
                     }
                 }
+                let mut seen: std::collections::HashSet<String> = br.history.iter().map(data::hkey).collect();
+                let mine: std::collections::HashMap<String, bool> = br.x.hdel.iter().map(|e| (data::hkey(e), e["del"].as_bool().unwrap_or(false))).collect();
+                let mut new_tombs = vec![];
+                for r in o.h_items {
+                    if !is_web(r["url"].as_str().unwrap_or("")) {
+                        continue;
+                    }
+                    let k = data::hkey(&r);
+                    if r["deleted"].as_bool().unwrap_or(false) {
+                        // removed on another device (or by us earlier)
+                        if seen.remove(&k) {
+                            br.history.retain(|h| data::hkey(h) != k);
+                        }
+                        if !mine.contains_key(&k) {
+                            new_tombs.push(json!({"url": r["url"], "time": r["time"].as_f64().unwrap_or(0.0).round(), "at": now_ms(), "del": true, "sent": true}));
+                        }
+                        continue;
+                    }
+                    // we removed it: an older server copy must not bring it back
+                    if seen.contains(&k) || mine.get(&k).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    seen.insert(k);
+                    br.history.push(json!({"url": r["url"], "title": r["title"], "time": r["time"]}));
+                }
+                br.x.hdel.extend(new_tombs);
                 br.history.sort_by(|x, y| x["time"].as_f64().partial_cmp(&y["time"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
                 let n = br.history.len();
                 if n > 5000 {
@@ -320,6 +413,9 @@ fn finish(b: &B, res: Result<Outcome, String>) {
                 }
                 br.x.remote_tabs = o.remote_tabs;
             }
+            if let Some((sent, r)) = o.vault {
+                vault::sync_finish(b, sent, r);
+            }
             for (k, v, u) in &o.applied {
                 data::apply_group(b, k, v, *u);
                 if k == "startPage" {
@@ -328,6 +424,12 @@ fn finish(b: &B, res: Result<Outcome, String>) {
             }
             if dials {
                 data::migrate_dials(b);
+            }
+            super::apply_profile_meta(b, o.applied.iter().any(|a| a.0 == "profileMeta"));
+            if o.wp_new {
+                // open start pages reload the picture (wallpaperRev is part of the synced startPage group,
+                // so it is set without marking the group changed)
+                data::set_local(b, "startPage.wallpaperRev", json!(now_ms()));
             }
             {
                 let mut br = b.borrow_mut();
@@ -410,12 +512,12 @@ pub fn async_invoke(b: &B, ch: &str, a: &[Value], src: &str, id: u64) -> bool {
     }
 }
 
-fn login(server: &str, device: &str, o: &Value) -> Value {
+pub fn login(server: &str, device: &str, o: &Value) -> Value {
     if server.is_empty() {
         return json!({"error": "Enter the server address first."});
     }
     let url = format!("{}/api/auth/device-login", server.trim_end_matches('/'));
-    let body = json!({"username": o["username"], "password": o["password"], "totp": o["totp"], "profile": o["profile"], "device": device});
+    let body = json!({"username": o["username"], "password": o["password"], "totp": o["totp"], "profile": o["profile"], "create": o["create"].as_bool().unwrap_or(false), "list": o["list"].as_bool().unwrap_or(false), "device": device});
     let res = agent().post(&url).set("content-type", "application/json").send_string(&body.to_string());
     let (code, text) = match res {
         Ok(r) => (r.status(), r.into_string().unwrap_or_default()),

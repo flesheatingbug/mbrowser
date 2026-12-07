@@ -13,7 +13,11 @@
 
 mod data;
 mod extra;
+mod homenet;
+mod pw;
 mod sync;
+mod update;
+mod vault;
 
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -193,6 +197,24 @@ pub struct Ext {
     syncing: bool,
     remote_tabs: Value,
     filter: Option<String>,
+    /// history removed here (or heard of from the server): {url, time, at, del, sent}, history-del.json
+    hdel: Vec<Value>,
+    /// the password vault, and how its last sync went ({state, message})
+    vault: vault::Vault,
+    vault_sync: Value,
+    vault_ver: Value,
+    vault_hash: String,
+    /// the login form / save bubble state (Electron's pwPending, pwField, ...)
+    pw: pw::PwState,
+    /// home network mode (proxy port, on/off, set up)
+    home: homenet::Home,
+    /// self-update: what the release offers
+    upd: update::UpdState,
+    /// which overlay.html "pw" view is open (fill / save / unlock)
+    pw_view: String,
+    /// a short message in the status bar ("Password saved ✓")
+    status_text: String,
+    status_gen: u32,
 }
 
 pub struct Br {
@@ -231,6 +253,8 @@ pub type B = Rc<RefCell<Br>>;
 
 /// Things that happen inside the web views, delivered to the main loop.
 pub enum Ev {
+    #[allow(dead_code)]
+    Tick,
     Ipc { src: String, uri: String, body: String },
     Title { tab: u32, title: String },
     Load { src: String, started: bool, url: String },
@@ -490,7 +514,7 @@ fn shim(src: &str, preload: &str, chrome: bool) -> String {
         .replace("location.protocol === 'my:'", "(__mbMy)")
         .replace("(location.protocol === 'http:' || location.protocol === 'https:')", "(__mbWeb)")
         .replace("/^https?:$/.test(location.protocol)", "(__mbWeb)");
-    let gate = if chrome { "true" } else { "__mbMy" };
+    let gate = if chrome { "true" } else { "(__mbMy||__mbWeb)" };
     format!(
         r#"(function(){{
 var __mbMy=location.href.indexOf({prefix:?})===0,__mbWeb=/^https?:$/.test(location.protocol)&&!__mbMy;
@@ -687,6 +711,74 @@ fn favicon_of(url: &str) -> Value {
     }
 }
 
+fn logins_state(br: &Br, t: Option<&Tab>) -> Value {
+    let Some(t) = t else { return Value::Null };
+    if !br.x.vault.exists() || !is_web(&t.url) {
+        return Value::Null;
+    }
+    let unlocked = br.x.vault.unlocked();
+    let count = if unlocked { vault::origin_of(&t.url).map(|o| json!(br.x.vault.find_by_origin(&o).len())).unwrap_or(Value::Null) } else { Value::Null };
+    json!({"form": br.x.pw.has(t.id), "count": count, "locked": !unlocked})
+}
+
+/// A short message in the status bar.
+pub fn flash_status(b: &B, msg: &str) {
+    let gen = {
+        let mut br = b.borrow_mut();
+        br.x.status_text = msg.to_string();
+        br.x.status_gen += 1;
+        br.x.status_gen
+    };
+    push(b);
+    let b2 = b.clone();
+    glib::timeout_add_local_once(Duration::from_secs(4), move || {
+        if b2.borrow().x.status_gen == gen {
+            b2.borrow_mut().x.status_text.clear();
+            push(&b2);
+        }
+    });
+}
+
+/// Settings > Privacy > Clear browsing data: cookies and caches of the web engine.
+pub fn clear_web_data(b: &B, what: &str) {
+    if matches!(what, "cookies" | "cache" | "all") {
+        let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
+        if let Some(v) = views.first() {
+            let _ = v.clear_all_browsing_data();
+        }
+    }
+}
+
+/// Tell open my:// pages that settings changed (start pages follow wallpaper changes).
+pub fn notify_pages(b: &B, p: &str) {
+    if !p.is_empty() && !(p.starts_with("appearance") || p.starts_with("startPage.wallpaper") || p == "startPage") {
+        return;
+    }
+    let views: Vec<WebView> = b.borrow().tabs.iter().filter(|t| t.url.starts_with("my:")).map(|t| t.view.clone()).collect();
+    for v in views {
+        emit(&v, "settings:changed", json!([p]));
+    }
+}
+
+/// The profile's name, colour and picture sync as the settings group profileMeta.
+pub fn apply_profile_meta(b: &B, applied: bool) {
+    let id = extra::profile_id();
+    if !applied {
+        return;
+    }
+    let m = b.borrow().settings["profileMeta"].clone();
+    let mut o = json!({});
+    if let Some(c) = m["color"].as_str().filter(|c| !c.is_empty()) {
+        o["color"] = json!(c);
+    }
+    if let Some(a) = m["avatar"].as_str() {
+        o["avatar"] = json!(a);
+    }
+    if o.as_object().is_some_and(|x| !x.is_empty()) {
+        let _ = extra::invoke(b, "profiles:update", &[json!(id), o]);
+    }
+}
+
 fn build_state(br: &Br) -> Value {
     let act = br.tabs.iter().find(|t| t.id == br.active);
     let url = act.map(|t| t.url.clone()).unwrap_or_default();
@@ -733,11 +825,11 @@ fn build_state(br: &Br) -> Value {
         "tabBar": s_str(&br.settings, "appearance.tabBar"),
         "security": security,
         "frameless": false,
-        "logins": Value::Null,
+        "logins": logins_state(br, act),
         "profile": {"id": extra::profile_id(), "name": "Default", "color": "#5b8cff", "count": 1},
         "maximized": br.win.is_maximized(),
         "zoom": act.map_or(100, |t| (t.zoom * 100.0).round() as i64),
-        "statusText": "",
+        "statusText": br.x.status_text,
         "hover": act.map(|t| t.hover.clone()).unwrap_or_default(),
         "loading": act.is_some_and(|t| t.loading),
         "tabCount": br.tabs.len(),
@@ -753,7 +845,7 @@ fn build_state(br: &Br) -> Value {
         "theme": theme_vars(br),
         "blocked": 0,
         "blockerOn": s_bool(&br.settings, "privacy.blockTrackers", true),
-        "home": {"avail": false, "on": false, "ready": false},
+        "home": {"avail": br.x.home.active || br.x.home.ready || s_bool(&br.settings, "general.homeNetwork", false), "on": br.x.home.active, "ready": br.x.home.ready},
         "reader": {"avail": act.is_some_and(|t| t.readable), "on": act.is_some_and(|t| t.reader_on)},
         "exts": [],
         "siteAllowed": false,
@@ -921,6 +1013,14 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
+        // every view must start the browser with the same options: the PAC script for home network mode
+        let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required");
+        if let Some(pac) = homenet::pac_script() {
+            use base64::Engine as _;
+            args.push_str(" --proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,");
+            args.push_str(&base64::engine::general_purpose::STANDARD.encode(pac));
+        }
+        wb = wb.with_additional_browser_args(args);
         wb = wb.with_browser_accelerator_keys(false);
         if chrome {
             wb = wb.with_default_context_menus(false);
@@ -934,6 +1034,12 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
     }
     if chrome {
         wb = wb.with_transparent(src == "overlay");
+    }
+    #[cfg(not(windows))]
+    if !chrome {
+        if let Some(port) = homenet::proxy_port() {
+            wb = wb.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint { host: "127.0.0.1".into(), port: port.to_string() }));
+        }
     }
     {
         let p = proxy.clone();
@@ -1016,7 +1122,7 @@ thread_local! {
     static FIXED: RefCell<Option<gtk::Fixed>> = const { RefCell::new(None) };
 }
 
-fn debug() -> bool {
+pub fn debug() -> bool {
     std::env::var_os("MB_DEBUG").is_some()
 }
 
@@ -1624,13 +1730,27 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
     from_engine_deep(&mut m);
     let ch = m["ch"].as_str().unwrap_or("").to_string();
     // a web page may only report its reader-view / find results; everything else needs one of our pages
-    if tab.is_some() && !from_engine(uri).starts_with("my://") && !matches!(ch.as_str(), "reader:found" | "reader:toggled" | "find:count") {
-        return;
+    if let Some(id) = tab {
+        if !from_engine(uri).starts_with("my://") {
+            // a web page may only report its reader-view / find results and its login forms
+            if m["k"] == "s" && matches!(ch.as_str(), "pw:captured" | "pw:form" | "pw:focus" | "pw:blur" | "card:focus" | "addr:focus") {
+                let args: Vec<Value> = m["a"].as_array().cloned().unwrap_or_default();
+                pw::page_send(b, id, &ch, &args);
+                return;
+            }
+            if !matches!(ch.as_str(), "reader:found" | "reader:toggled" | "find:count") {
+                return;
+            }
+        }
     }
     let args: Vec<Value> = m["a"].as_array().cloned().unwrap_or_default();
     if m["k"] == "i" {
         let id = m["id"].as_u64().unwrap_or(0);
-        if sync::async_invoke(b, &ch, &args, src, id) {
+        if sync::async_invoke(b, &ch, &args, src, id) || vault::async_invoke(b, &ch, &args, src, id) || homenet::async_invoke(b, &ch, &args, src, id) {
+            return;
+        }
+        if ch == "app:update-info" {
+            update::update_info(b, src, id);
             return;
         }
         let r = invoke(b, &ch, &args);
@@ -1644,6 +1764,14 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
 
 fn send(b: &B, ch: &str, a: &[Value]) {
     match ch {
+        "logins:show" => {
+            if b.borrow().mode.as_deref() == Some("pw") {
+                hide_overlay(b, true);
+            } else {
+                pw::key_clicked(b);
+            }
+        }
+        "home:toggle" => homenet::toggle(b),
         "tab:new" => {
             let u = arg_str(a, 0);
             new_tab(b, if u.is_empty() { None } else { Some(&u) }, false, false);
@@ -1911,6 +2039,15 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
     if let Some(v) = data::invoke(b, ch, a) {
         return v;
     }
+    if let Some(v) = pw::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = vault::invoke(b, ch, a) {
+        return v;
+    }
+    if let Some(v) = homenet::invoke(b, ch, a) {
+        return v;
+    }
     if let Some(v) = extra::invoke(b, ch, a) {
         return v;
     }
@@ -1968,7 +2105,14 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
         }
         "app:versions" => json!({"app": "rust-win", "version": env!("CARGO_PKG_VERSION"), "build": option_env!("MB_BUILD").unwrap_or("0"), "data": data_dir().to_string_lossy()}),
         "app:build-number" => json!(option_env!("MB_BUILD").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)),
-        "vault:open" | "vault:list" | "vault:folders" | "vault:listCards" | "vault:listAddresses" => json!([]),
+        "app:install-update" | "app:auto-install" => {
+            update::install(b);
+            json!({"ok": true})
+        }
+        "app:check-updates" => {
+            update::check(b);
+            json!(true)
+        }
         "panel:state" => json!({"open": false}),
         "extensions:list" => json!([]),
         _ => Value::Null,
@@ -1979,6 +2123,7 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
 
 fn on_event(b: &B, ev: Ev) {
     match ev {
+        Ev::Tick => {}
         Ev::Ipc { src, uri, body } => {
             if debug() {
                 eprintln!("ipc {src} {uri} {}", body.chars().take(200).collect::<String>());
@@ -2024,6 +2169,7 @@ fn on_event(b: &B, ev: Ev) {
             };
             let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
             if started {
+                pw::page_changed(b, id);
                 with_tab(b, id, |t| {
                     t.loading = true;
                     t.url = url.clone();
@@ -2101,6 +2247,7 @@ impl<A, B2, C> Unzip3<A, B2, C> for Option<(A, B2, C)> {
 fn main() {
     let root = find_root();
     let data = data_dir();
+    homenet::early_start(&data);
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     {
@@ -2178,7 +2325,10 @@ fn main() {
         data::load_files(&mut br);
     }
     extra::init_blocker(&b);
+    vault::init(&b);
     sync::init(&b);
+    homenet::init(&b);
+    update::init(&b);
 
     // tabs: from the command line, else the last session, else a new tab
     let cli: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
@@ -2188,7 +2338,7 @@ fn main() {
             new_tab(&b, Some(&n), false, false);
         }
     } else {
-        let restore = s_str(&b.borrow().settings, "general.startup") == "restore" || s_bool(&b.borrow().settings, "general.restore", false);
+        let restore = std::env::args().any(|a| a == "--restore") || s_str(&b.borrow().settings, "general.startup") == "restore" || s_bool(&b.borrow().settings, "general.restore", false);
         let saved = read_json(&data.join("session.json")).and_then(|v| v["tabs"].as_array().cloned()).unwrap_or_default();
         if restore && !saved.is_empty() {
             for t in &saved {
@@ -2219,6 +2369,16 @@ fn main() {
                 let _ = v.evaluate_script("window.ipc.postMessage(JSON.stringify({k:'err',m:'focus '+document.hasFocus()+' '+(document.activeElement&&(document.activeElement.id||document.activeElement.tagName))}))");
             }
             glib::ControlFlow::Continue
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let p = proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if p.send_event(Ev::Tick).is_err() {
+                break;
+            }
         });
     }
     let b2 = b.clone();

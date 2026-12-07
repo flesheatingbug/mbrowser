@@ -68,12 +68,82 @@ pub fn save_files(br: &Br) {
     write_json(&br.data.join("bookmark-folders.json"), &json!(br.x.folders));
     write_json(&br.data.join("notes.json"), &Value::Array(br.x.notes.clone()));
     write_json(&br.data.join("history-bin.json"), &Value::Array(br.x.hbin.clone()));
+    write_json(&br.data.join("history-del.json"), &Value::Array(br.x.hdel.clone()));
+}
+
+// ---------------------------------------------------------------- history removals (same rules as main.js)
+
+pub fn hkey(h: &Value) -> String {
+    format!("{}|{}", h["url"].as_str().unwrap_or(""), h["time"].as_f64().unwrap_or(0.0).round() as i64)
+}
+
+/// History entries were removed here: remember them so the removal reaches the server and an older copy cannot bring them back.
+pub fn note_removed(br: &mut Br, gone: &[Value]) {
+    if gone.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let mut have: std::collections::HashMap<String, usize> = br.x.hdel.iter().enumerate().map(|(i, e)| (hkey(e), i)).collect();
+    for h in gone {
+        let k = hkey(h);
+        match have.get(&k) {
+            Some(&i) => {
+                let e = &mut br.x.hdel[i];
+                e["del"] = json!(true);
+                e["sent"] = json!(false);
+                e["at"] = json!(now);
+            }
+            None => {
+                br.x.hdel.push(json!({"url": h["url"], "time": h["time"].as_f64().unwrap_or(0.0).round(), "at": now, "del": true, "sent": false}));
+                have.insert(k, br.x.hdel.len() - 1);
+            }
+        }
+    }
+    let n = br.x.hdel.len();
+    if n > 30000 {
+        br.x.hdel.drain(0..n - 30000);
+    }
+}
+
+/// Entries came back from the recycle bin: tell the other devices they are wanted again.
+pub fn note_restored(br: &mut Br, back: &[Value]) {
+    let keys: std::collections::HashSet<String> = back.iter().map(hkey).collect();
+    let now = now_ms();
+    for e in br.x.hdel.iter_mut() {
+        if e["del"].as_bool().unwrap_or(false) && keys.contains(&hkey(e)) {
+            e["del"] = json!(false);
+            e["sent"] = json!(false);
+            e["at"] = json!(now);
+        }
+    }
+}
+
+/// Shift+Delete on an address-bar suggestion: that page leaves the history (into the bin).
+pub fn forget_url(b: &B, url: &str) {
+    let mut br = b.borrow_mut();
+    let hist = std::mem::take(&mut br.history);
+    let (gone, keep): (Vec<Value>, Vec<Value>) = hist.into_iter().partition(|h| h["url"].as_str() == Some(url));
+    br.history = keep;
+    let now = now_ms();
+    for h in &gone {
+        br.x.hbin.push(json!({"url": h["url"], "title": h["title"], "time": h["time"], "binTime": now}));
+    }
+    let n = br.x.hbin.len();
+    if n > 5000 {
+        br.x.hbin.drain(0..n - 5000);
+    }
+    note_removed(&mut br, &gone);
+    save_files(&br);
 }
 
 pub fn load_files(br: &mut Br) {
     br.x.folders = read_json(&br.data.join("bookmark-folders.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
     br.x.notes = read_json(&br.data.join("notes.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
     br.x.hbin = read_json(&br.data.join("history-bin.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    // sent removals are kept 90 days, unsent ones until they go up
+    let cut = now_ms().saturating_sub(90 * 86_400_000);
+    br.x.hdel = read_json(&br.data.join("history-del.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default()
+        .into_iter().filter(|e| e["url"].is_string() && (!e["sent"].as_bool().unwrap_or(false) || e["at"].as_u64().unwrap_or(0) >= cut)).collect();
 }
 
 /// Bookmarks changed: save, refresh the interface, tell open bookmark pages, sync soon.
@@ -106,6 +176,7 @@ pub fn apply_setting(b: &B, path: &str, value: Value) {
     }
     schedule_save(b);
     push(b);
+    super::notify_pages(b, path);
     super::sync::sync_soon(b);
     super::extra::settings_changed(b, path);
 }
@@ -150,6 +221,16 @@ pub fn apply_group(b: &B, key: &str, value: &Value, updated: u64) {
     merge(&mut base, &over);
     br.settings[key] = base;
     set_path(&mut br.settings, &format!("_updated.{key}"), json!(updated));
+    drop(br);
+    super::notify_pages(b, key);
+}
+
+/// Change a setting on this computer only: the group is not marked changed, so it is not sent to the server.
+pub fn set_local(b: &B, path: &str, value: Value) {
+    set_path(&mut b.borrow_mut().settings, path, value);
+    schedule_save(b);
+    push(b);
+    super::notify_pages(b, path);
 }
 
 // ---------------------------------------------------------------- speed dials (they live in the bookmarks)
@@ -641,6 +722,7 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
                     (hist, vec![])
                 };
                 br.history = keep;
+                note_removed(&mut br, &gone);
                 for h in gone {
                     br.x.hbin.push(json!({"url": h["url"], "title": h["title"], "time": h["time"], "binTime": now}));
                 }
@@ -650,6 +732,20 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             schedule_save(b);
             save_files(&b.borrow());
             json!(before - b.borrow().history.len())
+        }
+        // Settings > Privacy > Clear browsing data
+        "data:clear" => {
+            let what = arg_str(a, 0);
+            if what == "history" || what == "all" {
+                let mut br = b.borrow_mut();
+                let gone = std::mem::take(&mut br.history);
+                note_removed(&mut br, &gone);
+            }
+            schedule_save(b);
+            save_files(&b.borrow());
+            super::clear_web_data(b, &what);
+            push(b);
+            json!(true)
         }
         "history:binList" => {
             let mut l = b.borrow().x.hbin.clone();
@@ -668,6 +764,7 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
                 let (back, rest): (Vec<Value>, Vec<Value>) = bin.into_iter().partition(|h| all || urls.iter().any(|u| h["url"].as_str() == Some(u)));
                 br.x.hbin = rest;
                 let seen: std::collections::HashSet<String> = br.history.iter().map(|h| format!("{}|{}", h["url"], h["time"])).collect();
+                note_restored(&mut br, &back);
                 for h in back {
                     if !seen.contains(&format!("{}|{}", h["url"], h["time"])) {
                         br.history.push(json!({"url": h["url"], "title": h["title"], "time": h["time"]}));

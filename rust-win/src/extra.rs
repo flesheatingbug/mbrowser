@@ -145,6 +145,9 @@ pub fn filter_script(b: &B) -> Option<String> {
 pub fn apply_blocker(_b: &B) {}
 
 pub fn settings_changed(b: &B, path: &str) {
+    if path == "general.homeNetwork" || path == "general" {
+        crate::homenet::apply(b, false);
+    }
     if path.starts_with("privacy.blockTrackers") {
         apply_blocker(b);
     }
