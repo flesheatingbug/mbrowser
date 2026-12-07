@@ -1096,7 +1096,7 @@ fn make_view(b: &B, src: &str, url: &str, private: bool, chrome: bool, bounds: R
 /// the PAC script for home network mode.
 #[cfg(windows)]
 fn browser_args() -> String {
-    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required");
+    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required");
     if let Some(pac) = homenet::pac_script() {
         use base64::Engine as _;
         args.push_str(" --proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,");
