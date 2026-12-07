@@ -30,7 +30,7 @@ mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
-    use webview2_com::{BytesReceivedChangedEventHandler, DownloadStartingEventHandler, StateChangedEventHandler};
+    use webview2_com::{BytesReceivedChangedEventHandler, DownloadStartingEventHandler, GetCookiesCompletedHandler, StateChangedEventHandler};
     use wry::WebViewExtWindows;
 
     thread_local! {
@@ -268,7 +268,7 @@ mod imp {
             let Ok(core4) = windows::core::Interface::cast::<ICoreWebView2_4>(&core) else { return };
             let core9 = windows::core::Interface::cast::<ICoreWebView2_9>(&core).ok();
             let p = proxy.clone();
-            let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else { return Ok(()) };
                 let op = args.DownloadOperation()?;
                 let url = {
@@ -285,6 +285,75 @@ mod imp {
                 let (ask, set_dir) = crate::with_br(|br| (s_bool(&br.settings, "downloads.askWhere", false), s_str(&br.settings, "downloads.directory"))).unwrap_or((false, String::new()));
                 let dir = if set_dir.is_empty() { downloads_dir() } else { set_dir };
                 let _ = std::fs::create_dir_all(&dir);
+                let own = url.starts_with("http://") || url.starts_with("https://");
+                if own {
+                    // our own downloader (dlown.rs): WebView2's own can stop at 100% for good
+                    let (ua, referer) = match &sender {
+                        Some(core) => {
+                            let mut r = windows::core::PWSTR::null();
+                            let _ = core.Source(&mut r);
+                            let referer = webview2_com::take_pwstr(r);
+                            let ua = core.Settings().ok().and_then(|s| windows::core::Interface::cast::<ICoreWebView2Settings2>(&s).ok()).map(|s2| {
+                                let mut u = windows::core::PWSTR::null();
+                                let _ = s2.UserAgent(&mut u);
+                                webview2_com::take_pwstr(u)
+                            }).unwrap_or_default();
+                            (ua, referer)
+                        }
+                        None => (String::new(), String::new()),
+                    };
+                    let cm = sender.as_ref().and_then(|c| windows::core::Interface::cast::<ICoreWebView2_2>(c).ok()).and_then(|c2| c2.CookieManager().ok());
+                    let host = url.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("").split(':').next().unwrap_or("").to_string();
+                    let proxy_for = crate::homenet::proxy_for(&host);
+                    let deferral = args.GetDeferral()?;
+                    let (args2, p2) = (args.clone(), p.clone());
+                    glib::timeout_add_local_once(Duration::from_millis(1), move || {
+                        let path = if ask {
+                            match rfd::FileDialog::new().set_directory(&dir).set_file_name(&name).save_file() {
+                                Some(p) => Some(p),
+                                None => {
+                                    log(&format!("download cancelled at the Save dialog {url}"));
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(unique_path(&dir, &name))
+                        };
+                        // WebView2 lets go of it; we fetch it ourselves
+                        let _ = args2.SetCancel(true);
+                        let _ = deferral.Complete();
+                        let Some(path) = path else { return };
+                        let spec = crate::dlown::Spec { url: url.clone(), cookie: String::new(), ua, referer, proxy: proxy_for };
+                        let Some(cm) = cm else {
+                            crate::dlown::begin(spec, path, &p2, false);
+                            return;
+                        };
+                        let (spec2, path2, p3) = (spec.clone(), path.clone(), p2.clone());
+                        let h = GetCookiesCompletedHandler::create(Box::new(move |_r, list: Option<ICoreWebView2CookieList>| {
+                            let mut spec = spec2.clone();
+                            if let Some(list) = list {
+                                let mut n = 0u32;
+                                let _ = list.Count(&mut n);
+                                let mut parts = Vec::new();
+                                for i in 0..n {
+                                    if let Ok(c) = list.GetValueAtIndex(i) {
+                                        let (mut k, mut v) = (windows::core::PWSTR::null(), windows::core::PWSTR::null());
+                                        let _ = c.Name(&mut k);
+                                        let _ = c.Value(&mut v);
+                                        parts.push(format!("{}={}", webview2_com::take_pwstr(k), webview2_com::take_pwstr(v)));
+                                    }
+                                }
+                                spec.cookie = parts.join("; ");
+                            }
+                            crate::dlown::begin(spec, path2.clone(), &p3, false);
+                            Ok(())
+                        }));
+                        if cm.GetCookies(&windows::core::HSTRING::from(url.as_str()), &h).is_err() {
+                            crate::dlown::begin(spec, path, &p2, false);
+                        }
+                    });
+                    return Ok(());
+                }
                 if ask {
                     // "Ask where to save each file": a Save dialog, after this event returns (WebView2 waits on the deferral)
                     let deferral = args.GetDeferral()?;
@@ -346,6 +415,9 @@ mod imp {
 
     /// pause / resume / cancel; false when this download is not running here
     pub fn action(path: &str, what: &str) -> bool {
+        if crate::dlown::action(path, what) {
+            return true;
+        }
         let Some(op) = OPS.with(|m| m.borrow().get(path).cloned()) else { return false };
         unsafe {
             let _ = match what {
@@ -371,8 +443,8 @@ pub fn park(v: std::rc::Rc<wry::WebView>) {
 pub fn attach(_v: &wry::WebView, _proxy: &EventLoopProxy<Ev>) {}
 
 #[cfg(not(windows))]
-pub fn action(_path: &str, _what: &str) -> bool {
-    false
+pub fn action(path: &str, what: &str) -> bool {
+    crate::dlown::action(path, what)
 }
 
 /// a progress / state report for the download saved at `path`

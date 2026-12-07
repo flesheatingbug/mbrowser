@@ -846,3 +846,9 @@ mod tests {
     }
 }
 
+
+/// The local proxy for a download of `host` when it is a home address (mbrowser's own downloader, dl.rs).
+pub fn proxy_for(host: &str) -> Option<String> {
+    let port = proxy_port()?;
+    RANGES.with(|r| is_home(host, &r.borrow())).then(|| format!("127.0.0.1:{port}"))
+}

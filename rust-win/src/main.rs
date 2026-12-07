@@ -21,6 +21,7 @@ mod pw;
 mod sync;
 mod thumbs;
 mod dl;
+mod dlown;
 mod update;
 mod vault;
 mod wallpaper;
@@ -1207,6 +1208,12 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
             let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string());
             let dir = downloads_dir();
             let _ = std::fs::create_dir_all(&dir);
+            // the same downloader as on Windows (dlown.rs), so it can be tested here
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let spec = dlown::Spec { url: url.clone(), cookie: String::new(), ua: String::new(), referer: String::new(), proxy: None };
+                dlown::begin(spec, unique_path(&dir, &name), &p, false);
+                return false;
+            }
             *path = unique_path(&dir, &name);
             let _ = p.send_event(Ev::DlStart { url, path: path.clone() });
             true

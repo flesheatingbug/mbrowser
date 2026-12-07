@@ -2,6 +2,7 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Downloads are now fetched by mbrowser itself (with the page's cookies), written as name.part until they finish and then renamed, like Chrome and Firefox. Pause keeps the .part file and Resume carries on from there; a dropped connection retries by itself.",
       "Downloads that reach 100% but never finish (a fault in the current WebView2) are now finished by mbrowser itself; Edge's own download list no longer pops up.",
       "Downloads keep going when the tab that started them closes or reloads for \"Identify as\" (that tab used to take its downloads with it, which then showed as Cancelled).",
       "Downloads saved through the Save dialog now show their progress and finish in the downloads list (they stayed at 0 B before, although the file was saved); when Windows holds such a file at the end, its Keep prompt opens after 3 seconds.",
