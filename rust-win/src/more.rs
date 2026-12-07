@@ -305,27 +305,74 @@ fn build(items: &[Mi], add: &mut dyn FnMut(&dyn muda::IsMenuItem)) {
     }
 }
 
-pub fn popup_rich(b: &B, items: &[Mi]) {
-    let m = muda::Menu::new();
-    build(items, &mut |x| {
-        let _ = m.append(x);
-    });
-    {
-        let br = b.borrow();
-        #[cfg(windows)]
-        unsafe {
-            use muda::ContextMenu;
-            use tao::platform::windows::WindowExtWindows;
-            m.show_context_menu_for_hwnd(br.win.hwnd() as isize, None);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use muda::ContextMenu;
-            use tao::platform::unix::WindowExtUnix;
-            m.show_context_menu_for_gtk_window(br.win.gtk_window().as_ref(), None);
+fn mi_json(items: &[Mi]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|i| match i {
+                Mi::Item(l, id, acc, en) => json!({"t": "item", "l": l, "id": id, "acc": acc.map(|a| a.replace("Plus", "+")), "en": en}),
+                Mi::Check(l, id, on, en) => json!({"t": "check", "l": l, "id": id, "on": on, "en": en}),
+                Mi::Sep => json!({"t": "sep"}),
+                Mi::Sub(l, sub) => json!({"t": "sub", "l": l, "sub": mi_json(sub)}),
+            })
+            .collect(),
+    )
+}
+
+thread_local! {
+    static MENU_CLOSED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// the themed menu just closed (a click on the button that opened it should not open it again)
+pub fn menu_closed() {
+    MENU_CLOSED.with(|c| c.set(Some(std::time::Instant::now())));
+}
+
+pub fn menu_just_closed() -> bool {
+    MENU_CLOSED.with(|c| c.get()).is_some_and(|t| t.elapsed().as_millis() < 300)
+}
+
+/// The mouse pointer in window coordinates (logical pixels).
+pub fn pointer(b: &B) -> (f64, f64) {
+    let br = b.borrow();
+    let scale = br.win.scale_factor();
+    #[cfg(windows)]
+    unsafe {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut p = POINT::default();
+        if GetCursorPos(&mut p).is_ok() {
+            let _ = ScreenToClient(HWND(br.win.hwnd() as _), &mut p);
+            return (p.x as f64 / scale, p.y as f64 / scale);
         }
     }
-    b.borrow_mut().menu = Some(m);
+    #[cfg(not(windows))]
+    if let (Ok(c), Ok(o)) = (br.win.cursor_position(), br.win.inner_position()) {
+        return ((c.x - o.x as f64) / scale, (c.y - o.y as f64) / scale);
+    }
+    (40.0, TAB_H)
+}
+
+/// A menu drawn in the overlay with the browser's theme (as the Electron menus look), at (x, y) or the pointer.
+pub fn popup_themed(b: &B, items: &[Mi], at: Option<(f64, f64)>) {
+    let (x, y) = at.unwrap_or_else(|| pointer(b));
+    let (w, h) = size(b);
+    // a first guess; the page measures itself and asks for its real size
+    let mut ht: f64 = 12.0;
+    for i in items {
+        ht += if matches!(i, Mi::Sep) { 11.0 } else { 30.0 };
+    }
+    let mw = 300.0;
+    let ht = ht.min(h - 16.0);
+    let x = x.min(w - mw - 8.0).max(4.0);
+    let y = if y + ht > h - 8.0 { (h - 8.0 - ht).max(4.0) } else { y };
+    show_overlay(b, "menu", json!({"items": mi_json(items), "maxH": h - y - 8.0, "maxW": w - x - 8.0}), (x, y, mw, ht));
+}
+
+pub fn popup_rich(b: &B, items: &[Mi]) {
+    popup_themed(b, items, None);
 }
 
 pub fn main_menu(b: &B) {
@@ -388,7 +435,7 @@ pub fn main_menu(b: &B) {
         it("About mbrowser", "open:my://settings#about", None),
         it("Quit", "quit", None),
     ];
-    popup_rich(b, &items);
+    popup_themed(b, &items, Some((6.0, TAB_H - 4.0)));
 }
 
 /// Main-menu commands that have no other home ("mm:..." and "ident:...").

@@ -434,7 +434,15 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             json!(true)
         }
         "thumb:refresh" => crate::thumbs::refresh(b, a.get(0).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])),
-        "icon:apply" => json!(false),
+        "icon:apply" => {
+            // a new window and taskbar icon now; the Start menu shortcut keeps the program's own icon
+            let kind = a.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let (root, ok) = (b.borrow().root.clone(), true);
+            let icon = crate::png_icon(&crate::icon_png(&root, &kind));
+            let ok = ok && icon.is_some();
+            b.borrow().win.set_window_icon(icon);
+            json!({"window": ok, "launcher": "none"})
+        }
         "folder:pick" => match rfd::FileDialog::new().set_title("Choose a folder").pick_folder() {
             Some(p) => json!({"path": p.to_string_lossy()}),
             None => json!({"canceled": true}),

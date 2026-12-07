@@ -27,6 +27,16 @@
   .dz-half span { opacity:0; padding:8px 14px; border-radius:8px; background:var(--bg); }
   .dz-half.on { background:color-mix(in srgb, var(--accent) 28%, transparent); border-color:var(--accent); }
   .dz-half.on span { opacity:1; }
+  /* themed popup menu (Rust builds draw their menus here) */
+  #mbmenu { display:none; position:absolute; left:0; top:0; }
+  .mpanel { position:absolute; min-width:260px; max-width:420px; padding:6px 0; border-radius:10px; background:var(--tab); color:var(--fg); border:1px solid var(--line); box-shadow:0 6px 22px rgba(0,0,0,.45); overflow-y:auto; font:13px system-ui, "Segoe UI", sans-serif; user-select:none; }
+  .mrow { display:flex; align-items:center; gap:12px; padding:0 14px 0 12px; height:30px; cursor:default; white-space:nowrap; border-radius:6px; margin:0 6px; }
+  .mrow .mchk { width:16px; flex:none; text-align:center; color:var(--accent); }
+  .mrow .ml { flex:1; overflow:hidden; text-overflow:ellipsis; }
+  .mrow .ma { color:var(--muted); font-size:12px; margin-left:18px; }
+  .mrow.on, .mrow:hover { background:var(--active); }
+  .mrow.dis { color:var(--muted); opacity:.55; background:none; }
+  .msep { height:1px; background:var(--line); margin:5px 0; }
   html, body { margin:0; height:100%; background:transparent; color:var(--fg); font:14px system-ui, sans-serif; overflow:hidden; }
   .card { height:100%; background:var(--active); border:1px solid var(--line); border-radius:12px;
     box-shadow:0 8px 30px rgba(0,0,0,.45); display:flex; flex-direction:column; overflow:hidden; }
@@ -164,6 +174,7 @@
     <div id="dz-r" class="dz-half"><span>Drop to place on the right</span></div>
   </div>
 </div>
+<div id="mbmenu"></div>
 <script>
   const $ = (id) => document.getElementById(id);
   let mode = null, items = [], sel = 0, seq = 0, lastText = '';
@@ -183,6 +194,9 @@
     $('pw').style.display = m === 'pw' ? 'block' : 'none';
     $('dz').style.display = m === 'dropzone' ? 'block' : 'none';
     $('auth').style.display = m === 'auth' ? 'block' : 'none';
+    $('mbmenu').style.display = m === 'menu' ? 'block' : 'none';
+    document.querySelector('.card').style.display = m === 'menu' ? 'none' : '';
+    if (m === 'menu') { openMenu(data || {}); return; }
     if (m === 'auth') {
       const d = data || {};
       $('auth-site').textContent = d.site || ''; $('auth-u').value = ''; $('auth-p').value = '';
@@ -602,8 +616,76 @@
     setTimeout(() => box.focus(), 0);
   }
 
+
+  // ---- themed popup menu: items [{t:item|check|sep|sub, l, id, acc, en, on, sub}] ----
+  let MENU = null;
+  function openMenu(d) {
+    const root = $('mbmenu'); root.innerHTML = '';
+    MENU = { d, panels: [], focus: [] };
+    addPanel(d.items || [], 0, 0, 0);
+    setTimeout(() => { root.tabIndex = -1; root.focus(); }, 0);
+  }
+  function menuFit() {
+    let w = 0, h = 0;
+    for (const p of MENU.panels) { w = Math.max(w, p.offsetLeft + p.offsetWidth); h = Math.max(h, p.offsetTop + p.offsetHeight); }
+    api.overlayResize(Math.ceil(h) + 12, Math.ceil(w) + 12);
+  }
+  function addPanel(items, level, x, y) {
+    while (MENU.panels.length > level) MENU.panels.pop().remove();
+    const p = document.createElement('div'); p.className = 'mpanel';
+    p.style.left = x + 'px'; p.style.top = y + 'px';
+    if (MENU.d.maxH) p.style.maxHeight = (MENU.d.maxH - 12) + 'px';
+    p._rows = [];
+    for (const it of items) {
+      if (it.t === 'sep') { p.append(Object.assign(document.createElement('div'), { className: 'msep' })); continue; }
+      const r = document.createElement('div'); r.className = 'mrow' + (it.en === false ? ' dis' : '');
+      const c = document.createElement('span'); c.className = 'mchk'; c.textContent = it.t === 'check' && it.on ? '✓' : '';
+      const l = document.createElement('span'); l.className = 'ml'; l.textContent = it.l;
+      const a = document.createElement('span'); a.className = 'ma'; a.textContent = it.t === 'sub' ? '›' : (it.acc || '');
+      r.append(c, l, a); r._it = it; p._rows.push(r);
+      r.onmouseenter = () => { hi(p, r); if (it.t === 'sub') openSub(p, r, level); else if (MENU.panels.length > level + 1) { while (MENU.panels.length > level + 1) MENU.panels.pop().remove(); menuFit(); } };
+      r.onclick = () => act(p, r, level);
+      p.append(r);
+    }
+    $('mbmenu').append(p); MENU.panels.push(p);
+    // a submenu that would run off the bottom moves up
+    if (MENU.d.maxH && p.offsetTop + p.offsetHeight > MENU.d.maxH - 12) p.style.top = Math.max(0, MENU.d.maxH - 12 - p.offsetHeight) + 'px';
+    if (level > 0 && MENU.d.maxW && x + p.offsetWidth > MENU.d.maxW) {
+      // no room on the right: open to the left of the parent panel instead (still inside the overlay)
+      p.style.left = Math.max(0, MENU.panels[level - 1].offsetLeft - p.offsetWidth + 6) + 'px';
+    }
+    menuFit();
+    return null;
+  }
+  function openSub(p, r, level) {
+    const pr = p.getBoundingClientRect(), rr = r.getBoundingClientRect();
+    addPanel(r._it.sub || [], level + 1, pr.right - 6, rr.top - 7);
+  }
+  function hi(p, r) { for (const x of p._rows) x.classList.toggle('on', x === r); p._sel = r; }
+  function act(p, r, level) {
+    const it = r._it; if (it.en === false) return;
+    if (it.t === 'sub') { openSub(p, r, level); const s = MENU.panels[level + 1]; if (s && s._rows[0]) hi(s, s._rows.find((x) => x._it.en !== false) || s._rows[0]); return; }
+    api.invoke('menu:pick', it.id);
+  }
+  document.addEventListener('keydown', (e) => {
+    if (mode !== 'menu' || !MENU) return;
+    const level = MENU.panels.length - 1, p = MENU.panels[level];
+    const live = p._rows.filter((x) => x._it.en !== false);
+    let i = live.indexOf(p._sel);
+    if (e.key === 'Escape') { if (level > 0) MENU.panels.pop().remove(), menuFit(); else api.closeOverlay(); }
+    else if (e.key === 'ArrowDown') hi(p, live[(i + 1) % live.length]);
+    else if (e.key === 'ArrowUp') hi(p, live[(i - 1 + live.length) % live.length]);
+    else if (e.key === 'ArrowRight' && p._sel && p._sel._it.t === 'sub') act(p, p._sel, level);
+    else if (e.key === 'ArrowLeft' && level > 0) { MENU.panels.pop().remove(); menuFit(); }
+    else if (e.key === 'Enter' && p._sel) act(p, p._sel, level);
+    else return;
+    e.preventDefault();
+  });
+  // a click on the empty (transparent) part of the overlay closes the menu
+  document.addEventListener('mousedown', (e) => { if (mode === 'menu' && !e.target.closest('.mpanel')) api.closeOverlay(); });
+
   // palette closes when it loses focus; the find bar stays
-  window.addEventListener('blur', () => { if (mode === 'palette' || mode === 'security' || mode === 'tablist' || mode === 'bookmark') api.closeOverlay(); });
+  window.addEventListener('blur', () => { if (mode === 'palette' || mode === 'security' || mode === 'tablist' || mode === 'bookmark' || mode === 'menu') api.closeOverlay(); });
 </script>
 </body>
 </html>

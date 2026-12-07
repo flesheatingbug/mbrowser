@@ -1467,6 +1467,9 @@ pub fn hide_overlay(b: &B, refocus: bool) {
         return;
     }
     let _ = ov.set_visible(false);
+    if mode.as_deref() == Some("menu") {
+        more::menu_closed();
+    }
     if mode.as_deref() == Some("find") {
         if let Some(v) = active_view(b) {
             v.run_js("try{window.getSelection().removeAllRanges()}catch(e){}");
@@ -1619,32 +1622,17 @@ fn show_suggestions(b: &B) {
 // ---------------------------------------------------------------- menus (native, through muda)
 
 fn popup(b: &B, items: &[(&str, String)]) {
-    use muda::{ContextMenu, Menu, MenuItem, PredefinedMenuItem};
-    let m = Menu::new();
-    for (label, id) in items {
-        if label.is_empty() {
-            let _ = m.append(&PredefinedMenuItem::separator());
-        } else {
-            let _ = m.append(&MenuItem::with_id(id.clone(), *label, true, None));
-        }
-    }
-    {
-        let br = b.borrow();
-        #[cfg(windows)]
-        unsafe {
-            use tao::platform::windows::WindowExtWindows;
-            m.show_context_menu_for_hwnd(br.win.hwnd() as isize, None);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use tao::platform::unix::WindowExtUnix;
-            m.show_context_menu_for_gtk_window(br.win.gtk_window().as_ref(), None);
-        }
-    }
-    b.borrow_mut().menu = Some(m);
+    let m: Vec<more::Mi> = items
+        .iter()
+        .map(|(label, id)| if label.is_empty() { more::Mi::Sep } else { more::Mi::Item(label.to_string(), id.clone(), None, true) })
+        .collect();
+    more::popup_themed(b, &m, None);
 }
 
 fn main_menu(b: &B) {
+    if more::menu_just_closed() {
+        return;
+    }
     more::main_menu(b);
 }
 
@@ -2154,8 +2142,13 @@ fn send(b: &B, ch: &str, a: &[Value]) {
         "overlay:close" => hide_overlay(b, true),
         "overlay:resize" => {
             let h = a.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if h > 0.0 && b.borrow().mode.as_deref() == Some("bookmark") {
+            let mode = b.borrow().mode.clone();
+            if h > 0.0 && mode.as_deref() == Some("bookmark") {
                 set_overlay_size(b, 320.0, h.clamp(150.0, 520.0));
+            }
+            if h > 0.0 && mode.as_deref() == Some("menu") {
+                let w = a.get(1).and_then(|v| v.as_f64()).unwrap_or(300.0);
+                set_overlay_size(b, w.clamp(120.0, 900.0), h);
             }
         }
         "palette:run" => {
@@ -2254,6 +2247,13 @@ pub fn invoke_pub(b: &B, ch: &str, a: &[Value]) -> Value {
 }
 
 fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
+    if ch == "menu:pick" {
+        let id = arg_str(a, 0);
+        hide_overlay(b, true);
+        let b2 = b.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(1), move || menu_cmd(&b2, &id));
+        return json!(true);
+    }
     if let Some(v) = data::invoke(b, ch, a) {
         return v;
     }
@@ -2605,8 +2605,9 @@ fn main() {
     let prof = extra::profile_info(&extra::profile_id());
     let title = if extra::profile_id() == "default" { "mbrowser".to_string() } else { format!("mbrowser - {}", prof["name"].as_str().unwrap_or("")) };
     let mut wb = WindowBuilder::new().with_title(title).with_decorations(!frameless).with_inner_size(LogicalSize::new(1280.0, 820.0)).with_min_inner_size(LogicalSize::new(480.0, 360.0));
-    if let Ok(img) = std::fs::read(root.join("assets/icons/white-m-128.png")).or_else(|_| std::fs::read(root.join("assets/icon.png"))) {
-        if let Some(icon) = png_icon(&img) {
+    {
+        let s = read_json(&data.join("settings.json")).unwrap_or(json!({}));
+        if let Some(icon) = png_icon(&icon_png(&root, s["appearance"]["icon"].as_str().unwrap_or(""))) {
             wb = wb.with_window_icon(Some(icon));
         }
     }
@@ -2787,7 +2788,7 @@ fn main() {
 fn run_gate(event_loop: &mut tao::event_loop::EventLoop<Ev>, ctx: &mut WebContext, root: &std::path::Path, mode: &str, proxy: &EventLoopProxy<Ev>) -> bool {
     use tao::platform::run_return::EventLoopExtRunReturn;
     let mut wb = WindowBuilder::new().with_title("mbrowser").with_inner_size(LogicalSize::new(460.0, 640.0)).with_resizable(false);
-    if let Some(icon) = png_icon(&[]) {
+    if let Some(icon) = png_icon(&icon_png(root, "")) {
         wb = wb.with_window_icon(Some(icon));
     }
     let Ok(win) = wb.build(event_loop) else { return true };
@@ -2844,8 +2845,15 @@ fn run_gate(event_loop: &mut tao::event_loop::EventLoop<Ev>, ctx: &mut WebContex
     result.unwrap_or(false)
 }
 
-/// Windows: the icon compiled into the program (mbrowser.rc). Linux test builds go without one.
-fn png_icon(_png: &[u8]) -> Option<tao::window::Icon> {
+/// A window icon from PNG bytes (the program icon picked in Settings > Appearance).
+pub fn png_icon(png: &[u8]) -> Option<tao::window::Icon> {
+    if let Ok(img) = image::load_from_memory(png) {
+        let img = img.resize(256, 256, image::imageops::FilterType::Lanczos3).to_rgba8();
+        let (w, h) = img.dimensions();
+        if let Ok(i) = tao::window::Icon::from_rgba(img.into_raw(), w, h) {
+            return Some(i);
+        }
+    }
     #[cfg(windows)]
     {
         use tao::platform::windows::IconExtWindows;
@@ -2853,4 +2861,14 @@ fn png_icon(_png: &[u8]) -> Option<tao::window::Icon> {
     }
     #[cfg(not(windows))]
     None
+}
+
+/// The PNG of a program icon kind (appearance.icon; white M by default).
+pub fn icon_png(root: &std::path::Path, kind: &str) -> Vec<u8> {
+    let f = match kind {
+        "" | "white-m" => "assets/icons/white-m-128.png".to_string(),
+        "classic" => "assets/icon.png".to_string(),
+        k => format!("assets/icons/{k}-128.png"),
+    };
+    std::fs::read(root.join(f)).or_else(|_| std::fs::read(root.join("assets/icon.png"))).unwrap_or_default()
 }

@@ -2,6 +2,8 @@
   {
     "date": "2026-12-07",
     "items": [
+      "The main menu and the other menus (tabs, profile, speed dial) are drawn in the browser's theme, with shortcuts and side menus, like the Electron ones.",
+      "Settings > Appearance > Program icon now changes the window and taskbar icon.",
       "Closing the last tab opens the speed dial (Settings > Tabs to close the window instead).",
       "Full main menu as on Linux: history, bookmarks, downloads, passwords, notes, zoom, find, print, translate, trackers per site, Identify this page as, More tools, appearance, check for updates.",
       "White mbrowser logo on the start page, menu, window and installer.",
