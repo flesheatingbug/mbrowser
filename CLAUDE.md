@@ -120,3 +120,9 @@ not npm's. Browser version in package.json: 0.9.0. Server: 1.0.0 (stdlib-only Py
 - Two modes: **master password** (scrypt; works on every device, default when a server is connected) and **device key** (random key in `vault-device.key` via safeStorage; this computer only, default for local). Switching re-encrypts (`vault:setMode`).
 - "Only type it once" (`passwords.remember`, default on): derived key kept in `vault-remember.key` (safeStorage); off = ask each launch + auto-lock.
 - `vault:open` never creates/deletes a vault. The server preserves the blob's `device` flag. Second computer joins the server's vault (`vault:join` / wizard "join"), never makes a rival one.
+
+## Rust Windows port (`rust-win/`, experimental)
+- tao 0.38 + wry 0.58 (WebView2 on Windows; WebKitGTK 4.1 on Linux only for sandbox testing), muda menus, rfd dialogs. Runs Electron's `ui.html` (`?part=tabs|toolbar|status`, one web view each), `overlay.html` and `pages/` through a shim (`window.ipc.postMessage`, answers via `__res`/`__emit`). `data.rs`/`sync.rs`/`extra.rs` are copies of the GTK3 port's with a small `glib` timer shim in main.rs.
+- Scheme: `my://` pages are served from the custom protocol `mbrowser` (`mbrowser://` on Linux, `http://mbrowser.<host>` on Windows; `to_engine`/`from_engine`, `rewrite_text`). Data in `%APPDATA%\mbrowser-rs` (separate from Electron).
+- Linux test: `cargo build`, run with `MBROWSER_ASSETS=<repo>` under Xvfb + openbox (`MB_DEBUG=1` logs ipc/proto/load and JS errors). On Linux the views live in a GtkFixed (wry's X11 child windows never get the keyboard); sizes are re-applied at Init and when a chrome page loads.
+- CI `.github/workflows/rust-win.yml` (windows-latest) publishes `mbrowser-rust-windows-x64.zip` (mbrowser.exe + app/) to the `win-rust-latest` release. No self-update, vault, home network or the GTK4 extras yet.
