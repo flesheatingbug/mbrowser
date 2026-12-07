@@ -32,10 +32,23 @@ jobs:
           Copy-Item assets/* "$d/app/assets/" -Recurse
           Set-Content "$d/README.txt" "mbrowser Rust for Windows (WebView2), build ${{ github.run_number }}.`r`nUnzip anywhere and run mbrowser.exe. Needs the WebView2 runtime (built into Windows 10/11).`r`nData is kept in %APPDATA%\mbrowser-rs (separate from the Electron version)."
           Compress-Archive -Path "$d/*" -DestinationPath mbrowser-rust-windows-x64.zip
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if ($iscc) { $iscc = $iscc.Source } else {
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          }
+          & $iscc /Qp "/DMyBuild=${{ github.run_number }}" rust-win/installer/mbrowser.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item mbrowser-rust-windows-x64-setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: mbrowser-rust-windows
-          path: mbrowser-rust-windows-x64.zip
+          path: |
+            mbrowser-rust-windows-x64.zip
+            mbrowser-rust-windows-x64-setup.exe
       - name: Publish to win-rust-latest
         if: github.ref == 'refs/heads/master'
         shell: bash
@@ -43,12 +56,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "{\"build\": ${{ github.run_number }}, \"commit\": \"${GITHUB_SHA::7}\"}" > win-build.json
-          NOTES="**mbrowser Rust for Windows** (WebView2) — build ${{ github.run_number }}, commit \`${GITHUB_SHA::7}\`. Download mbrowser-rust-windows-x64.zip, unzip it and run mbrowser.exe. Experimental. The Electron version is in the latest-desktop release."
+          NOTES="**mbrowser Rust for Windows** (WebView2) — build ${{ github.run_number }}, commit \`${GITHUB_SHA::7}\`. Install with mbrowser-rust-windows-x64-setup.exe (no admin needed; installs for your user, adds Start menu entry and default-browser registration), or unzip mbrowser-rust-windows-x64.zip anywhere and run mbrowser.exe. Updates itself either way. Experimental. The Electron version is in the latest-desktop release."
           TITLE="mbrowser Rust for Windows (build ${{ github.run_number }})"
           if gh release view win-rust-latest > /dev/null 2>&1; then
-            gh release upload win-rust-latest mbrowser-rust-windows-x64.zip win-build.json --clobber
+            gh release upload win-rust-latest mbrowser-rust-windows-x64.zip mbrowser-rust-windows-x64-setup.exe win-build.json --clobber
             gh release edit win-rust-latest --title "$TITLE" --notes "$NOTES" --prerelease=false --latest=false
           else
-            gh release create win-rust-latest mbrowser-rust-windows-x64.zip win-build.json --latest=false \
+            gh release create win-rust-latest mbrowser-rust-windows-x64.zip mbrowser-rust-windows-x64-setup.exe win-build.json --latest=false \
               --target "$GITHUB_SHA" --title "$TITLE" --notes "$NOTES"
           fi

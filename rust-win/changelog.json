@@ -2,16 +2,13 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Windows installer (mbrowser-rust-windows-x64-setup.exe): installs for your user without admin rights, adds a Start menu entry and lets you pick mbrowser as the default browser in Windows settings.",
+      "Settings > About shows the Windows build, the WebView2 version and where the program and your data are.",
       "Profiles work: open, add (local or from your server), rename, passwords, and \"Who is browsing?\" at start.",
       "Lock profile (Ctrl+Shift+L, the lock in the status bar or the menu).",
       "mbrowser draws its own title bar; drag the window by the empty tab strip. Settings > Appearance > native title bar brings the Windows one back.",
       "Starting mbrowser again while it runs opens a tab in the running window instead of a broken second copy.",
-      "Setup wizard and Reset all data, start-page wallpapers (your own, saved and online), the shield button per site, site info, search engine menu, All Tabs list, address bar menu."
-    ]
-  },
-  {
-    "date": "2026-12-07",
-    "items": [
+      "Setup wizard and Reset all data, start-page wallpapers (your own, saved and online), the shield button per site, site info, search engine menu, All Tabs list, address bar menu.",
       "Password vault (save, fill, sync), home network mode and self-update."
     ]
   }

@@ -2316,7 +2316,14 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             }
             json!(true)
         }
-        "app:versions" => json!({"app": "rust-win", "version": env!("CARGO_PKG_VERSION"), "build": option_env!("MB_BUILD").unwrap_or("0"), "data": data_dir().to_string_lossy()}),
+        "app:versions" => {
+            let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| strip_verbatim(d.to_path_buf())));
+            // the installer puts it under %LOCALAPPDATA%\Programs
+            let installed = dir.as_ref().is_some_and(|d| d.join("unins000.exe").exists());
+            json!({"app": "rust-win", "version": env!("CARGO_PKG_VERSION"), "build": option_env!("MB_BUILD").unwrap_or("0"),
+                   "data": data_dir().to_string_lossy(), "dir": dir.map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
+                   "webview": wry::webview_version().unwrap_or_default(), "installed": installed})
+        }
         "app:build-number" => json!(option_env!("MB_BUILD").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)),
         "app:install-update" | "app:auto-install" => {
             update::install(b);

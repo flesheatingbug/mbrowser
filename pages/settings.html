@@ -878,18 +878,23 @@
       logo.style.cssText = 'width:64px;height:64px;border-radius:16px;display:block;margin:0 0 16px;';
       m.append(logo);
       const rust = vers.app === 'rust-gtk4';   // the Rust / GTK 4 build
-      const title = el('h2', null, rust ? 'mbrowser for Linux (Rust)' : 'mbrowser');
+      const rwin = vers.app === 'rust-win';    // the Rust / WebView2 build for Windows
+      const title = el('h2', null, rust ? 'mbrowser for Linux (Rust)' : rwin ? 'mbrowser for Windows (Rust)' : 'mbrowser');
       title.style.cssText = 'font-size:24px;margin:0 0 4px;font-weight:700;';
       m.append(title);
-      const verLine = el('p', 'muted', rust ? `Build ${build > 0 ? build : 'dev'} · Rust · GTK ${vers.gtk || '?'} · WebKitGTK ${vers.webkit || '?'}${vers.appimage ? ' · AppImage' : ''}` : `Version 0.9.0 Build ${build > 0 ? build : 'dev'} · Electron ${vers.electron || '?'} · Chromium ${vers.chrome || '?'}`);
+      const verLine = el('p', 'muted', rust
+        ? `Build ${build > 0 ? build : 'dev'} · Rust · GTK ${vers.gtk || '?'} · WebKitGTK ${vers.webkit || '?'}${vers.appimage ? ' · AppImage' : ''}`
+        : rwin ? `Build ${build > 0 ? build : 'dev'} · Rust · WebView2 ${vers.webview || '?'}${vers.installed ? ' · installed' : ' · portable'}`
+          : `Version 0.9.0 Build ${build > 0 ? build : 'dev'} · Electron ${vers.electron || '?'} · Chromium ${vers.chrome || '?'}`);
       verLine.style.marginBottom = '16px';
       m.append(verLine);
       const tagline = el('p', null, rust
         ? 'The Rust version of mbrowser for Linux: GTK 4 with a native toolbar and tabs, the WebKit engine, and the same self-hosted sync as the other versions.'
-        : 'A Chromium-based browser with self-hosted sync. Your data, your server.');
+        : rwin ? 'The Rust version of mbrowser for Windows: a small program on the Microsoft Edge WebView2 engine that is part of Windows, with the same self-hosted sync, password vault and home network as the other versions. It updates itself.'
+          : 'A Chromium-based browser with self-hosted sync. Your data, your server.');
       tagline.style.marginBottom = '16px';
       m.append(tagline);
-      if (rust && vers.data) { const dl = el('p', 'muted', 'Your data: ' + vers.data); dl.style.cssText = 'font-size:12px;margin:-8px 0 16px'; m.append(dl); }
+      if ((rust || rwin) && vers.data) { const dl = el('p', 'muted', 'Your data: ' + vers.data + (vers.dir ? '  ·  Program: ' + vers.dir : '')); dl.style.cssText = 'font-size:12px;margin:-8px 0 16px'; m.append(dl); }
       const ghLink = document.createElement('a');
       ghLink.href = 'https://github.com/flesheatingbug/mbrowser';
       ghLink.textContent = 'github.com/flesheatingbug/mbrowser →';
