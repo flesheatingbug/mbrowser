@@ -5,12 +5,13 @@
 <h1 align="center">mbrowser</h1>
 
 <p align="center">
-  <b>A fast, private browser for Linux, Windows and Android that syncs to a server you own.</b><br>
+  <b>A fast, private browser for Linux, Windows and Android that syncs to a server you own. The desktop browser is now written in Rust.</b><br>
   Bookmarks, speed dials, history, open tabs, passwords and settings follow you everywhere, on your own server, or optionally your own Google Drive or OneDrive.
 </p>
 
 <p align="center">
-  <a href="https://github.com/flesheatingbug/mbrowser/actions/workflows/build.yml"><img alt="Desktop build" src="https://github.com/flesheatingbug/mbrowser/actions/workflows/build.yml/badge.svg"></a>
+  <a href="https://github.com/flesheatingbug/mbrowser/actions/workflows/rust-gtk4-appimage.yml"><img alt="Linux (Rust) build" src="https://github.com/flesheatingbug/mbrowser/actions/workflows/rust-gtk4-appimage.yml/badge.svg"></a>
+  <a href="https://github.com/flesheatingbug/mbrowser/actions/workflows/rust-win.yml"><img alt="Windows (Rust) build" src="https://github.com/flesheatingbug/mbrowser/actions/workflows/rust-win.yml/badge.svg"></a>
   <a href="https://github.com/flesheatingbug/mbrowser/actions/workflows/android.yml"><img alt="Android build" src="https://github.com/flesheatingbug/mbrowser/actions/workflows/android.yml/badge.svg"></a>
   <a href="https://github.com/flesheatingbug/mbrowser/releases"><img alt="Releases" src="https://img.shields.io/github/v/release/flesheatingbug/mbrowser?include_prereleases&label=release"></a>
 </p>
@@ -20,7 +21,8 @@
 ## Why mbrowser
 
 - **Your data stays yours.** Sync goes to a small Docker server you host. Nothing is sent to anyone else, and there is no telemetry.
-- **One browser, three platforms.** A desktop browser (Electron) for Linux and Windows, and a native Android app, all kept in step.
+- **Written in Rust, small and fast.** The desktop browser is a Rust program on the web engine your system already has: GTK 4 and WebKitGTK on Linux, Microsoft Edge WebView2 on Windows. No bundled Chromium, a download of a few megabytes, and it updates itself.
+- **One browser, three platforms.** Rust for Linux and Windows and a native Android app (Kotlin), all kept in step and syncing the same data.
 - **A start page you can arrange.** Visual speed dials with folders, several pages, wallpapers and drag-and-drop, the same on every device.
 - **Built-in privacy.** Ad and tracker blocking, an encrypted password vault and private windows are part of the browser, not add-ons.
 
@@ -44,6 +46,16 @@
 
 | Platform | Download |
 |----------|----------|
+| 🐧 **Linux** (Rust, AppImage) | [mbrowser-gtk4-x86_64.AppImage](https://github.com/flesheatingbug/mbrowser/releases/download/gtk4-latest/mbrowser-gtk4-x86_64.AppImage) |
+| 🪟 **Windows** (Rust, installer) | [mbrowser-rust-windows-x64-setup.exe](https://github.com/flesheatingbug/mbrowser/releases/download/win-rust-latest/mbrowser-rust-windows-x64-setup.exe) · [zip, no install](https://github.com/flesheatingbug/mbrowser/releases/download/win-rust-latest/mbrowser-rust-windows-x64.zip) |
+| 🤖 **Android** (APK) | [mbrowser.apk](https://github.com/flesheatingbug/mbrowser/releases/download/latest-apk/mbrowser.apk) |
+| 🐳 **Sync server** (Docker) | [Setup guide](#sync-server--docker-setup-dockhand--dockge--portainer--compose) |
+
+> **Linux** needs GTK 4 and WebKitGTK 6 (`sudo pacman -S gtk4 webkitgtk-6.0` on Arch/CachyOS, `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4` on Debian/Ubuntu). **Windows** uses the WebView2 engine built into Windows 10 and 11.
+> **Android:** enable *Install from unknown sources* in your device settings, then open the APK to install.
+> The older Electron desktop build is still in the [latest-desktop release](https://github.com/flesheatingbug/mbrowser/releases/tag/latest-desktop) but is no longer updated.
+
+----------|----------|
 | 🐧 **Linux** (AppImage) | [mbrowser-linux.AppImage](https://github.com/flesheatingbug/mbrowser/releases/download/latest-desktop/mbrowser-linux.AppImage) |
 | 🪟 **Windows** (Installer) | [mbrowser-windows-setup.exe](https://github.com/flesheatingbug/mbrowser/releases/download/latest-desktop/mbrowser-windows-setup.exe) |
 | 🤖 **Android** (APK) | [mbrowser.apk](https://github.com/flesheatingbug/mbrowser/releases/download/latest-apk/mbrowser.apk) |
@@ -110,7 +122,7 @@
 - On Android, drive **profiles** are listed in the menu (tap the profile row) and you can add new ones. Data that belongs to another account or profile is never uploaded into the drive.
 - Sign-in opens inside the browser itself. Sign-in uses only access to the app's own hidden folder, not the rest of your drive.
 
-### Extensions (beta)
+### Extensions (beta, older Electron build only)
 - Install unpacked Chrome extensions (MV2 or MV3) or paste a **Chrome Web Store link** to download and install directly
 - Content-script-only extensions work: they inject into pages, `chrome.storage` is available, and the toolbar button and popup open normally
 - **Permanent beta limitation:** Electron does not run MV3 background service workers. Extensions that rely on one — AdBlock, uBlock Origin, most large MV3 ad blockers — will install and their content scripts may inject, but the popup and options page will be blank because they cannot reach the background. Extensions with no service worker (OFMB, Stylus, most simple MV2 extensions) work as expected. Extensions apply to normal tabs only, not private windows. This limitation is in Electron itself and is unlikely to change.
@@ -137,10 +149,14 @@
 ## How it works
 
 ```
-  Linux / Windows (Electron)  ──┐
-                                ├──  HTTPS  ──▶  your sync server (Docker, SQLite)
-  Android (native Kotlin)     ──┘
+  Linux   (Rust · GTK 4 + WebKitGTK)  ──┐
+  Windows (Rust · WebView2)           ──┼──  HTTPS  ──▶  your sync server (Docker, SQLite)
+  Android (native Kotlin)             ──┘
 ```
+
+The two desktop builds are Rust programs that share their sync, password vault and home-network code and use the same
+internal pages (start page, settings, bookmarks, history, passwords). The Linux build draws a native GTK 4 toolbar and
+tab strip; the Windows build draws its own title bar and runs on the WebView2 engine that ships with Windows.
 
 Everything is encrypted in transit, and the password vault is encrypted on your device before it is sent, so the server only ever stores ciphertext for it.
 
@@ -190,41 +206,34 @@ The native Android app: a speed dial start page with your wallpaper, a full menu
 
 ## Installing on Linux
 
-### AppImage (recommended)
-
 ```bash
-chmod +x mbrowser-linux.AppImage
-./mbrowser-linux.AppImage
+chmod +x mbrowser-gtk4-x86_64.AppImage
+./mbrowser-gtk4-x86_64.AppImage
 ```
 
-Or install it as a system app (adds an application menu entry and desktop icon):
-
-```bash
-# Using the system Electron (Arch/CachyOS):
-sudo pacman -S electron
-git clone https://github.com/flesheatingbug/mbrowser.git
-cd mbrowser
-electron .
-```
+The first start adds mbrowser to your application menu. It checks for updates by itself (Menu > Check for updates).
 
 ### From source
 
-Requires Node 20+ and npm.
+Needs Rust, GTK 4 and WebKitGTK 6 development files.
 
 ```bash
 git clone https://github.com/flesheatingbug/mbrowser.git
-cd mbrowser
-npm install
-npm start
+cd mbrowser/rust-gtk4
+cargo build --release
+MBROWSER_ASSETS=.. ./target/release/mbrowser-gtk4
 ```
 
 ---
 
 ## Installing on Windows
 
-Run **mbrowser-windows-setup.exe** and follow the installer. No administrator rights required (installs per-user by default).
+Run **mbrowser-rust-windows-x64-setup.exe**. No administrator rights are needed: it installs for your user, adds a
+Start menu entry and registers mbrowser so you can pick it as the default browser in Settings > Apps > Default apps.
+Or unzip **mbrowser-rust-windows-x64.zip** anywhere and run `mbrowser.exe`. Both update themselves.
 
-If you see a Windows Defender SmartScreen warning, click **More info → Run anyway** — the app is unsigned.
+If you see a Windows Defender SmartScreen warning, click **More info → Run anyway**. The app is not code-signed.
+Your data is kept in `%APPDATA%\mbrowser-rs`.
 
 ---
 
@@ -352,15 +361,15 @@ docker compose pull && docker compose up -d
 
 ## Building from source
 
-The Windows and Linux builds are produced automatically by GitHub Actions. To build locally:
+GitHub Actions builds the Linux AppImage (`rust-gtk4-appimage.yml`), the Windows installer and zip (`rust-win.yml`)
+and the Android APK. To build the desktop browser yourself:
 
 ```bash
-npm install
-npm run dist:linux   # Linux AppImage
-npm run dist:win     # Windows installer + zip
+cd rust-gtk4 && cargo build --release   # Linux (needs GTK 4 + WebKitGTK 6 dev files)
+cd rust-win  && cargo build --release   # Windows (WebView2)
 ```
 
-Output is in `dist/`.
+Run the result with `MBROWSER_ASSETS` pointing at the repository folder, which holds the internal pages.
 
 ---
 
@@ -368,23 +377,17 @@ Output is in `dist/`.
 
 ```
 mbrowser/
-├── main.js              # Main process: windows, tabs, IPC, sync, vault
-├── preload.js           # Chrome UI ↔ main process bridge
-├── page-preload.js      # my:// internal pages bridge
-├── ui.html              # Toolbar, tabs, status bar
-├── overlay.html         # Popups (password fill, find, etc.)
-├── pages/               # Internal browser pages (my:// protocol)
+├── rust-gtk4/           # Linux browser in Rust: GTK 4 window, native toolbar and tabs, WebKitGTK
+├── rust-win/            # Windows browser in Rust: tao + wry on WebView2, installer in rust-win/installer
+├── pages/               # Internal browser pages (my://), shared by every desktop build
 │   ├── start.html       # Speed dial / new tab page
-│   ├── bookmarks.html   # Bookmark manager
-│   ├── passwords.html   # Password / card / address vault
-│   ├── history.html     # Browsing history
-│   ├── downloads.html   # Downloads
 │   ├── settings.html    # Settings
-│   ├── profiles.html    # Profile manager
-│   └── ...
-├── lib/                 # Shared modules (vault, settings, sync, blocker)
+│   ├── bookmarks.html, history.html, passwords.html, downloads.html, profiles.html, ...
+├── ui.html, overlay.html, page-preload.js   # Toolbar, pop-ups and page bridge (used by the Windows build)
+├── assets/              # Icons, wallpapers, themes, reader view and cookie-banner scripts
 ├── server/              # Self-hosted sync server (Python, SQLite, Docker)
-└── android/             # Android companion app (Kotlin)
+├── android/             # Android app (Kotlin)
+└── main.js, lib/        # The older Electron desktop build (no longer updated)
 ```
 
 ---

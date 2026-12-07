@@ -27,7 +27,7 @@ jobs:
           $d = "mbrowser-rust-windows"
           New-Item -ItemType Directory -Force "$d/app/assets" | Out-Null
           Copy-Item rust-win/target/release/mbrowser-win.exe "$d/mbrowser.exe"
-          Copy-Item ui.html, overlay.html, resizer.html, gate.html, preload.js, page-preload.js "$d/app/"
+          Copy-Item ui.html, overlay.html, resizer.html, gate.html, lock.html, preload.js, page-preload.js "$d/app/"
           Copy-Item -Recurse pages "$d/app/pages"
           Copy-Item assets/* "$d/app/assets/" -Recurse
           Set-Content "$d/README.txt" "mbrowser Rust for Windows (WebView2), build ${{ github.run_number }}.`r`nUnzip anywhere and run mbrowser.exe. Needs the WebView2 runtime (built into Windows 10/11).`r`nData is kept in %APPDATA%\mbrowser-rs (separate from the Electron version)."

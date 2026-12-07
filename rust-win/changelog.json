@@ -2,6 +2,11 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Closing the last tab opens the speed dial (Settings > Tabs to close the window instead).",
+      "Full main menu as on Linux: history, bookmarks, downloads, passwords, notes, zoom, find, print, translate, trackers per site, Identify this page as, More tools, appearance, check for updates.",
+      "White mbrowser logo on the start page, menu, window and installer.",
+      "Speed dial site icons and page pictures on the start page.",
+      "Lock profile no longer opens a \"Not found\" page.",
       "Windows installer (mbrowser-rust-windows-x64-setup.exe): installs for your user without admin rights, adds a Start menu entry and lets you pick mbrowser as the default browser in Windows settings.",
       "Settings > About shows the Windows build, the WebView2 version and where the program and your data are.",
       "Profiles work: open, add (local or from your server), rename, passwords, and \"Who is browsing?\" at start.",

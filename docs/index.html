@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>mbrowser — Browse your way. Your data. Your server.</title>
-<meta name="description" content="A fast, private browser for Linux, Windows and Android that syncs to a server you own. Download mbrowser free.">
+<meta name="description" content="A fast, private browser for Linux, Windows and Android that syncs to a server you own, now written in Rust. Download mbrowser free.">
 <meta name="theme-color" content="#070b1a">
 <link rel="icon" href="icon.png">
 <meta property="og:title" content="mbrowser">
@@ -125,9 +125,9 @@ footer a{text-decoration:none;margin-right:18px}footer a:hover{color:#fff}
 </div></nav>
 
 <header class="hero" id="top"><div class="wrap">
-  <span class="pill"><i></i> Linux · Windows · Android — updated continuously</span>
+  <span class="pill"><i></i> Now written in Rust · Linux · Windows · Android</span>
   <h1>Browse <span class="g">your way.</span><br>Your data. Your server.</h1>
-  <p class="lead">A fast, private browser that keeps your bookmarks, tabs, history, passwords and settings in step on every device, through a server <b>you</b> host or your own Drive. No telemetry. No account with us.</p>
+  <p class="lead">A fast, private browser that keeps your bookmarks, tabs, history, passwords and settings in step on every device, through a server <b>you</b> host or your own Drive. No telemetry. No account with us. The desktop browser is a small Rust program on the web engine your system already has.</p>
   <div class="cta">
     <a class="btn" id="mainDl" href="#download">⬇ Download mbrowser</a>
     <a class="btn ghost" href="#features">See what it does</a>
@@ -141,10 +141,10 @@ footer a{text-decoration:none;margin-right:18px}footer a:hover{color:#fff}
   <h2>Grab it. <span class="g">It's free.</span></h2>
   <p class="sub">Direct links, always the newest build. The desktop apps update themselves after install.</p>
   <div class="dl" style="text-align:left">
-    <div class="card" data-os="linux"><span class="ico">🐧</span><h3>Linux</h3><div class="meta"><span>AppImage</span><span>x86_64</span></div><p>Runs on any distro. Make it executable and launch.</p>
-      <a class="btn" href="https://github.com/flesheatingbug/mbrowser/releases/download/latest-desktop/mbrowser-linux.AppImage">⬇ mbrowser-linux.AppImage</a></div>
-    <div class="card" data-os="windows"><span class="ico">🪟</span><h3>Windows</h3><div class="meta"><span>Installer</span><span>Windows 10 / 11</span></div><p>One-click installer with automatic updates.</p>
-      <a class="btn" href="https://github.com/flesheatingbug/mbrowser/releases/download/latest-desktop/mbrowser-windows-setup.exe">⬇ mbrowser-windows-setup.exe</a></div>
+    <div class="card" data-os="linux"><span class="ico">🐧</span><h3>Linux</h3><div class="meta"><span>Rust · AppImage</span><span>x86_64</span></div><p>GTK 4 and WebKitGTK, native toolbar and tabs. Make it executable and launch; it updates itself.</p>
+      <a class="btn" href="https://github.com/flesheatingbug/mbrowser/releases/download/gtk4-latest/mbrowser-gtk4-x86_64.AppImage">⬇ mbrowser-gtk4-x86_64.AppImage</a></div>
+    <div class="card" data-os="windows"><span class="ico">🪟</span><h3>Windows</h3><div class="meta"><span>Rust · Installer</span><span>Windows 10 / 11</span></div><p>Runs on the WebView2 engine built into Windows. No admin rights needed, updates itself.</p>
+      <a class="btn" href="https://github.com/flesheatingbug/mbrowser/releases/download/win-rust-latest/mbrowser-rust-windows-x64-setup.exe">⬇ mbrowser-rust-windows-x64-setup.exe</a></div>
     <div class="card" data-os="android"><span class="ico">🤖</span><h3>Android</h3><div class="meta"><span>APK</span><span>Native app</span></div><p>Allow “install from unknown sources”, then open the file.</p>
       <a class="btn" href="https://github.com/flesheatingbug/mbrowser/releases/download/latest-apk/mbrowser.apk">⬇ mbrowser.apk</a></div>
     <div class="card" data-os="server"><span class="ico">🐳</span><h3>Sync server</h3><div class="meta"><span>Docker</span><span>~ tiny</span></div><p>Self-host your sync in one container. Python + SQLite.</p>
@@ -157,6 +157,7 @@ footer a{text-decoration:none;margin-right:18px}footer a:hover{color:#fff}
   <div class="center rv"><div class="kick">Features</div><h2>Everything you expect. <span class="g">Nothing you don't.</span></h2>
   <p class="sub">A browser built around privacy, speed and getting out of your way.</p></div>
   <div class="feat">
+    <div class="card rv"><span class="ico">🦀</span><h3>Written in Rust</h3><p>A few megabytes instead of a bundled Chromium. GTK 4 and WebKitGTK on Linux, WebView2 on Windows, one shared sync and vault.</p></div>
     <div class="card rv"><span class="ico">🧩</span><h3>Speed dial start page</h3><p>Visual tiles with folders, several pages, wallpapers (even online ones) and drag-and-drop, the same on every device.</p></div>
     <div class="card rv"><span class="ico">🛡️</span><h3>Built-in privacy</h3><p>Ad and tracker blocking, cookie pop-up hiding, private windows and per-site controls, no add-ons needed.</p></div>
     <div class="card rv"><span class="ico">🔐</span><h3>Encrypted password vault</h3><p>AES-256 with a key only you hold. Syncs as ciphertext, with cards and addresses too.</p></div>

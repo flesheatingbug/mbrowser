@@ -273,7 +273,7 @@ pub fn gate_html(root: &std::path::Path, mode: &str) -> String {
     let page = std::fs::read_to_string(root.join("gate.html")).unwrap_or_default();
     let page = page.replace("let mode = q.get('mode');", &format!("let mode = {};", json!(mode)));
     // shown from a string, so the logo goes in as data
-    let logo = std::fs::read(root.join("assets/icon.png")).map(|d| format!("data:image/png;base64,{}", B64.encode(d))).unwrap_or_default();
+    let logo = std::fs::read(root.join("assets/icons/white-m-128.png")).or_else(|_| std::fs::read(root.join("assets/icon.png"))).map(|d| format!("data:image/png;base64,{}", B64.encode(d))).unwrap_or_default();
     let page = page.replace("src=\"assets/icon.png\"", &format!("src=\"{logo}\""));
     let shim = r#"<script>
 (function(){var P={},n=0;function post(o){try{window.ipc.postMessage(JSON.stringify(o))}catch(e){}}

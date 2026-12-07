@@ -2182,6 +2182,13 @@ fn close_tab(b: &B, id: u32) {
             return;
         }
         // the last tab of the last window leaves a fresh speed dial instead of closing the browser
+        // (tabs.lastTabSpeedDial off: closing it quits)
+        if !s_bool(&b.borrow().settings, "tabs.lastTabSpeedDial", true) {
+            if let Some(ui) = tab_ui(b, id) {
+                ui.win.close();
+            }
+            return;
+        }
         open_tab(b, NewTab { win: Some(wid), ..Default::default() });
     }
     split::remove(b, id);

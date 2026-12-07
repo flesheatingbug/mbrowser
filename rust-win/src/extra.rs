@@ -433,7 +433,8 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             let _ = std::process::Command::new("cmd").args(["/c", "start", "ms-settings:defaultapps"]).spawn();
             json!(true)
         }
-        "thumb:refresh" | "icon:apply" => json!(false),
+        "thumb:refresh" => crate::thumbs::refresh(b, a.get(0).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])),
+        "icon:apply" => json!(false),
         "folder:pick" => match rfd::FileDialog::new().set_title("Choose a folder").pick_folder() {
             Some(p) => json!({"path": p.to_string_lossy()}),
             None => json!({"canceled": true}),

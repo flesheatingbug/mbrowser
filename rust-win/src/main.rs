@@ -19,6 +19,7 @@ mod lock;
 mod more;
 mod pw;
 mod sync;
+mod thumbs;
 mod update;
 mod vault;
 mod wallpaper;
@@ -186,6 +187,8 @@ pub struct Tab {
     pub readable: bool,
     pub reader_on: bool,
     pub zoom: f64,
+    /// "Identify this page as" the view was made with (None = the engine's own)
+    pub ua: Option<String>,
 }
 
 #[derive(Default)]
@@ -589,7 +592,7 @@ window.addEventListener('message',function(e){if(!e.data||!e.data.__mbreq)return
 function post(o){window.__mbpost(o)}
 window.addEventListener('error',function(e){post({k:'err',m:String(e.message)+' @'+e.filename+':'+e.lineno})});
 window.addEventListener('unhandledrejection',function(e){post({k:'err',m:'rejection '+String(e.reason&&(e.reason.stack||e.reason))})});
-var OURS=/^(c:[tnwlrfdhjkpo0=+\-]|cs:[tnpbdeojal]|c:Tab|cs:Tab|c:PageUp|c:PageDown|a:ArrowLeft|a:ArrowRight|a:Home|F5|F6|F11|F12|Escape|c:F5)$/;
+var OURS=/^(c:[tnwlrfdhjkpou0=+,\-]|cs:[tnpbdeojal]|c:Tab|cs:Tab|c:PageUp|c:PageDown|a:ArrowLeft|a:ArrowRight|a:Home|F5|F6|F11|F12|Escape|c:F5)$/;
 window.addEventListener('keydown',function(e){
  var k=e.key.length===1?e.key.toLowerCase():e.key;
  var p=(e.ctrlKey||e.metaKey?'c':'')+(e.shiftKey&&(e.ctrlKey||e.metaKey)?'s':'')+(e.altKey?'a':'');
@@ -674,7 +677,13 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
                 return read(root.join("pages/common.css")).map(|d| text(d, "text/css")).unwrap_or(nf);
             }
             if path == "/logo.png" {
-                return read(root.join("assets/icon.png")).map(|d| (d, "image/png")).unwrap_or(nf);
+                // the program icon (appearance.icon, white m by default); white ones would vanish on light themes, so blue there
+                let mut kind = s_str(&br.settings, "appearance.icon");
+                if !theme_vars(&br)["dark"].as_bool().unwrap_or(true) {
+                    kind = match kind.as_str() { "white" => "blue".into(), "white-m" => "blue-m".into(), _ => kind };
+                }
+                let f = if kind.is_empty() || kind == "classic" { "assets/icon.png".to_string() } else { format!("assets/icons/{kind}-128.png") };
+                return read(root.join(&f)).or_else(|| read(root.join("assets/icon.png"))).map(|d| (d, "image/png")).unwrap_or(nf);
             }
             if let Some(n) = path.strip_prefix("/icon/") {
                 let n = n.trim_end_matches(".png");
@@ -704,7 +713,19 @@ fn serve_my(b: &B, uri: &str) -> (Vec<u8>, &'static str) {
 }
 
 fn answer_proto(b: &B, uri: &str, resp: RequestAsyncResponder) {
-    let (data, mime) = serve_my(b, &from_engine(uri));
+    let u = from_engine(uri);
+    if u.starts_with("my://dialicon") {
+        return thumbs::dialicon(b, &u, resp);
+    }
+    if u.starts_with("my://thumb/") {
+        let d = thumbs::serve_thumb(b, &u);
+        let r = match d {
+            Some(d) => http::Response::builder().status(200).header("Content-Type", "image/jpeg").header("Access-Control-Allow-Origin", "*").header("Cache-Control", "no-store").body(d),
+            None => http::Response::builder().status(404).header("Access-Control-Allow-Origin", "*").body(vec![]),
+        };
+        return resp.respond(r.unwrap_or_else(|_| http::Response::new(vec![])));
+    }
+    let (data, mime) = serve_my(b, &u);
     let status = if data == b"Not found" { 404 } else { 200 };
     let r = http::Response::builder()
         .status(status)
@@ -1054,6 +1075,7 @@ fn unique_path(dir: &str, name: &str) -> PathBuf {
 
 /// A web view inside the window. `src` names it in messages ("tabs", "toolbar", "tab:5" ...).
 fn make_view(b: &B, src: &str, url: &str, private: bool, chrome: bool, bounds: Rect, visible: bool) -> WebView {
+    let ua = if chrome { None } else { more::identity_for(b, url).map(|id| more::ua_of(&id).to_string()) };
     let (proxy, root, filter) = {
         let br = b.borrow();
         (br.proxy.clone(), br.root.clone(), if chrome { None } else { extra::filter_script(b) })
@@ -1061,7 +1083,7 @@ fn make_view(b: &B, src: &str, url: &str, private: bool, chrome: bool, bounds: R
     let mut br = b.borrow_mut();
     let Br { ctx, pctx, win, .. } = &mut *br;
     let ctx = if private { pctx } else { ctx };
-    make_view_raw(ctx, win, &proxy, &root, filter, src, url, private, chrome, bounds, visible)
+    make_view_raw(ctx, win, &proxy, &root, filter, src, url, private, chrome, bounds, visible, ua)
 }
 
 /// Every view must start the browser with the same options (WebView2 shares one browser per data folder):
@@ -1078,7 +1100,7 @@ fn browser_args() -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>, root: &std::path::Path, filter: Option<String>, src: &str, url: &str, private: bool, chrome: bool, bounds: Rect, visible: bool) -> WebView {
+fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>, root: &std::path::Path, filter: Option<String>, src: &str, url: &str, private: bool, chrome: bool, bounds: Rect, visible: bool, ua: Option<String>) -> WebView {
     let pre = std::fs::read_to_string(root.join(if chrome { "preload.js" } else { "page-preload.js" })).unwrap_or_default();
     let mut script = keys_script();
     script.push('\n');
@@ -1100,6 +1122,9 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         .with_clipboard(true)
         .with_incognito(private)
         .with_hotkeys_zoom(false);
+    if let Some(ua) = ua {
+        wb = wb.with_user_agent(ua);
+    }
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
@@ -1224,6 +1249,7 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
         (id, url.map(|u| u.to_string()).unwrap_or_else(|| new_tab_url(&br)))
     };
     let pr = page_rect(b);
+    let tab_ua = more::identity_for(b, &target);
     let view = make_view(b, &format!("tab:{id}"), &target, private, false, pr, false);
     let pos = {
         let br = b.borrow();
@@ -1232,7 +1258,7 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
     };
     b.borrow_mut().tabs.insert(pos, Tab {
         id, view: view.clone(), title: String::new(), url: target, loading: true, pinned: false, private, muted: false, hover: String::new(),
-        custom: None, group: None, readable: false, reader_on: false, zoom: 1.0,
+        custom: None, group: None, readable: false, reader_on: false, zoom: 1.0, ua: tab_ua,
     });
     if !background {
         switch_tab(b, id);
@@ -1247,11 +1273,13 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
 pub fn renew_view(b: &B, id: u32) {
     let Some((url, private, active)) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.url.clone(), t.private, t.id == b.borrow().active)) else { return };
     let pr = page_rect(b);
+    let new_ua = more::identity_for(b, &url);
     let view = make_view(b, &format!("tab:{id}"), &url, private, false, pr, active);
     let old = {
         let mut br = b.borrow_mut();
         br.tabs.iter_mut().find(|t| t.id == id).map(|t| {
             t.loading = true;
+            t.ua = new_ua.clone();
             std::mem::replace(&mut t.view, view.clone())
         })
     };
@@ -1299,6 +1327,11 @@ pub fn switch_tab(b: &B, id: u32) {
 }
 
 pub fn close_tab(b: &B, id: u32) {
+    // the last tab leaves a fresh speed dial instead of closing the window (tabs.lastTabSpeedDial)
+    let last = b.borrow().tabs.len() == 1 && b.borrow().tabs[0].id == id;
+    if last && s_bool(&b.borrow().settings, "tabs.lastTabSpeedDial", true) {
+        new_tab(b, Some("my://start"), false, false);
+    }
     let (next, empty, gone) = {
         let mut br = b.borrow_mut();
         let Some(pos) = br.tabs.iter().position(|t| t.id == id) else { return };
@@ -1612,29 +1645,7 @@ fn popup(b: &B, items: &[(&str, String)]) {
 }
 
 fn main_menu(b: &B) {
-    let s = |x: &str| x.to_string();
-    popup(b, &[
-        ("New tab", s("newtab")),
-        ("New private tab", s("privatetab")),
-        ("Reopen closed tab", s("reopen")),
-        ("", s("-")),
-        ("Bookmarks", s("open:my://bookmarks")),
-        ("History", s("open:my://history")),
-        ("Downloads", s("open:my://downloads")),
-        ("", s("-")),
-        ("Find in page", s("find")),
-        ("Zoom in", s("zoom:1")),
-        ("Zoom out", s("zoom:-1")),
-        ("Reset zoom", s("zoom:0")),
-        ("Print…", s("print")),
-        ("Developer tools", s("devtools")),
-        ("", s("-")),
-        ("Settings", s("open:my://settings")),
-        ("Profiles", s("open:my://settings#profiles")),
-        ("Lock profile\tCtrl+Shift+L", s("lock")),
-        ("About mbrowser", s("open:my://settings#about")),
-        ("Quit", s("quit")),
-    ]);
+    more::main_menu(b);
 }
 
 /// The profile button: sync status, every profile (click opens it), manage, sync settings, quit.
@@ -1846,6 +1857,15 @@ fn key(b: &B, k: &str) {
         "c:f" => open_find(b),
         "c:d" => open_bookmark_popup(b),
         "cs:a" => open_palette(b),
+        "c:u" => {
+            let u = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).map(|t| t.url.clone()).unwrap_or_default();
+            if is_web(&u) {
+                new_tab(b, Some(&format!("view-source:{u}")), false, false);
+            }
+        }
+        "c:," => {
+            new_tab(b, Some("my://settings"), false, false);
+        }
         "c:h" => {
             new_tab(b, Some("my://history"), false, false);
         }
@@ -2394,6 +2414,16 @@ fn on_event(b: &B, ev: Ev) {
                 return;
             };
             let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
+            if started && is_web(&url) {
+                let have = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.ua.clone());
+                if let Some(have) = have {
+                    if more::identity_for(b, &url) != have {
+                        with_tab(b, id, |t| t.url = url.clone());
+                        renew_view(b, id);
+                        return;
+                    }
+                }
+            }
             if started {
                 pw::page_changed(b, id);
                 with_tab(b, id, |t| {
@@ -2425,6 +2455,7 @@ fn on_event(b: &B, ev: Ev) {
                     }
                 }
                 extra::detect_reader(b, id);
+                thumbs::page_loaded(b, id);
             }
             push(b);
         }
@@ -2574,7 +2605,7 @@ fn main() {
     let prof = extra::profile_info(&extra::profile_id());
     let title = if extra::profile_id() == "default" { "mbrowser".to_string() } else { format!("mbrowser - {}", prof["name"].as_str().unwrap_or("")) };
     let mut wb = WindowBuilder::new().with_title(title).with_decorations(!frameless).with_inner_size(LogicalSize::new(1280.0, 820.0)).with_min_inner_size(LogicalSize::new(480.0, 360.0));
-    if let Ok(img) = std::fs::read(root.join("assets/icons/blue-64.png")).or_else(|_| std::fs::read(root.join("assets/icon.png"))) {
+    if let Ok(img) = std::fs::read(root.join("assets/icons/white-m-128.png")).or_else(|_| std::fs::read(root.join("assets/icon.png"))) {
         if let Some(icon) = png_icon(&img) {
             wb = wb.with_window_icon(Some(icon));
         }
@@ -2607,7 +2638,7 @@ fn main() {
     };
     let s0 = window.inner_size().to_logical::<f64>(window.scale_factor());
     let (w, h) = (s0.width, s0.height);
-    let mk = |ctx: &mut WebContext, src: &str, url: &str, r: Rect, vis: bool| make_view_raw(ctx, &window, &proxy, &root, None, src, url, false, true, r, vis);
+    let mk = |ctx: &mut WebContext, src: &str, url: &str, r: Rect, vis: bool| make_view_raw(ctx, &window, &proxy, &root, None, src, url, false, true, r, vis, None);
     let tabs_v = mk(&mut ctx, "tabs", "my://chrome/ui.html?part=tabs", rect(0.0, 0.0, w, TAB_H), true);
     let tool_v = mk(&mut ctx, "toolbar", "my://chrome/ui.html?part=toolbar", rect(0.0, TAB_H, w, TOOL_H), true);
     let status_v = mk(&mut ctx, "status", "my://chrome/ui.html?part=status", rect(0.0, h - STATUS_H, w, STATUS_H), true);

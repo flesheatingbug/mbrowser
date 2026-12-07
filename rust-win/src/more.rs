@@ -115,6 +115,9 @@ pub fn invoke(b: &B, ch: &str, _a: &[Value]) -> Option<Value> {
 
 /// Menu items of this file (ids "dl:<id>:<what>", "engine:<id>", "url:<what>").
 pub fn menu_cmd(b: &B, id: &str) -> bool {
+    if main_cmd(b, id) {
+        return true;
+    }
     if let Some(rest) = id.strip_prefix("dl:") {
         let (n, what) = rest.split_once(':').unwrap_or(("", ""));
         let n: u64 = n.parse().unwrap_or(0);
@@ -269,4 +272,207 @@ pub fn refresh_tablist(b: &B) {
     }
     let ov = b.borrow().overlay_v.clone();
     emit(&ov, "tablist:data", json!([tablist_data(b)]));
+}
+
+// ---------------------------------------------------------------- the main menu (as in the Electron and Linux builds)
+
+pub enum Mi {
+    Item(String, String, Option<&'static str>, bool),
+    Check(String, String, bool, bool),
+    Sep,
+    Sub(String, Vec<Mi>),
+}
+
+fn it(label: &str, id: &str, accel: Option<&'static str>) -> Mi {
+    Mi::Item(label.to_string(), id.to_string(), accel, true)
+}
+
+fn build(items: &[Mi], add: &mut dyn FnMut(&dyn muda::IsMenuItem)) {
+    use muda::{CheckMenuItem, MenuItem, PredefinedMenuItem, Submenu};
+    for i in items {
+        match i {
+            Mi::Item(l, id, acc, en) => add(&MenuItem::with_id(id.clone(), l, *en, acc.and_then(|a| a.parse().ok()))),
+            Mi::Check(l, id, on, en) => add(&CheckMenuItem::with_id(id.clone(), l, *en, *on, None)),
+            Mi::Sep => add(&PredefinedMenuItem::separator()),
+            Mi::Sub(l, sub) => {
+                let s = Submenu::new(l, true);
+                build(sub, &mut |x| {
+                    let _ = s.append(x);
+                });
+                add(&s);
+            }
+        }
+    }
+}
+
+pub fn popup_rich(b: &B, items: &[Mi]) {
+    let m = muda::Menu::new();
+    build(items, &mut |x| {
+        let _ = m.append(x);
+    });
+    {
+        let br = b.borrow();
+        #[cfg(windows)]
+        unsafe {
+            use muda::ContextMenu;
+            use tao::platform::windows::WindowExtWindows;
+            m.show_context_menu_for_hwnd(br.win.hwnd() as isize, None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use muda::ContextMenu;
+            use tao::platform::unix::WindowExtUnix;
+            m.show_context_menu_for_gtk_window(br.win.gtk_window().as_ref(), None);
+        }
+    }
+    b.borrow_mut().menu = Some(m);
+}
+
+pub fn main_menu(b: &B) {
+    let (url, zoom, blocker, allowed) = {
+        let br = b.borrow();
+        let t = br.tabs.iter().find(|t| t.id == br.active);
+        let url = t.map(|t| t.url.clone()).unwrap_or_default();
+        let site = extra::site_key(&url);
+        (url, t.map_or(100, |t| (t.zoom * 100.0).round() as i64), s_bool(&br.settings, "privacy.blockTrackers", true), !site.is_empty() && extra::site_allowed(&br.settings, &site))
+    };
+    let web = is_web(&url);
+    let ident = identity_for(b, &url);
+    let mut idm = vec![];
+    for (label, id) in IDENTITIES {
+        idm.push(Mi::Check(label.to_string(), format!("ident:{}", id.unwrap_or("none")), ident.as_deref() == *id, web));
+    }
+    let items = vec![
+        it("New Tab", "newtab", Some("Ctrl+T")),
+        it("New Private Tab", "privatetab", Some("Ctrl+Shift+N")),
+        Mi::Sep,
+        it("History", "open:my://history", Some("Ctrl+H")),
+        it("Bookmark Manager", "open:my://bookmarks", Some("Ctrl+Shift+O")),
+        it("Downloads", "open:my://downloads", Some("Ctrl+J")),
+        it("Password Manager", "open:my://passwords", None),
+        it("Notes", "open:my://notes", None),
+        Mi::Sep,
+        it("Zoom In", "zoom:1", Some("Ctrl+=")),
+        it("Zoom Out", "zoom:-1", Some("Ctrl+-")),
+        it(&format!("Reset Zoom ({zoom}%)"), "zoom:0", Some("Ctrl+0")),
+        Mi::Sep,
+        it("Find in Page", "find", Some("Ctrl+F")),
+        it("Print…", "print", Some("Ctrl+P")),
+        Mi::Item("Translate Page".into(), "mm:translate".into(), None, web),
+        Mi::Sep,
+        Mi::Check("Block Trackers on This Site".into(), "mm:shield".into(), blocker && web && !allowed, web && blocker),
+        Mi::Sub("Identify This Page As".into(), idm),
+        Mi::Sep,
+        Mi::Sub("More Tools".into(), vec![
+            it("Start Page", "open:my://start", None),
+            Mi::Item("Add Page to Speed Dial".into(), "mm:adddial".into(), None, web),
+            it("Quick Commands", "mm:palette", Some("Ctrl+Shift+A")),
+            Mi::Sep,
+            it("Full Screen", "mm:full", Some("F11")),
+            Mi::Item("View Page Source".into(), "mm:source".into(), Some("Ctrl+U"), web),
+            it("Developer Tools", "devtools", Some("F12")),
+            Mi::Sep,
+            it("Profiles", "open:my://settings#profiles", None),
+            it("Library", "open:my://library", None),
+            it("Import Bookmarks and Passwords", "open:my://import", None),
+            it("Server Admin", "open:my://settings#server", None),
+            Mi::Sep,
+            it("Sync Now", "sync:now", None),
+            it("Lock Profile", "lock", Some("Ctrl+Shift+L")),
+        ]),
+        Mi::Sep,
+        it("Settings", "open:my://settings", Some("Ctrl+,")),
+        it("Appearance", "open:my://settings#appearance", None),
+        Mi::Sep,
+        it("Check for updates", "mm:updates", None),
+        it("About mbrowser", "open:my://settings#about", None),
+        it("Quit", "quit", None),
+    ];
+    popup_rich(b, &items);
+}
+
+/// Main-menu commands that have no other home ("mm:..." and "ident:...").
+pub fn main_cmd(b: &B, id: &str) -> bool {
+    if let Some(i) = id.strip_prefix("ident:") {
+        let url = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).map(|t| t.url.clone()).unwrap_or_default();
+        set_identity(b, &url, if i == "none" { None } else { Some(i) });
+        return true;
+    }
+    let Some(c) = id.strip_prefix("mm:") else { return false };
+    let url = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).map(|t| (t.url.clone(), t.title.clone()));
+    match c {
+        "translate" => {
+            extra::send(b, "translate:page", &[], "");
+        }
+        "shield" => extra::toggle_site_blocking(b),
+        "adddial" => {
+            if let Some((u, t)) = url.filter(|x| is_web(&x.0)) {
+                if data::add_speed_dial(b, &u, &t) {
+                    flash_status(b, "Added to the speed dial");
+                }
+            }
+        }
+        "palette" => open_palette(b),
+        "full" => key(b, "F11"),
+        "source" => key(b, "c:u"),
+        "updates" => {
+            flash_status(b, "Checking for updates…");
+            update::check(b);
+        }
+        _ => {}
+    }
+    true
+}
+
+// ---------------------------------------------------------------- "Identify this page as" (site-identity.json, this computer only)
+
+const IDENTITIES: &[(&str, Option<&str>)] = &[("Browser setting (default)", None), ("Chrome", Some("chrome")), ("Firefox", Some("firefox")), ("Safari", Some("safari"))];
+
+pub fn ua_of(id: &str) -> &'static str {
+    match id {
+        "firefox" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+        _ => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+    }
+}
+
+fn site(url: &str) -> String {
+    host_of(url).split(':').next().unwrap_or("").to_lowercase()
+}
+
+fn ids(b: &B) -> Map<String, Value> {
+    read_json(&b.borrow().data.join("site-identity.json")).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+}
+
+/// The identity remembered for this page's site.
+pub fn identity_for(b: &B, url: &str) -> Option<String> {
+    if !is_web(url) {
+        return None;
+    }
+    let h = site(url);
+    ids(b).get(&h).and_then(|v| v.as_str()).map(String::from)
+}
+
+/// Remember it, then give the open tabs of that site a view with the new identity (a view's user agent is fixed).
+fn set_identity(b: &B, url: &str, id: Option<&str>) {
+    let h = site(url);
+    if h.is_empty() || !is_web(url) {
+        return;
+    }
+    let mut m = ids(b);
+    match id {
+        Some(id) => {
+            m.insert(h.clone(), json!(id));
+        }
+        None => {
+            m.remove(&h);
+        }
+    }
+    write_json(&b.borrow().data.join("site-identity.json"), &Value::Object(m));
+    let tabs: Vec<u32> = b.borrow().tabs.iter().filter(|t| site(&t.url) == h).map(|t| t.id).collect();
+    for t in tabs {
+        renew_view(b, t);
+    }
+    let name = IDENTITIES.iter().find(|x| x.1 == id).map(|x| x.0).unwrap_or("");
+    flash_status(b, &format!("{h} now sees this browser as {}", if id.is_none() { "set in Settings" } else { name }));
 }
