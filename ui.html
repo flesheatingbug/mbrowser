@@ -224,6 +224,9 @@
     70% { transform: scale(0.88); }
     100%{ transform: scale(1); }
   }
+  #tabs-wrap .tab { user-select:none; -webkit-user-select:none; }
+  .tab.pdrag { opacity:.92; box-shadow:0 4px 14px rgba(0,0,0,.35); transition:none; }
+  .tab.dropafter::after { content:''; position:absolute; right:-3px; top:6px; bottom:6px; width:3px; border-radius:2px; background:var(--accent); }
   .dl-whoosh-trail { position:fixed; left:0; height:6px; border-radius:3px; pointer-events:none; z-index:99998;
     background:linear-gradient(90deg, transparent, var(--accent)); box-shadow:0 0 14px 3px var(--accent); }
   .dl-chip { position:fixed; z-index:99999; pointer-events:none; padding:5px 10px; border-radius:8px; font-size:12px; white-space:nowrap;
@@ -341,6 +344,61 @@
   let stackDwell = { el: null, ready: false, timer: 0 };
   const resetDwell = () => { clearTimeout(stackDwell.timer); stackDwell = { el: null, ready: false, timer: 0 }; };
   urlInput.addEventListener('contextmenu', (e) => { e.preventDefault(); urlInput.focus(); api.urlMenu(urlInput.selectionStart !== urlInput.selectionEnd); });
+
+
+  // ---- tab dragging with the pointer (Rust Windows: WebView2's HTML drag and drop does not start there) ----
+  // drag along the strip to reorder; hold over the middle of another tab for 0.7 s to stack
+  let PD = null;
+  function ptrDragStart(e, el, t) {
+    if (e.button !== 0 || e.target.closest('button') || el.querySelector('input')) return;
+    PD = { el, t, x0: e.clientX, y0: e.clientY, on: false, target: null, stack: false, timer: 0, pid: e.pointerId };
+    try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  }
+  function ptrTarget(x, y) {
+    for (const n of document.querySelectorAll('#tabs-wrap .tab')) {
+      if (n === PD.el) continue;
+      const r = n.getBoundingClientRect();
+      if (x >= r.left && x <= r.right) return { n, mid: !PD.t.pinned && (x - r.left) / r.width > 0.25 && (x - r.left) / r.width < 0.75, after: (x - r.left) > r.width / 2 };
+    }
+    return null;
+  }
+  document.addEventListener('pointermove', (e) => {
+    if (!PD) return;
+    const dx = e.clientX - PD.x0;
+    if (!PD.on && Math.abs(dx) < 6 && Math.abs(e.clientY - PD.y0) < 6) return;
+    if (!PD.on) { PD.on = true; PD.el.classList.add('pdrag'); PD.el.style.zIndex = '5'; PD.el.style.position = 'relative'; }
+    PD.el.style.transform = 'translateX(' + dx + 'px)';
+    const hit = ptrTarget(e.clientX, e.clientY);
+    document.querySelectorAll('.dropbefore, .dropafter, .stackdrop').forEach((n) => n.classList.remove('dropbefore', 'dropafter', 'stackdrop'));
+    if (!hit) { clearTimeout(PD.timer); PD.target = null; PD.stack = false; return; }
+    if (hit.mid) {
+      if (!PD.target || PD.target.n !== hit.n || !PD.wasMid) { clearTimeout(PD.timer); PD.stack = false; PD.timer = setTimeout(() => { if (PD) { PD.stack = true; hit.n.classList.add('stackdrop'); } }, 700); }
+    } else { clearTimeout(PD.timer); PD.stack = false; }
+    PD.wasMid = hit.mid; PD.target = hit;
+    if (PD.stack) hit.n.classList.add('stackdrop'); else hit.n.classList.add(hit.after ? 'dropafter' : 'dropbefore');
+  });
+  const ptrDragEnd = (e, cancel) => {
+    if (!PD) return;
+    const d = PD; PD = null;
+    clearTimeout(d.timer);
+    document.querySelectorAll('.dropbefore, .dropafter, .stackdrop').forEach((n) => n.classList.remove('dropbefore', 'dropafter', 'stackdrop'));
+    d.el.style.transform = ''; d.el.classList.remove('pdrag'); d.el.style.zIndex = ''; d.el.style.position = '';
+    if (!d.on) return;
+    // the click that ends a drag must not switch tabs
+    window.addEventListener('click', (c) => { c.stopPropagation(); c.preventDefault(); }, { capture: true, once: true });
+    if (cancel) return;
+    const id = d.t.id, hit = d.target;
+    if (hit && d.stack) { api.stackTab(id, Number(hit.n.dataset.id)); return; }
+    if (hit) {
+      // left half: before that tab; right half: before the one after it (or the end)
+      let before = Number(hit.n.dataset.id);
+      if (hit.after) { let nx = hit.n.nextElementSibling; while (nx && (nx === d.el || !nx.classList.contains('tab'))) nx = nx.nextElementSibling; before = nx ? Number(nx.dataset.id) : null; }
+      api.moveTab(id, before);
+    } else if (e.clientX > (document.querySelector('#tabs-wrap .tab:last-child') || d.el).getBoundingClientRect().right) api.moveTab(id, null);
+  };
+  document.addEventListener('pointerup', (e) => ptrDragEnd(e, false));
+  document.addEventListener('pointercancel', (e) => ptrDragEnd(e, true));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && PD) ptrDragEnd(e, true); });
 
   // tabs-wrap: drop on empty space moves tab to end
   $('tabs-wrap').addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes(TAB_MIME)) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; } });
@@ -604,7 +662,8 @@
     el.onauxclick = (e) => { if (e.button === 1) api.closeTab(t.id); };
     el.oncontextmenu = (e) => { e.preventDefault(); api.tabMenu(t.id); };
 
-    el.draggable = true;
+    el.draggable = !(lastState && lastState.pointerTabDrag);
+    if (!el.draggable) el.onpointerdown = (e) => ptrDragStart(e, el, t);
     el.ondragstart = (e) => {
       e.dataTransfer.setData(TAB_MIME, String(t.id));
       e.dataTransfer.effectAllowed = 'move';
@@ -832,7 +891,7 @@
     if (startedDl) triggerDownloadWhoosh();
 
 
-    if (part === 'tabs' && !document.querySelector('.tab input')) {
+    if (part === 'tabs' && !document.querySelector('.tab input') && !PD) {
       const strip = $('tabs-wrap');
       const prevActive = lastActiveId;
       lastActiveId = s.activeId;

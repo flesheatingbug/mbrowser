@@ -937,6 +937,7 @@ fn build_state(br: &Br) -> Value {
         "downloadCount": br.downloads.len(),
         "downloads": dls,
         "fxOverlay": true,
+        "pointerTabDrag": true,
         "tabs": tabs,
     })
 }

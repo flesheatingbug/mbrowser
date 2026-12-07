@@ -1,8 +1,7 @@
 name: Rust AppImage
+# The GTK3 port is retired (the GTK4 build is the Linux build): manual runs only.
 on:
   workflow_dispatch:
-  push:
-    paths: ['rust/**', '.github/workflows/rust-appimage.yml', 'ui.html', 'overlay.html', 'preload.js', 'page-preload.js', 'pages/**']
 jobs:
   appimage:
     runs-on: ubuntu-22.04

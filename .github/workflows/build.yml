@@ -4,19 +4,9 @@ name: Build mbrowser
 # Triggered automatically on version tags (v*) and manually from the Actions tab.
 # Assets are published to a rolling "latest" release so there is always a stable download link.
 
+# Electron is no longer updated (Dec 2026): manual runs only.
 on:
   workflow_dispatch:
-  push:
-    branches: [master, main]
-    tags: ['v*']
-    paths:
-      - '*.js'
-      - '*.html'
-      - 'pages/**'
-      - 'lib/**'
-      - 'assets/**'
-      - 'package.json'
-      - '.github/workflows/build.yml'
 
 permissions:
   contents: write

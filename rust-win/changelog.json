@@ -2,6 +2,7 @@
   {
     "date": "2026-12-07",
     "items": [
+      "Tabs can be dragged again: drag along the strip to reorder, or hold over the middle of another tab to stack.",
       "Saved logins: after a login is filled you can type in the username and password fields again (the list of logins no longer takes the keyboard).",
       "Downloads: a link that opens a new window keeps its request (the page's own window becomes a tab), a site with \"Identify as\" no longer loses a download that redirects to another site, a download WebView2 holds at the end opens its Keep prompt, and failed downloads say why.",
       "Downloads: progress, pause, resume and cancel; a download that gets interrupted resumes by itself where it can, and the circle stops when it's done.",
