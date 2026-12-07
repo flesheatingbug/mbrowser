@@ -78,6 +78,8 @@ class MainActivity : BaseActivity() {
         @Volatile var hiddenCss: String = ""                                   // the element-hiding rules applied on this page
         @Volatile var lastMaster: String? = null  // the last HLS master playlist (better to cast than one quality's chunk list)
         @Volatile var lastMedia: String? = null   // the last stream or media file the page asked for, for casting
+        val appOffers = HashSet<String>()  // sites that already got their one "open in app" offer in this tab
+        var lastAppLaunch = 0L             // when a link of this tab last opened another app
     }
 
     // Tells the app when a touch starts on a video, player, slider or scrolled inner list, so pulling down there does not refresh the page.
@@ -415,6 +417,9 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         if (i?.action == Intent.ACTION_VIEW && data != null) {
             // a link from another app: use the empty start tab instead of leaving a blank speed dial behind it
             val c = cur()
+            // the app a page just sent us to handed the same page back (or Android's "open with" picked this browser): stay on it, do not reload it
+            if (c != null && !c.home && System.currentTimeMillis() - c.lastAppLaunch < 15000 &&
+                data.toString().substringBefore('#').trimEnd('/') == c.url.substringBefore('#').trimEnd('/')) return
             val t = if (c != null && c.home && c.url.isEmpty() && !c.priv && c.pending == null) { navigate(data.toString()); c } else newTab(data.toString())
             t.external = true
         }
@@ -991,16 +996,11 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                     return false
                 }
                 if (scheme == "intent") {   // intent:// links (Play Store, apps): open the app, else the page's own fallback address
-                    return try {
-                        val i = Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME)
-                        i.addCategory(Intent.CATEGORY_BROWSABLE); i.component = null; i.selector = null
-                        try { startActivity(i) } catch (_: Exception) {
-                            i.getStringExtra("browser_fallback_url")?.let { f -> if (f.startsWith("http")) view.loadUrl(f) }
-                        }
-                        true
-                    } catch (_: Exception) { true }
+                    val i = try { Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME) } catch (_: Exception) { return true }
+                    i.addCategory(Intent.CATEGORY_BROWSABLE); i.component = null; i.selector = null
+                    return openInApp(view, tab, request, i, i.getStringExtra("browser_fallback_url"))
                 }
-                return try { startActivity(Intent(Intent.ACTION_VIEW, u)); true } catch (_: Exception) { true }
+                return openInApp(view, tab, request, Intent(Intent.ACTION_VIEW, u).addCategory(Intent.CATEGORY_BROWSABLE), null)
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -1912,6 +1912,47 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         findViewById<EditText>(R.id.findInput).setText("")
         bar.visibility = View.GONE
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(bar.windowToken, 0)
+    }
+
+    // ---------- links that want another app ----------
+    /**
+     * Hands a link to another app the way Chrome does, so sites that push their app (UPS, shops, maps) cannot trap the page in a loop:
+     * - a web address wrapped as an app link, with no app named, is just loaded here (otherwise Android asks "app or browser?",
+     *   and picking this browser loaded the page again, which asked again);
+     * - only a tap opens an app; a page script or redirect gets the page's fallback address, or one quiet offer per site in this tab;
+     * - a fallback that is the page already showing is ignored, and an app is not opened twice within a few seconds.
+     */
+    private fun openInApp(view: WebView, tab: Tab, request: WebResourceRequest, i: Intent, fallback: String?): Boolean {
+        val data = i.data
+        val web = data?.scheme == "http" || data?.scheme == "https"
+        if (web && i.`package` == null) {
+            if (request.isForMainFrame && data.toString().substringBefore('#') != tab.url.substringBefore('#')) view.loadUrl(data.toString())
+            return true
+        }
+        val here = tab.url.substringBefore('#')
+        val fb = fallback?.takeIf { (it.startsWith("https://") || it.startsWith("http://")) && it.substringBefore('#') != here }
+        fun launch() {
+            try {
+                startActivity(i)
+                tab.lastAppLaunch = System.currentTimeMillis()
+            } catch (_: Exception) {
+                if (fb != null) view.loadUrl(fb)
+                else if (web && data.toString().substringBefore('#') != here) view.loadUrl(data.toString())
+            }
+        }
+        if (!request.isForMainFrame && !request.hasGesture()) return true   // frames open apps only from a tap (a bank app from a card check); ad frames try without one
+        if (request.hasGesture()) {
+            if (System.currentTimeMillis() - tab.lastAppLaunch > 3000) launch()
+            return true
+        }
+        if (fb != null) { view.loadUrl(fb); return true }
+        val site = Thumbs.hostOf(tab.url)
+        if (tab === cur() && tab.appOffers.add(site)) {
+            val name = i.`package`?.let { p -> try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(p, 0)).toString() } catch (_: Exception) { null } }
+            com.google.android.material.snackbar.Snackbar.make(findViewById(R.id.content), if (name != null) "This page wants to open $name" else "This page wants to open an app", 6000)
+                .setAction("Open") { launch() }.show()
+        }
+        return true
     }
 
     // ---------- offer to save a login that was just submitted ----------
