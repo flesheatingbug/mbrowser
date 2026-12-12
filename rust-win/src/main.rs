@@ -109,6 +109,11 @@ pub mod glib {
 
 thread_local! {
     static QUIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// > 0 while code outside the event handler (a WebView2 callback) works on the browser state
+    static NESTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// events that arrived while the state was busy; handled as soon as it is free
+    static DEFERRED: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
+    static DEFERRED_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn quit() {
@@ -1322,7 +1327,11 @@ fn opened_window(opener: u32, url: &str, env: webview2_com::Microsoft::Web::WebV
     };
     OPENER_ENV.with(|e| *e.borrow_mut() = Some(env));
     let target = from_engine(url);
+    // making the view pumps Windows messages, and this callback did not come through our event handler, so tao
+    // would call it in the middle of new_tab: it waits (see NESTED) until this is done
+    NESTED.with(|n| n.set(n.get() + 1));
     let v = new_tab(&b, Some(if target.is_empty() { "about:blank" } else { &target }), private, bg);
+    NESTED.with(|n| n.set(n.get() - 1));
     OPENER_ENV.with(|e| e.borrow_mut().take());
     unsafe { v.controller().CoreWebView2().ok() }
 }
@@ -2949,6 +2958,28 @@ fn main() {
     let b2 = b.clone();
     event_loop.run(move |event, target, control_flow| {
         let b = &b2;
+        // Windows can call this while a WebView2 callback of ours is half way through (it pumps messages while
+        // a view is made): the browser state is in use then, so keep the event for later instead of crashing
+        // ("RefCell already mutably borrowed" in Tomas's logs)
+        if NESTED.with(|n| n.get()) > 0 || b.try_borrow_mut().is_err() {
+            match event {
+                Event::UserEvent(ev) => DEFERRED.with(|d| d.borrow_mut().push(ev)),
+                Event::WindowEvent { .. } => DEFERRED_LAYOUT.with(|d| d.set(true)),
+                _ => {}
+            }
+            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(15));
+            return;
+        }
+        let waiting: Vec<Ev> = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        for ev in waiting {
+            on_event(b, ev);
+        }
+        if DEFERRED_LAYOUT.with(|d| d.replace(false)) {
+            wins::for_each(b, || {
+                layout(b);
+                push(b);
+            });
+        }
         if let Event::WindowEvent { window_id, .. } = &event {
             wins::route_window(b, *window_id);
         }

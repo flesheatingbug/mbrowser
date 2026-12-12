@@ -162,6 +162,11 @@ fn apply(dir: &std::path::Path) -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&app_old);
     let _ = std::fs::rename(&app, &app_old);
     std::fs::rename(stage.join("app"), &app).map_err(|e| e.to_string())?;
+    // the debug symbols, so crash reports in the log name the code (mbrowser_win.pdb next to the exe)
+    let pdb = stage.join("mbrowser_win.pdb");
+    if pdb.exists() {
+        let _ = std::fs::copy(&pdb, dir.join("mbrowser_win.pdb"));
+    }
     let _ = std::fs::remove_dir_all(&app_old);
     let _ = std::fs::remove_dir_all(&stage);
     Ok(exe)

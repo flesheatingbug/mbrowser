@@ -27,6 +27,7 @@ jobs:
           $d = "mbrowser-rust-windows"
           New-Item -ItemType Directory -Force "$d/app/assets" | Out-Null
           Copy-Item rust-win/target/release/mbrowser-win.exe "$d/mbrowser.exe"
+          Copy-Item rust-win/target/release/mbrowser_win.pdb "$d/mbrowser_win.pdb"
           Copy-Item ui.html, overlay.html, resizer.html, gate.html, lock.html, preload.js, page-preload.js "$d/app/"
           Copy-Item -Recurse pages "$d/app/pages"
           Copy-Item assets/* "$d/app/assets/" -Recurse
