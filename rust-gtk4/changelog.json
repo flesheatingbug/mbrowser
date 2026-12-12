@@ -2,7 +2,11 @@
   {
     "date": "2026-12-12",
     "items": [
+<<<<<<< HEAD
       "Sites behind Imperva's bot check (MyGovID gave \"Access denied, Error 15\") no longer block the browser when the ad and tracker blocker is on. The blocker's changes to the page are now invisible to such checks, and MyGovID is left alone by the blocker entirely.",
+=======
+      "The browser now offers to save passwords on sites whose sign-in button is not a real button or form (the page signs in by script and then changes or moves on), and on password boxes shown as plain text.",
+>>>>>>> origin/master
       "Settings > General > \"Connect like Firefox on these sites\": for sites that refuse this browser's connections whatever it calls itself (video that never starts, endless checks), their connections are made the way Firefox makes them. Other sites are not affected. The Firefox identity now says Firefox 151.",
       "NVIDIA cards: video is decoded on the graphics card again (NVIDIA's own decoders), instead of on the processor, which made HD video very slow. Settings > General > Video decoding can switch back to processor only if videos look green or garbled.",
       "Web pages no longer see Safari's ManagedMediaSource when the browser identifies as Firefox or Chrome, so video players use the same playback path they use in those browsers.",

@@ -2,7 +2,8 @@
   {
     "date": "2026-12-12",
     "items": [
-      "Sites behind Imperva's bot check (MyGovID gave \"Access denied, Error 15\") no longer block the browser when the ad and tracker blocker is on. The blocker's changes to the page are now invisible to such checks, and MyGovID is left alone by the blocker entirely."
+      "Sites behind Imperva's bot check (MyGovID gave \"Access denied, Error 15\") no longer block the browser when the ad and tracker blocker is on. The blocker's changes to the page are now invisible to such checks, and MyGovID is left alone by the blocker entirely.",
+      "The browser now offers to save passwords on sites whose sign-in button is not a real button or form (the page signs in by script and then changes or moves on), and on password boxes shown as plain text."
     ]
   },
   {
