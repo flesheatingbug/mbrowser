@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-12",
+    "items": [
+      "Android: long-press the tabs button for a new \"Close all tabs\" item (private tabs stay open, closed tabs go to Recently closed)."
+    ]
+  },
+  {
     "date": "2026-12-07",
     "items": [
       "Android: sites that push their app (like UPS tracking) no longer ask \"app or browser?\" and reload over and over. Only a tap opens another app; a page that tries on its own gets one \"Open\" offer instead."

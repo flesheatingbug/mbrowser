@@ -355,14 +355,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             m.menu.add(0, 1, 0, "Close all tabs"); m.menu.add(0, 2, 1, "Close private tabs"); m.menu.add(0, 3, 2, "Clear recently closed")
             m.setOnMenuItemClickListener {
                 when (it.itemId) {
-                    1 -> {
-                        tabs.filter { t -> !t.priv }.forEach { t -> rememberClosed(t) }
-                        val keepPriv = tabs.filter { t -> t.priv }
-                        tabs.filter { t -> !t.priv }.forEach { t -> t.web.destroy() }
-                        tabs.removeAll { t -> !t.priv }
-                        newTab(null); tabs.removeAll(keepPriv); tabs.addAll(keepPriv)
-                        switchTo(0)
-                    }
+                    1 -> closeAllTabs()
                     2 -> closePrivateTabs()
                     3 -> sessionPrefs().edit().remove("closed").apply()
                 }
@@ -1300,6 +1293,16 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         render()
     }
 
+    /** Closes every normal tab (kept in Recently closed) and leaves one new tab; private tabs stay. */
+    private fun closeAllTabs() {
+        tabs.filter { t -> !t.priv }.forEach { t -> rememberClosed(t) }
+        val keepPriv = tabs.filter { t -> t.priv }
+        tabs.filter { t -> !t.priv }.forEach { t -> t.web.destroy() }
+        tabs.removeAll { t -> !t.priv }
+        newTab(null); tabs.removeAll(keepPriv); tabs.addAll(keepPriv)
+        switchTo(0)
+    }
+
     private fun closeTab(i: Int) {
         if (tabs.size <= 1 && tabs[0].priv) {
             // closing the only tab, and it is private: swap in a normal tab and discard the private one
@@ -2189,11 +2192,13 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             f.setOnLongClickListener { v ->
                 val m = PopupMenu(this, v)
                 m.menu.add(0, 1, 0, "New tab"); m.menu.add(0, 2, 1, "New private tab"); m.menu.add(0, 3, 2, "Close this tab")
+                m.menu.add(0, 4, 3, "Close all tabs")
                 m.setOnMenuItemClickListener {
                     when (it.itemId) {
                         1 -> { hideSwitcher(); newTab(null) }
                         2 -> { hideSwitcher(); newTab(null, true) }
                         3 -> closeTab(current)
+                        4 -> { closeAllTabs(); if (switcher.visibility == View.VISIBLE) refreshSwitcher() }
                     }
                     true
                 }
