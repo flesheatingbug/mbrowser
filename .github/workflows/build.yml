@@ -168,6 +168,6 @@ jobs:
 
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" release-assets/* \
-            --title "mbrowser Electron (Linux and Windows)" \
-            --notes "$NOTES" \
-            --latest
+            --title "mbrowser Electron (old, no longer updated)" \
+            --notes "$(python3 .github/scripts/release_notes.py electron)${NL}${NL}<!-- electron-notes -->${NL}${NOTES}" \
+            --latest=false
