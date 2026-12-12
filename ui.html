@@ -180,6 +180,10 @@
   #st-lock { padding:0 2px !important; display:flex; align-items:center; }
   #status #st-home { border-radius:9px; padding:1px 9px !important; font-size:11px !important; font-weight:600; border:1px solid var(--line); }
   #status #st-home.on { background:#f5a524; color:#1b1200; border-color:#f5a524; }
+  #st-links { display:flex; align-items:center; gap:2px; margin-left:-4px; }
+  #st-links .st-sep { width:1px; height:16px; background:var(--line); margin-right:8px; }
+  #st-links button { padding:0 4px !important; display:flex; align-items:center; }
+  #st-links svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
   #st-lock svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
   #st-time { font-size:11px; letter-spacing:.03em; }
   #st-zoom-wrap { display:flex; align-items:center; gap:4px; }
@@ -257,6 +261,7 @@
   <div id="status">
     <button id="st-cog" title="Settings">⚙</button>
     <button id="st-lock" title="Lock profile (Ctrl+Shift+L)"></button>
+    <span id="st-links"><span class="st-sep"></span><button id="st-hist" title="History"></button><button id="st-bm" title="Bookmarks"></button><button id="st-notes" title="Notes"></button><button id="st-dash" title="Server dashboard" style="display:none"></button></span>
     <span class="dot" id="st-dot" style="display:none"></span>
     <span class="grow" id="st-text"></span>
     <button id="st-home" style="display:none"></button>
@@ -438,6 +443,16 @@
   $('st-cog').onclick = () => api.newTab('my://settings');
   $('st-lock').innerHTML = '<svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>';
   $('st-lock').onclick = () => api.lockNow();
+  // shortcuts with the start page's icons (pages/start.html IC)
+  const stIc = (p) => '<svg viewBox="0 0 24 24">' + p + '</svg>';
+  $('st-hist').innerHTML = stIc('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>');
+  $('st-bm').innerHTML = stIc('<path d="M7 4h10a1 1 0 0 1 1 1v15l-6-4-6 4V5a1 1 0 0 1 1-1z"/>');
+  $('st-notes').innerHTML = stIc('<path d="M6 3.8h8.5L18 7.3V20H6z"/><path d="M9 11.5h6M9 15.5h6"/>');
+  $('st-dash').innerHTML = stIc('<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/>');
+  $('st-hist').onclick = () => api.newTab('my://history');
+  $('st-bm').onclick = () => api.newTab('my://bookmarks');
+  $('st-notes').onclick = () => api.newTab('my://notes');
+  $('st-dash').onclick = () => { if (window.__dashUrl) api.newTab(window.__dashUrl); };
   $('st-home').onclick = () => api.homeToggle();
   $('st-zoom-pct').onclick = () => api.resetZoom();
   let zoomDragging = false;
@@ -816,6 +831,8 @@
         xs.append(b);
       }
     }
+    window.__dashUrl = s.dashUrl || '';
+    $('st-dash').style.display = s.dashUrl ? '' : 'none';
     const hm = $('st-home'), home = s.home || {};
     hm.style.display = home.avail ? '' : 'none';
     hm.className = home.on ? 'on' : '';

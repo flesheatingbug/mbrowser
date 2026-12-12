@@ -27,6 +27,7 @@ mod update;
 mod vault;
 mod wallpaper;
 mod wizard;
+mod translate;
 
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -197,6 +198,45 @@ pub struct Tab {
     pub zoom: f64,
     /// "Identify this page as" the view was made with (None = the engine's own)
     pub ua: Option<String>,
+    /// pages this tab has shown (our own record: WebView2 cannot hand its history to another view) and where it is
+    pub hist: Vec<String>,
+    pub hidx: usize,
+    /// history before / after the view's own (a duplicated tab): Back past the view's first page swaps to these
+    pub vback: Vec<String>,
+    pub vfwd: Vec<String>,
+    /// the next finished page replaces the current entry (we went there with location.replace)
+    pub vnav: bool,
+}
+
+impl Tab {
+    fn note_visit(&mut self, u: &str) {
+        if u.is_empty() || u == "about:blank" {
+            return;
+        }
+        if std::mem::take(&mut self.vnav) && !self.hist.is_empty() {
+            self.hist[self.hidx] = u.to_string();
+            return;
+        }
+        if self.hist.get(self.hidx).is_some_and(|x| x == u) {
+            return;
+        }
+        if self.hidx > 0 && self.hist[self.hidx - 1] == u {
+            self.hidx -= 1;
+            return;
+        }
+        if self.hist.get(self.hidx + 1).is_some_and(|x| x == u) {
+            self.hidx += 1;
+            return;
+        }
+        if !self.hist.is_empty() {
+            self.hist.truncate(self.hidx + 1);
+        }
+        self.hist.push(u.to_string());
+        if self.hist.len() > 60 {
+            self.hist.remove(0);
+        }
+        self.hidx = self.hist.len() - 1;
+    }
 }
 
 #[derive(Default)]
@@ -919,12 +959,12 @@ fn build_state(br: &Br) -> Value {
         let k = extra::site_key(&url);
         !k.is_empty() && extra::site_allowed(&br.settings, &k)
     };
-    json!({
+    let mut st = json!({
         "activeId": br.active,
         "url": url,
         "shown": shown,
-        "canBack": act.is_some_and(|t| t.view.can_go_back().unwrap_or(false)),
-        "canForward": act.is_some_and(|t| t.view.can_go_forward().unwrap_or(false)),
+        "canBack": act.is_some_and(|t| t.view.can_go_back().unwrap_or(false) || !t.vback.is_empty()),
+        "canForward": act.is_some_and(|t| t.view.can_go_forward().unwrap_or(false) || (!t.vfwd.is_empty() && !t.view.can_go_back().unwrap_or(false))),
         "bookmarked": bookmarked,
         "tabBar": s_str(&br.settings, "appearance.tabBar"),
         "security": security,
@@ -961,7 +1001,10 @@ fn build_state(br: &Br) -> Value {
         "dlPanel": true,
         "multiWindow": true,
         "tabs": tabs,
-    })
+    });
+    // the sync server's own page, for the status-bar shortcut
+    st["dashUrl"] = json!(s_str(&br.settings, "sync.server").trim_end_matches('/'));
+    st
 }
 
 pub fn emit(v: &WebView, ch: &str, args: Value) {
@@ -1145,6 +1188,11 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         script.push('\n');
         script.push_str(&f);
     }
+    // live page translation (the script itself stays off our own pages)
+    if !chrome {
+        script.push('\n');
+        script.push_str(translate::JS);
+    }
     if debug() {
         let _ = std::fs::write(format!("/tmp/mbshim-{}.js", src.replace(':', "_")), &script);
     }
@@ -1219,6 +1267,11 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         });
         let p = proxy.clone();
         wb = wb.with_new_window_req_handler(move |url, _features| {
+            // magnet:, mailto: ... in a new window: straight to the app, no empty tab
+            if is_external(&url) {
+                open_external(&url);
+                return NewWindowResponse::Deny;
+            }
             // Windows: give the page a real new tab, so downloads, POST forms and one-time links opened in a
             // new window keep their request (re-opening the address in a tab of our own lost it)
             #[cfg(windows)]
@@ -1253,8 +1306,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         }
         wb = wb.with_navigation_handler(move |url| {
             // links to other programs (mailto:, magnet: ...) go to the system
-            let scheme = url.split(':').next().unwrap_or("").to_lowercase();
-            if matches!(scheme.as_str(), "http" | "https" | "about" | "data" | "blob" | "file" | "mbrowser" | "javascript" | "view-source") {
+            if !is_external(&url) {
                 return true;
             }
             open_external(&url);
@@ -1290,9 +1342,27 @@ pub fn debug() -> bool {
     std::env::var_os("MB_DEBUG").is_some()
 }
 
+/// Links to other programs (magnet:, mailto:, steam: ...), which go to the system instead of a web view.
+fn is_external(url: &str) -> bool {
+    let scheme = url.split(':').next().unwrap_or("").to_lowercase();
+    !scheme.is_empty() && !matches!(scheme.as_str(), "http" | "https" | "about" | "data" | "blob" | "file" | "mbrowser" | "javascript" | "view-source")
+}
+
 fn open_external(target: &str) {
     #[cfg(windows)]
-    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn();
+    {
+        // the shell's own "open": the registered app for magnet:/mailto:, the program for an .exe, etc.
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let r = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        // 32 or less is an error (no app for it, ...): fall back to the old way, which shows Windows' own "pick an app"
+        if r.0 as isize <= 32 {
+            let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn();
+        }
+    }
     #[cfg(not(windows))]
     let _ = std::process::Command::new("xdg-open").arg(target).spawn();
 }
@@ -1354,6 +1424,7 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
     b.borrow_mut().tabs.insert(pos, Tab {
         id, view: view.clone(), title: String::new(), url: target, loading: true, pinned: false, private, muted: false, hover: String::new(),
         custom: None, group: None, readable: false, reader_on: false, zoom: 1.0, ua: tab_ua,
+        hist: vec![], hidx: 0, vback: vec![], vfwd: vec![], vnav: false,
     });
     if !background {
         switch_tab(b, id);
@@ -1362,6 +1433,79 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
     lock::keep_on_top(b);
     push(b);
     view
+}
+
+/// Duplicate a tab with its back/forward history. WebView2 cannot copy a view's history, so the new tab
+/// starts at the page and keeps the rest as `vback`/`vfwd`, which Back/Forward step through.
+fn duplicate_tab(b: &B, id: u32) {
+    let Some((url, private, back, fwd)) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| {
+        let i = t.hidx.min(t.hist.len().saturating_sub(1));
+        let mut back = t.vback.clone();
+        let mut fwd = t.vfwd.clone();
+        if !t.hist.is_empty() {
+            back.extend(t.hist[..i].iter().cloned());
+            fwd.extend(t.hist[i + 1..].iter().rev().cloned());
+        }
+        (t.url.clone(), t.private, back, fwd)
+    }) else {
+        return;
+    };
+    let nv = new_tab(b, Some(&url), private, false);
+    let mut br = b.borrow_mut();
+    if let Some(t) = br.tabs.iter_mut().find(|t| Rc::ptr_eq(&t.view, &nv)) {
+        t.vback = back;
+        t.vfwd = fwd;
+    }
+}
+
+/// Swap the page in place (no new history entry), for stepping through `vback`/`vfwd`.
+fn replace_page(b: &B, id: u32, u: &str) {
+    let v = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.view.clone());
+    if let Some(v) = v {
+        with_tab(b, id, |t| t.vnav = true);
+        v.run_js(&format!("location.replace({})", json!(to_engine(u))));
+    }
+}
+
+fn nav_back(b: &B) {
+    let id = b.borrow().active;
+    let Some(v) = active_view(b) else { return };
+    if v.can_go_back().unwrap_or(false) {
+        let _ = v.go_back();
+        return;
+    }
+    let mut target = None;
+    with_tab(b, id, |t| {
+        if let Some(u) = t.vback.pop() {
+            t.vfwd.push(t.url.clone());
+            target = Some(u);
+        }
+    });
+    if let Some(u) = target {
+        replace_page(b, id, &u);
+    }
+}
+
+fn nav_forward(b: &B) {
+    let id = b.borrow().active;
+    let Some(v) = active_view(b) else { return };
+    if v.can_go_forward().unwrap_or(false) {
+        let _ = v.go_forward();
+        return;
+    }
+    if v.can_go_back().unwrap_or(false) {
+        return;
+    }
+    let mut target = None;
+    with_tab(b, id, |t| {
+        if let Some(u) = t.vfwd.pop() {
+            t.vback.push(t.url.clone());
+            target = Some(u);
+        }
+    });
+    if let Some(u) = target {
+        replace_page(b, id, &u);
+    }
 }
 
 /// Give a tab a new web view at its current address (it picks up the current blocker script).
@@ -1819,11 +1963,7 @@ fn menu_cmd(b: &B, id: &str) {
                     wins::request(wins::NewWin { tab: Some(n), at: None, urls: vec![] });
                 }
             }
-            "dup" => {
-                if let Some((_, u)) = view {
-                    new_tab(b, Some(&u), false, false);
-                }
-            }
+            "dup" => duplicate_tab(b, n),
             "pin" => {
                 with_tab(b, n, |t| t.pinned = !t.pinned);
                 push(b);
@@ -1912,16 +2052,8 @@ fn key(b: &B, k: &str) {
                 hide_overlay(b, true);
             }
         }
-        "a:ArrowLeft" => {
-            if let Some(v) = active_view(b) {
-                let _ = v.go_back();
-            }
-        }
-        "a:ArrowRight" => {
-            if let Some(v) = active_view(b) {
-                let _ = v.go_forward();
-            }
-        }
+        "a:ArrowLeft" => nav_back(b),
+        "a:ArrowRight" => nav_forward(b),
         "a:Home" => {
             let h = s_str(&b.borrow().settings, "general.homepage");
             go(b, &h);
@@ -2038,6 +2170,10 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
                 pw::page_send(b, id, &from_engine(uri), &ch, &args);
                 return;
             }
+            if m["k"] == "s" && ch == "tr:msg" {
+                translate::message(b, id, &m["a"][0]);
+                return;
+            }
             if !matches!(ch.as_str(), "reader:found" | "reader:toggled" | "find:count" | "zoom:ctrl-wheel") {
                 return;
             }
@@ -2144,16 +2280,8 @@ fn send(b: &B, ch: &str, a: &[Value]) {
             }
         }
         "nav:go" => go(b, &arg_str(a, 0)),
-        "nav:back" => {
-            if let Some(v) = active_view(b) {
-                let _ = v.go_back();
-            }
-        }
-        "nav:forward" => {
-            if let Some(v) = active_view(b) {
-                let _ = v.go_forward();
-            }
-        }
+        "nav:back" => nav_back(b),
+        "nav:forward" => nav_forward(b),
         "nav:reload" => {
             let loading = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).is_some_and(|t| t.loading);
             if let Some(v) = active_view(b) {
@@ -2635,6 +2763,7 @@ fn on_event(b: &B, ev: Ev) {
                 with_tab(b, id, |t| {
                     t.loading = false;
                     t.url = url.clone();
+                    t.note_visit(&url);
                 });
                 if let Some(v) = view {
                     if let Some(z) = zoom.filter(|z| (*z - 1.0).abs() > 0.01) {
