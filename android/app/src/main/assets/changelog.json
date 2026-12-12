@@ -2,7 +2,9 @@
   {
     "date": "2026-12-12",
     "items": [
-      "Android: long-press the tabs button for a new \"Close all tabs\" item (private tabs stay open, closed tabs go to Recently closed)."
+      "Android: long-press the tabs button for a new \"Close all tabs\" item (private tabs stay open, closed tabs go to Recently closed).",
+      "Android: tapping a link to YouTube, Reddit, GitHub or another site whose app is installed opens it in that app. Turn it off in Settings > Browser > Open links in apps.",
+      "Android: APKMirror no longer freezes. Its anti-ad-blocker fights the blocker, so the blocker starts off there (the per-site switch can turn it back on), and sites the filter lists exclude from generic ad hiding are now respected."
     ]
   },
   {
