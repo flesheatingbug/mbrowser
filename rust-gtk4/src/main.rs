@@ -555,6 +555,22 @@ if(/ (Firefox|Chrome)\//.test(u)){
 if(window.MediaSource&&window.ManagedMediaSource){try{delete window.ManagedMediaSource}catch(e){}}}
 }catch(e){}})();"#;
 
+// MB_NETLOG=1: every fetch/XHR of a web page is printed to the terminal as "MBNET <method> <status> <ms> <host/path>"
+// (query strings cut off: they can hold sign-in tokens), plus the start of the answer for errors. For sites whose
+// video or data requests fail only here, without asking the user to read the Web Inspector.
+const NET_LOG: &str = r#"(function(){if(!/^https?:$/.test(location.protocol))return;var top=window===window.top?'top':'frame';
+function short(u){try{var x=new URL(u,location.href);return x.host+x.pathname}catch(e){return String(u).split('?')[0]}}
+function log(m,st,t0,u,body,extra){console.log('MBNET '+top+' '+m+' '+st+' '+Math.round(performance.now()-t0)+'ms '+short(u)+(extra?' '+extra:'')+(body?' :: '+String(body).replace(/\s+/g,' ').slice(0,160):''))}
+var X=XMLHttpRequest.prototype,o=X.open,sd=X.send;X.open=function(m,u){this.__mb={m:m,u:u};return o.apply(this,arguments)};
+X.send=function(){var x=this,i=x.__mb||{},t0=performance.now();
+x.addEventListener('loadend',function(){var b='';if(x.status>=400||x.status===0){try{b=x.responseType===''||x.responseType==='text'?x.responseText:''}catch(e){}}
+log('XHR '+i.m,x.status||'failed',t0,i.u,b,(x.withCredentials?'cred ':'')+(x.timeout?'timeout='+x.timeout:''))});return sd.apply(this,arguments)};
+var f=window.fetch;if(f)window.fetch=function(a,init){var u=a&&a.url||a,m=(init&&init.method)||(a&&a.method)||'GET',t0=performance.now();
+return f.apply(this,arguments).then(function(r){if(r.status>=400)r.clone().text().then(function(b){log('fetch '+m,r.status,t0,u,b)},function(){log('fetch '+m,r.status,t0,u)});else log('fetch '+m,r.status,t0,u);return r},
+function(e){log('fetch '+m,'failed',t0,u,String(e));throw e})};
+window.addEventListener('error',function(e){var el=e.target;if(el&&el!==window&&(el.src||el.href))console.log('MBNET '+top+' load-error '+el.tagName+' '+short(el.src||el.href))},true);
+console.log('MBNET '+top+' page '+short(location.href)+' ua='+navigator.userAgent)})();"#;
+
 fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let ucm = UserContentManager::new();
     // read once: an AppImage started by another one can lose its files when the first one quits
@@ -564,6 +580,9 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
     if std::env::var_os("MB_KEEP_WEBKIT").is_none() {
         ucm.add_script(&UserScript::new(WEB_PARITY, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+    }
+    if std::env::var_os("MB_NETLOG").is_some() {
+        ucm.add_script(&UserScript::new(NET_LOG, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
     }
     ucm.register_script_message_handler("ipc", None);
     pwui::attach(hook, id, &ucm);
@@ -4632,6 +4651,14 @@ fn main() {
     if let Some(cm) = ns.cookie_manager() {
         cm.set_persistent_storage(&data.join("web").join("cookies.sqlite").to_string_lossy(), webkit6::CookiePersistentStorage::Sqlite);
     }
+    // test switch: accept third-party cookies like Chrome/Electron (WebKit's default refuses them)
+    if std::env::var_os("MB_3PCOOKIES").is_some() {
+        for s in [&ns, &pns] {
+            if let Some(cm) = s.cookie_manager() {
+                cm.set_accept_policy(webkit6::CookieAcceptPolicy::Always);
+            }
+        }
+    }
     for s in [&ns, &pns] {
         if let Some(m) = s.website_data_manager() {
             m.set_favicons_enabled(true);
@@ -4642,6 +4669,16 @@ fn main() {
     let mut settings: Value = serde_json::from_str(include_str!("../data/defaults.json")).unwrap_or(json!({}));
     if let Some(saved) = read_json(&data.join("settings.json")) {
         merge(&mut settings, &saved);
+    }
+    if std::env::var_os("MB_NETLOG").is_some() {
+        println!(
+            "MBNET start build={} homeNetwork={} blockTrackers={} thirdPartyCookies={} itp={}",
+            option_env!("MB_BUILD").unwrap_or("dev"),
+            s_bool(&settings, "general.homeNetwork", false),
+            s_bool(&settings, "privacy.blockTrackers", true),
+            std::env::var_os("MB_3PCOOKIES").is_some(),
+            ns.is_itp_enabled()
+        );
     }
     let themes: Vec<Value> = serde_json::from_str(include_str!("../data/themes.json")).unwrap_or_default();
     let bookmarks: Vec<Value> = read_json(&data.join("bookmarks.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
