@@ -4567,14 +4567,33 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
 
 // ---------------------------------------------------------------- start up
 
+/// Settings > General > Video decoding of the profile being started, read before GTK starts because GStreamer
+/// takes its decoder ranks from the environment ("auto" when unset).
+fn video_decode_mode() -> String {
+    let f = extra::profile_dir(&extra::profile_id()).join("settings.json");
+    std::fs::read_to_string(f)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.pointer("/general/videoDecode").and_then(|x| x.as_str()).map(|x| x.to_string()))
+        .unwrap_or_else(|| "auto".into())
+}
+
 fn main() {
     // NVIDIA: GStreamer picks the VA decoders that nvidia-vaapi-driver provides, and WebKit shows their frames
-    // as solid green. Decode video in software there instead (the user can still set the variable themselves).
+    // as solid green, so those stay off. Video is decoded on the graphics card through NVIDIA's own decoders
+    // (nvcodec: nvh264dec, nvvp9dec, nvav1dec...) instead; decoding everything on the processor made 1080p video
+    // unbearably slow. Settings > General > Video decoding = "software" goes back to processor-only decoding.
+    // The user can still set GST_PLUGIN_FEATURE_RANK themselves.
     if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
-        std::env::set_var(
-            "GST_PLUGIN_FEATURE_RANK",
-            "vah264dec:0,vah265dec:0,vavp8dec:0,vavp9dec:0,vaav1dec:0,vampeg2dec:0,vaapih264dec:0,vaapih265dec:0,vaapivp9dec:0,vaapiav1dec:0,nvh264dec:0,nvh265dec:0,nvvp9dec:0,nvav1dec:0",
-        );
+        let va = "vah264dec:0,vah265dec:0,vavp8dec:0,vavp9dec:0,vaav1dec:0,vampeg2dec:0,vaapih264dec:0,vaapih265dec:0,vaapivp9dec:0,vaapiav1dec:0";
+        let nv = ["nvh264dec", "nvh265dec", "nvvp8dec", "nvvp9dec", "nvav1dec", "nvh264sldec", "nvh265sldec", "nvvp8sldec", "nvvp9sldec", "nvav1sldec"];
+        let ranks = if video_decode_mode() == "software" {
+            format!("{va},{}", nv.iter().map(|d| format!("{d}:0")).collect::<Vec<_>>().join(","))
+        } else {
+            // above avdec_* (PRIMARY = 256) so the card wins whenever it can play the format
+            format!("{va},{}", nv.iter().map(|d| format!("{d}:300")).collect::<Vec<_>>().join(","))
+        };
+        std::env::set_var("GST_PLUGIN_FEATURE_RANK", ranks);
     }
     // Software-decoded frames still went green there: WebKit's DMABuf video sink hands them to the NVIDIA driver as
     // GBM buffers (WebKit bug 260654). The GL sink uploads them as plain textures instead.
