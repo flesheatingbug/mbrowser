@@ -2,6 +2,11 @@
   {
     "date": "2026-12-12",
     "items": [
+      "Translate pages in place: pages in another language offer a small bar (Translate, Never), or use Translate page in the menu or the page's right-click menu. Text is translated where it is, links keep working, and text that appears later (comments, scrolling) is translated too. Pick the language in the bar; \"Always\" translates that language by itself from then on.",
+      "Status bar shortcuts to History, Bookmarks and Notes (and your sync server's dashboard when one is set), with the start page's icons, next to the lock button.",
+      "Duplicate tab keeps the tab's back and forward history.",
+      "Magnet links open straight in your torrent app, without an empty tab left behind.",
+      "Opening a downloaded program (AppImage, .run, Linux executable) from the downloads list asks once, then makes it runnable and starts it, instead of failing with no permission.",
       "NVIDIA cards: video is decoded on the graphics card again (NVIDIA's own decoders), instead of on the processor, which made HD video very slow. Settings > General > Video decoding can switch back to processor only if videos look green or garbled.",
       "Web pages no longer see Safari's ManagedMediaSource when the browser identifies as Firefox or Chrome, so video players use the same playback path they use in those browsers.",
       "Sites now see a browser vendor that matches the identity the browser gives them (it said Apple even when identifying as Firefox or Chrome), so video players should offer their quality menu instead of a single low-quality stream."

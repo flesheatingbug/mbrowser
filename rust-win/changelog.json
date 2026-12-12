@@ -1,5 +1,14 @@
 [
   {
+    "date": "2026-12-12",
+    "items": [
+      "Translate pages in place: pages in another language offer a small bar (Translate, Never), or use Translate page in the menu or the page's right-click menu. Text is translated where it is, links keep working, and text that appears later (comments, scrolling) is translated too. Pick the language in the bar; \"Always\" translates that language by itself from then on.",
+      "Status bar shortcuts to History, Bookmarks and Notes (and your sync server's dashboard when one is set), with the start page's icons, next to the lock button.",
+      "Duplicate tab keeps the tab's back and forward history.",
+      "Magnet links open straight in your torrent app, without an empty tab left behind."
+    ]
+  },
+  {
     "date": "2026-12-07",
     "items": [
       "Fixed crashes (\"RefCell already mutably borrowed\") when a page opened a link in a new tab or window while the browser was busy; crash reports in the log now name the code that failed.",
