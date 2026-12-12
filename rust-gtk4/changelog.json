@@ -2,6 +2,7 @@
   {
     "date": "2026-12-12",
     "items": [
+      "Web pages no longer see Safari's ManagedMediaSource when the browser identifies as Firefox or Chrome, so video players use the same playback path they use in those browsers.",
       "Sites now see a browser vendor that matches the identity the browser gives them (it said Apple even when identifying as Firefox or Chrome), so video players should offer their quality menu instead of a single low-quality stream."
     ]
   },
