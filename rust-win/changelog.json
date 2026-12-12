@@ -2,6 +2,7 @@
   {
     "date": "2026-12-12",
     "items": [
+      "Sites behind Imperva's bot check (MyGovID gave \"Access denied, Error 15\") no longer block the browser when the ad and tracker blocker is on. The blocker's changes to the page are now invisible to such checks, and MyGovID is left alone by the blocker entirely.",
       "Main menu: New Private Window (Ctrl+Shift+N) opens a new window with a private tab; New Private Tab (Ctrl+Shift+P) sits above it and opens one in the current window.",
       "Fixed a crash when pressing the lock button (or Ctrl+Shift+L).",
       "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start.",
