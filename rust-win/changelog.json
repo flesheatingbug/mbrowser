@@ -2,6 +2,7 @@
   {
     "date": "2026-12-12",
     "items": [
+      "Middle-click (or Ctrl+click) on a link now opens it in a background tab. Settings > Tabs lets you choose a tab in front instead; hold Shift for the other one.",
       "Main menu: New Private Window (Ctrl+Shift+N) opens a new window with a private tab; New Private Tab (Ctrl+Shift+P) sits above it and opens one in the current window.",
       "Fixed a crash when pressing the lock button (or Ctrl+Shift+L).",
       "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start.",

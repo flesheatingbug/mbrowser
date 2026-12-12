@@ -324,7 +324,7 @@ pub enum Ev {
     Ipc { src: String, uri: String, body: String },
     Title { tab: u32, title: String },
     Load { src: String, started: bool, url: String },
-    Open { url: String },
+    Open { url: String, opener: u32 },
     Proto { uri: String, resp: RequestAsyncResponder },
     DlStart { url: String, path: PathBuf },
     #[allow(dead_code)]
@@ -668,6 +668,10 @@ window.addEventListener('keydown',function(e){
 },true);
 var last='';
 document.addEventListener('mouseover',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');var u=a?a.href:'';if(u!==last){last=u;post({k:'hover',u:u})}},true);
+// a middle- or Ctrl+click on a link: say so before WebView2 asks for the new window, so its tab opens in the
+// background or foreground as tabs.middleClick says (Shift does the other)
+if(!my&&!sub){var lk=function(e,mid){if(!e.isTrusted)return;if(mid?e.button!==1:(e.button!==0||!(e.ctrlKey||e.metaKey)))return;var p=e.composedPath?e.composedPath():[e.target],a=null;for(var i=0;i<p.length;i++){if(p[i].tagName&&/^(A|AREA)$/.test(p[i].tagName)&&p[i].href){a=p[i];break}}if(!a||!/^https?:/i.test(a.href))return;post({k:'lnk',s:e.shiftKey?1:0})};
+window.addEventListener('auxclick',function(e){lk(e,1)},true);window.addEventListener('click',function(e){lk(e,0)},true);}
 })();"#
         .replace("%PRE%", &json!(engine_prefix()).to_string())
         // WebKitGTK gives custom-scheme pages an opaque origin
@@ -1250,7 +1254,16 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
     {
         let p = proxy.clone();
         let s = src.to_string();
+        let link_tab = src.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok());
         wb = wb.with_ipc_handler(move |req| {
+            // a link middle/Ctrl+clicked: noted right here, since WebView2's new-window request for it can come
+            // before the event loop gets to our message
+            if req.body().starts_with("{\"k\":\"lnk\"") {
+                if let Some(id) = link_tab {
+                    *LINK_CLICK.lock().unwrap() = Some((id, std::time::Instant::now(), req.body().contains("\"s\":1")));
+                }
+                return;
+            }
             let _ = p.send_event(Ev::Ipc { src: s.clone(), uri: req.uri().to_string(), body: req.body().clone() });
         });
     }
@@ -1279,7 +1292,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
             if let Some(core) = opened_window(id, &url, _features.opener.environment.clone()) {
                 return NewWindowResponse::Create { webview: core };
             }
-            let _ = p.send_event(Ev::Open { url });
+            let _ = p.send_event(Ev::Open { url, opener: id });
             NewWindowResponse::Deny
         });
         // Windows: our own handler on WebView2 (dl.rs) reports progress and resumes interrupted downloads
@@ -1383,6 +1396,22 @@ pub fn with_br<R>(f: impl FnOnce(&Br) -> R) -> Option<R> {
     Some(f(&br))
 }
 
+/// The last link middle- or Ctrl+clicked on a web page: (tab, when, Shift held).
+static LINK_CLICK: Mutex<Option<(u32, std::time::Instant, bool)>> = Mutex::new(None);
+
+/// Whether a new window `opener` asks for now should be a background tab: a link middle/Ctrl+clicked a moment
+/// ago follows tabs.middleClick (default background, Shift = the other way); other new windows (target=_blank,
+/// window.open) keep tabs.newTabFocus.
+fn new_window_background(settings: &Value, opener: u32) -> bool {
+    let click = LINK_CLICK.lock().unwrap().take();
+    if let Some((tab, at, shift)) = click {
+        if tab == opener && at.elapsed() < std::time::Duration::from_millis(1500) {
+            return (s_str(settings, "tabs.middleClick") != "foreground") != shift;
+        }
+    }
+    s_str(settings, "tabs.newTabFocus") == "background"
+}
+
 /// A tab for a page's window.open / target=_blank, handed to WebView2 to load (None = do it the old way).
 #[cfg(windows)]
 fn opened_window(opener: u32, url: &str, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
@@ -1394,7 +1423,7 @@ fn opened_window(opener: u32, url: &str, env: webview2_com::Microsoft::Web::WebV
     }
     let (private, bg) = {
         let br = b.borrow();
-        (br.tabs.iter().find(|t| t.id == opener).is_some_and(|t| t.private), s_str(&br.settings, "tabs.newTabFocus") == "background")
+        (br.tabs.iter().find(|t| t.id == opener).is_some_and(|t| t.private), new_window_background(&br.settings, opener))
     };
     OPENER_ENV.with(|e| *e.borrow_mut() = Some(env));
     let target = from_engine(url);
@@ -2789,8 +2818,8 @@ fn on_event(b: &B, ev: Ev) {
             }
             push(b);
         }
-        Ev::Open { url } => {
-            let bg = s_str(&b.borrow().settings, "tabs.newTabFocus") == "background";
+        Ev::Open { url, opener } => {
+            let bg = new_window_background(&b.borrow().settings, opener);
             new_tab(b, Some(&from_engine(&url)), false, bg);
         }
         Ev::DlStart { url, path } => {

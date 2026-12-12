@@ -2,6 +2,7 @@
   {
     "date": "2026-12-12",
     "items": [
+      "Settings > Tabs: choose whether middle-click (or Ctrl+click) on a link opens a background tab (as before) or a tab in front; hold Shift for the other one.",
       "Sites whose video servers refuse this browser's connection are now added to \"Connect like Firefox on these sites\" by themselves, and the page reloads once. Turn it off in Settings > General (\"Add sites to that list automatically\").",
       "Main menu: New private tab (Ctrl+Shift+P) now sits above New private window, and opens a private tab in the current window.",
       "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start.",
