@@ -609,6 +609,15 @@ fn net_recheck(msg: &str) {
     }
 }
 
+// Tells mitm::auto_add when a video playlist or segment request of an https page is refused (401/403): the sign of
+// a site whose bot check rejects WebKit's connection (its viewing tokens are refused). Once per page.
+const AUTO_JS: &str = r#"(function(){if(location.protocol!=='https:')return;var sent=false;
+function check(u,st){if(sent||(st!==401&&st!==403))return;try{var p=new URL(u,location.href).pathname;if(!/\.(m3u8|mpd|m4s|ts)$/.test(p))return;sent=true;
+window.webkit.messageHandlers.mbauto.postMessage(location.hostname)}catch(e){}}
+var X=XMLHttpRequest.prototype,o=X.open,sd=X.send;X.open=function(m,u){this.__mba=u;return o.apply(this,arguments)};
+X.send=function(){var x=this;x.addEventListener('loadend',function(){check(x.__mba,x.status)});return sd.apply(this,arguments)};
+var f=window.fetch;if(f)window.fetch=function(a){var u=a&&a.url||a;return f.apply(this,arguments).then(function(r){check(u,r.status);return r})}})();"#;
+
 fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let ucm = UserContentManager::new();
     // read once: an AppImage started by another one can lose its files when the first one quits
@@ -625,6 +634,35 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
         ucm.connect_script_message_received(Some("mbnet"), |_, v| {
             let t = v.to_str().to_string();
             std::thread::spawn(move || net_recheck(&t));
+        });
+    }
+    // MB_AUTO_TEST=1 (sandbox test only): any 4xx counts and the page asks for a missing playlist itself
+    let auto = if std::env::var_os("MB_AUTO_TEST").is_some() {
+        AUTO_JS.replace("(st!==401&&st!==403)", "st<400").replace("location.protocol!=='https:'", "false").replace("})();", ";setTimeout(function(){fetch('/mb-auto-test.m3u8')},1500)})();")
+    } else {
+        AUTO_JS.to_string()
+    };
+    ucm.add_script(&UserScript::new(&auto, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+    ucm.register_script_message_handler("mbauto", None);
+    {
+        let hook = hook.clone();
+        ucm.connect_script_message_received(Some("mbauto"), move |_, v| {
+            let host = v.to_str().to_string();
+            let b = hook.borrow().clone();
+            if let Some(b) = b {
+                glib::idle_add_local_once(move || {
+                    if std::env::var_os("MB_NETLOG").is_some() {
+                        println!("MBNET refused video on {host}");
+                    }
+                    // only for the page this tab shows now, and once: reloading through the new connection
+                    let url = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default();
+                    if extra::site_key(&url) == host.trim_start_matches("www.") && mitm::auto_add(&b, &host) {
+                        if let Some(v) = tab_view(&b, id) {
+                            v.reload();
+                        }
+                    }
+                });
+            }
         });
     }
     ucm.register_script_message_handler("ipc", None);
