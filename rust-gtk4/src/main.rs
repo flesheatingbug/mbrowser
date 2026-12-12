@@ -392,9 +392,10 @@ fn save_all(br: &Br) {
         })
         .filter(|w| w["tabs"].as_array().is_some_and(|a| !a.is_empty()))
         .collect();
-    if let Some(first) = wins.first() {
-        write_json(&br.data.join("session.json"), &json!({"tabs": first["tabs"], "windows": wins}));
-    }
+    // written even when nothing is left (only a speed dial open), so the next start does not bring back tabs that
+    // were closed
+    let first = wins.first().map(|w| w["tabs"].clone()).unwrap_or(json!([]));
+    write_json(&br.data.join("session.json"), &json!({"tabs": first, "windows": wins}));
     let n = br.closed.len().saturating_sub(50);
     write_json(&br.data.join("closed.json"), &Value::Array(br.closed[n..].to_vec()));
     let fold: Vec<&String> = br.x.tl_fold.iter().collect();

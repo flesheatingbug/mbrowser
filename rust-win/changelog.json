@@ -2,6 +2,8 @@
   {
     "date": "2026-12-12",
     "items": [
+      "Fixed a crash when pressing the lock button (or Ctrl+Shift+L).",
+      "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start.",
       "Translate pages in place: pages in another language offer a small bar (Translate, Never), or use Translate page in the menu or the page's right-click menu. Text is translated where it is, links keep working, and text that appears later (comments, scrolling) is translated too. Pick the language in the bar; \"Always\" translates that language by itself from then on.",
       "Status bar shortcuts to History, Bookmarks and Notes (and your sync server's dashboard when one is set), with the start page's icons, next to the lock button.",
       "Duplicate tab keeps the tab's back and forward history.",

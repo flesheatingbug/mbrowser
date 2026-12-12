@@ -470,9 +470,10 @@ fn save_all(br: &Br) {
             a.push(json!({"url": t.url, "pinned": t.pinned, "title": t.custom, "group": t.group}));
         }
     }
-    if !windows.is_empty() {
-        write_json(&br.data.join("session.json"), &json!({"tabs": windows[0]["tabs"], "windows": windows}));
-    }
+    // written even when nothing is left (only a speed dial open), so the next start does not bring back tabs that
+    // were closed
+    let first = windows.first().map(|w| w["tabs"].clone()).unwrap_or(json!([]));
+    write_json(&br.data.join("session.json"), &json!({"tabs": first, "windows": windows}));
     data::save_files(br);
 }
 
