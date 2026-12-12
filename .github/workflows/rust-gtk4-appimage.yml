@@ -19,7 +19,7 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libfuse2t64 file
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libfuse2t64 file cmake clang libclang-dev
           rustup update stable
       - uses: Swatinem/rust-cache@v2
         with:

@@ -28,6 +28,7 @@ mod thumbs;
 mod dlpanel;
 mod homenet;
 mod translate;
+mod mitm;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -4936,7 +4937,9 @@ fn main() {
         }
     }
     sync::init(&b);
+    mitm::init(&b);
     homenet::init(&b);
+    homenet::init_local(&b);
     update::init(&b);
     extra::init_blocker(&b);
     hook_downloads(&ns, &b);
