@@ -986,6 +986,14 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                             try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + Uri.encode(id))).setPackage("com.android.vending")); return true } catch (_: Exception) { }
                         }
                     }
+                    // a tapped link to another site whose app is installed (YouTube, Reddit, GitHub…) opens in that app.
+                    // Only a real tap on the page itself, never a redirect or script, so sites that push their app cannot loop (see openInApp).
+                    if (prefs.openInApps && !tab.priv && request.isForMainFrame && request.hasGesture() && !request.isRedirect &&
+                        AdBlock.siteOf(u.host ?: "") != AdBlock.siteOf(Thumbs.hostOf(tab.url)) &&
+                        System.currentTimeMillis() - tab.lastAppLaunch > 3000 && openWebLinkInApp(u)) {
+                        tab.lastAppLaunch = System.currentTimeMillis()
+                        return true
+                    }
                     return false
                 }
                 if (scheme == "intent") {   // intent:// links (Play Store, apps): open the app, else the page's own fallback address
@@ -1956,6 +1964,25 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 .setAction("Open") { launch() }.show()
         }
         return true
+    }
+
+    /** Opens a web address in an installed app that handles it (not a browser). False when no such app is installed. */
+    private fun openWebLinkInApp(u: Uri): Boolean {
+        val i = Intent(Intent.ACTION_VIEW, u).addCategory(Intent.CATEGORY_BROWSABLE)
+        if (Build.VERSION.SDK_INT >= 30) {
+            // Android picks the app (or asks which one) and refuses when only browsers would take the address
+            return try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)); true } catch (_: Exception) { false }
+        }
+        return try {
+            val pm = packageManager
+            val browsers = pm.queryIntentActivities(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.invalid/")).addCategory(Intent.CATEGORY_BROWSABLE), 0)
+                .map { it.activityInfo.packageName }.toSet()
+            val apps = pm.queryIntentActivities(i, 0).map { it.activityInfo.packageName }.distinct()
+                .filter { it != packageName && it !in browsers }
+            if (apps.isEmpty()) return false
+            if (apps.size == 1) i.setPackage(apps[0])
+            startActivity(i); true
+        } catch (_: Exception) { false }
     }
 
     // ---------- offer to save a login that was just submitted ----------

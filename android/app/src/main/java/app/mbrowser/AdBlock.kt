@@ -61,12 +61,14 @@ object AdBlock {
 
     private class Engine(val block: Index, val allow: Index, val generic: HashMap<String, MutableList<String>>,
                          val always: List<String>, val byDomain: HashMap<String, MutableList<Pair<String, List<String>>>>,
-                         val exceptions: HashMap<String, MutableList<String>>, val hideCount: Int)
+                         val exceptions: HashMap<String, MutableList<String>>, val hideCount: Int,
+                         val noGeneric: Set<String>, val noHide: Set<String>)
 
     // ---------- parsing ----------
     private val OPT_OK = Regex("^[~a-zA-Z0-9_,=|.\\-]+$")
     private val BAD_PSEUDO = listOf(":-abp", ":has-text", ":xpath", ":matches", ":upward", ":remove", ":style", ":nth-ancestor", ":min-text", ":watch", ":contains(")
     private val TOKEN = Regex("[a-z0-9]+")
+    private val HIDE_EXC = Regex("^@@\\|\\|([A-Za-z0-9.-]+)\\^?\\$([a-z,~=|.0-9-]+)$")
 
     private fun typeBit(n: String): Int = when (n) {
         "script" -> T_SCRIPT; "image" -> T_IMAGE; "stylesheet", "css" -> T_STYLE; "xmlhttprequest", "xhr" -> T_XHR
@@ -153,6 +155,7 @@ object AdBlock {
         val byDomain = HashMap<String, MutableList<Pair<String, List<String>>>>()
         val exceptions = HashMap<String, MutableList<String>>()
         var hides = 0
+        val noGeneric = HashSet<String>(); val noHide = HashSet<String>()   // sites whose lists say: no generic hiding / no hiding at all
         for (f in files) {
             f.bufferedReader().useLines { lines ->
                 for (raw in lines) {
@@ -181,12 +184,18 @@ object AdBlock {
                         } else for (d in pos) byDomain.getOrPut(d) { ArrayList() }.add(sel to neg)
                         continue
                     }
+                    val hm = HIDE_EXC.matchEntire(line)
+                    if (hm != null) {
+                        val opts = hm.groupValues[2].split(',')
+                        if (opts.any { it == "elemhide" || it == "ehide" }) noHide.add(hm.groupValues[1].lowercase())
+                        else if (opts.any { it == "generichide" || it == "ghide" }) noGeneric.add(hm.groupValues[1].lowercase())
+                    }
                     val r = parseNetwork(line) ?: continue
                     addRule(if (r.first) allow else block, r.second)
                 }
             }
         }
-        return Engine(block, allow, generic, always, byDomain, exceptions, hides)
+        return Engine(block, allow, generic, always, byDomain, exceptions, hides, noGeneric, noHide)
     }
 
     // ---------- matching ----------
@@ -201,6 +210,9 @@ object AdBlock {
         }
         return out
     }
+
+    /** The registrable part of a host ("m.youtube.com" -> "youtube.com"), to tell one site from another. */
+    fun siteOf(host: String): String = regDomain(host.lowercase().removeSuffix("."))
 
     private fun regDomain(host: String): String {
         val l = host.split('.')
@@ -259,6 +271,9 @@ object AdBlock {
         val e = engine ?: return ""
         val h = host.lowercase()
         val sfx = suffixes(h)
+        if (sfx.any { it in e.noHide }) return ""
+        // sites that detect hidden ad boxes (APKMirror) are excluded from the generic rules by the lists ($generichide)
+        val generic = sfx.none { it in e.noGeneric }
         val out = LinkedHashSet<String>()
         fun allowed(sel: String): Boolean {
             val ex = e.exceptions[sel] ?: return true
@@ -266,10 +281,12 @@ object AdBlock {
         }
         if (first) {
             for (s in sfx) e.byDomain[s]?.forEach { (sel, neg) -> if (neg.none { it in sfx } && allowed(sel)) out.add(sel) }
-            for (sel in e.always) if (allowed(sel)) out.add(sel)
+            if (generic) for (sel in e.always) if (allowed(sel)) out.add(sel)
         }
-        for (i in ids) e.generic["#$i"]?.forEach { if (allowed(it)) out.add(it) }
-        for (c in classes) e.generic[".$c"]?.forEach { if (allowed(it)) out.add(it) }
+        if (generic) {
+            for (i in ids) e.generic["#$i"]?.forEach { if (allowed(it)) out.add(it) }
+            for (c in classes) e.generic[".$c"]?.forEach { if (allowed(it)) out.add(it) }
+        }
         if (out.isEmpty()) return ""
         val sb = StringBuilder()
         for (sel in out) sb.append(sel).append("{display:none!important}\n")
