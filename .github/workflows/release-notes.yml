@@ -1,0 +1,47 @@
+name: Release notes
+# Rewrites the notes of the published releases (download table with the Rust builds first, plus the
+# changelog) without rebuilding anything, and keeps the Rust Linux release marked as Latest.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['.github/scripts/release_notes.py', '.github/workflows/release-notes.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: release-notes
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Rust Linux (Latest)
+        run: |
+          python3 .github/scripts/release_notes.py linux > notes.md
+          gh release edit gtk4-latest --notes-file notes.md --prerelease=false --latest
+      - name: Rust Windows
+        run: |
+          python3 .github/scripts/release_notes.py windows > notes.md
+          gh release edit win-rust-latest --notes-file notes.md --prerelease=false --latest=false
+      - name: Android
+        run: |
+          python3 .github/scripts/release_notes.py android > notes.md
+          gh release edit latest-apk --notes-file notes.md --latest=false
+      - name: Old Electron release
+        run: |
+          for t in latest-desktop desktop-backup-1 desktop-backup-2; do
+            gh release view "$t" > /dev/null 2>&1 || continue
+            OLD=$(gh release view "$t" --json body -q .body)
+            # keep the original Electron notes below the notice (strip a notice added by an earlier run)
+            case "$OLD" in *'<!-- electron-notes -->'*) OLD=$(printf '%s\n' "$OLD" | awk 'f; /^<!-- electron-notes -->/ {f=1}');; esac
+            TITLE=$(gh release view "$t" --json name -q .name)
+            if [ "$t" = latest-desktop ]; then TITLE="mbrowser Electron (old, no longer updated)"; fi
+            case "$TITLE" in *"no longer updated"*) ;; *) TITLE="$TITLE (old, no longer updated)";; esac
+            { python3 .github/scripts/release_notes.py electron; echo; echo '<!-- electron-notes -->'; printf '%s\n' "$OLD"; } > notes.md
+            gh release edit "$t" --title "$TITLE" --notes-file notes.md --latest=false
+          done
