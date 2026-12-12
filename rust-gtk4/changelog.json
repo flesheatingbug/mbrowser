@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-12",
+    "items": [
+      "Sites now see a browser vendor that matches the identity the browser gives them (it said Apple even when identifying as Firefox or Chrome), so video players should offer their quality menu instead of a single low-quality stream."
+    ]
+  },
+  {
     "date": "2026-12-07",
     "items": [
       "Closing the tab you are on now shows the tab on its left; Settings > Tabs > \"After closing the tab you are on, show\" can switch it to the right, or to the tab it was opened from.",
