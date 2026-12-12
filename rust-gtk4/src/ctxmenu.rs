@@ -263,7 +263,7 @@ const IDENTITIES: &[(&str, Option<&str>)] = &[("Browser setting (default)", None
 
 fn ua_of(id: &str) -> &'static str {
     match id {
-        "firefox" => "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "firefox" => crate::mitm::FIREFOX_UA,
         "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
         _ => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
     }
@@ -328,7 +328,9 @@ pub fn apply(b: &B, v: &WebView, url: &str) -> bool {
             *d.borrow_mut() = Some(now.clone());
         }
     });
-    let want = match identity_for(b, url).or_else(|| mode_identity(b, url)) {
+    // sites in "Connect like Firefox" must say the Firefox version whose handshake they get
+    let forced = crate::mitm::wants(&site(url)).then(|| "firefox".to_string());
+    let want = match forced.or_else(|| identity_for(b, url)).or_else(|| mode_identity(b, url)) {
         Some(id) => ua_of(&id).to_string(),
         None => DEFAULT_UA.with(|d| d.borrow().clone().unwrap_or_default()),
     };
