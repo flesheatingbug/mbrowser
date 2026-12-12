@@ -214,8 +214,25 @@ class Prefs(ctx: Context) {
     fun siteMode(host: String): String? = p.getString("siteMode:" + host, null)
     fun setSiteMode(host: String, mode: String?) { if (host.isBlank()) return; p.edit().apply { if (mode == null) remove("siteMode:" + host) else putString("siteMode:" + host, mode) }.apply() }
     /** Sites where the ad and tracker blocker is switched off (some players stop when their ad requests are blocked). */
-    fun blockerOff(host: String): Boolean = host.isNotBlank() && p.getBoolean("blockerOff:" + host.removePrefix("www."), false)
-    fun setBlockerOff(host: String, off: Boolean) { if (host.isBlank()) return; p.edit().apply { if (off) putBoolean("blockerOff:" + host.removePrefix("www."), true) else remove("blockerOff:" + host.removePrefix("www.")) }.apply() }
+    fun blockerOff(host: String): Boolean {
+        if (host.isBlank()) return false
+        val h = host.removePrefix("www.")
+        val k = "blockerOff:" + h
+        return if (p.contains(k)) p.getBoolean(k, false) else blockerOffByDefault(h)
+    }
+    fun setBlockerOff(host: String, off: Boolean) {
+        if (host.isBlank()) return
+        val h = host.removePrefix("www.")
+        p.edit().apply { if (off == blockerOffByDefault(h)) remove("blockerOff:" + h) else putBoolean("blockerOff:" + h, off) }.apply()
+    }
+    /** Sites whose anti-ad-blocker script freezes the page when ads are blocked (uBlock defuses it with scriptlets this blocker can't run).
+     *  The blocker starts off there; the per-site switch still turns it back on. */
+    private fun blockerOffByDefault(h: String): Boolean = BLOCKER_OFF_SITES.any { h == it || h.endsWith(".$it") }
+    private val BLOCKER_OFF_SITES = listOf("apkmirror.com")
+    /** A tapped link to another site that an installed app handles (YouTube, Reddit, GitHub…) opens in that app. */
+    var openInApps: Boolean
+        get() = bool("openInApps", true)
+        set(v) = putB("openInApps", v)
     var desktopSite: Boolean
         get() = bool("desktopSite", false)
         set(v) = putB("desktopSite", v)

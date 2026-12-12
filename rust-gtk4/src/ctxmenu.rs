@@ -228,6 +228,8 @@ fn build(b: &B, tab: u32, v: &WebView, menu: &ContextMenu, hit: &HitTestResult) 
             let ok = data::add_speed_dial(&b1, &u1, &title);
             toast(&b1, if ok { "Added to Speed Dial ✓" } else { "Already in Speed Dial" });
         }));
+        let b1 = b.clone();
+        out.push(mi("Translate Page", move || crate::translate::toggle(&b1)));
         // (WebKit does not run actions inside its submenus, so the choices open as our own small menu)
         let at = b.borrow().x.last_ptr.map(|p| (p.1, p.2));
         let (b1, v1) = (b.clone(), v.clone());

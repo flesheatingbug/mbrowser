@@ -27,6 +27,7 @@ mod addprofile;
 mod thumbs;
 mod dlpanel;
 mod homenet;
+mod translate;
 mod mitm;
 
 use gtk::prelude::*;
@@ -194,6 +195,11 @@ struct Ui {
     st_cog: gtk::Button,
     st_lock: gtk::Button,
     st_home: gtk::Button,
+    /// status-bar shortcut to the sync server's web page (shown when a server is set)
+    st_dash: gtk::Button,
+    st_hist: gtk::Button,
+    st_bm: gtk::Button,
+    st_notes: gtk::Button,
     drag_area: gtk::WindowHandle,
     st_text: gtk::Label,
     st_dl: gtk::Button,
@@ -386,9 +392,10 @@ fn save_all(br: &Br) {
         })
         .filter(|w| w["tabs"].as_array().is_some_and(|a| !a.is_empty()))
         .collect();
-    if let Some(first) = wins.first() {
-        write_json(&br.data.join("session.json"), &json!({"tabs": first["tabs"], "windows": wins}));
-    }
+    // written even when nothing is left (only a speed dial open), so the next start does not bring back tabs that
+    // were closed
+    let first = wins.first().map(|w| w["tabs"].clone()).unwrap_or(json!([]));
+    write_json(&br.data.join("session.json"), &json!({"tabs": first, "windows": wins}));
     let n = br.closed.len().saturating_sub(50);
     write_json(&br.data.join("closed.json"), &Value::Array(br.closed[n..].to_vec()));
     let fold: Vec<&String> = br.x.tl_fold.iter().collect();
@@ -602,6 +609,15 @@ fn net_recheck(msg: &str) {
     }
 }
 
+// Tells mitm::auto_add when a video playlist or segment request of an https page is refused (401/403): the sign of
+// a site whose bot check rejects WebKit's connection (its viewing tokens are refused). Once per page.
+const AUTO_JS: &str = r#"(function(){if(location.protocol!=='https:')return;var sent=false;
+function check(u,st){if(sent||(st!==401&&st!==403))return;try{var p=new URL(u,location.href).pathname;if(!/\.(m3u8|mpd|m4s|ts)$/.test(p))return;sent=true;
+window.webkit.messageHandlers.mbauto.postMessage(location.hostname)}catch(e){}}
+var X=XMLHttpRequest.prototype,o=X.open,sd=X.send;X.open=function(m,u){this.__mba=u;return o.apply(this,arguments)};
+X.send=function(){var x=this;x.addEventListener('loadend',function(){check(x.__mba,x.status)});return sd.apply(this,arguments)};
+var f=window.fetch;if(f)window.fetch=function(a){var u=a&&a.url||a;return f.apply(this,arguments).then(function(r){check(u,r.status);return r})}})();"#;
+
 fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let ucm = UserContentManager::new();
     // read once: an AppImage started by another one can lose its files when the first one quits
@@ -620,8 +636,38 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
             std::thread::spawn(move || net_recheck(&t));
         });
     }
+    // MB_AUTO_TEST=1 (sandbox test only): any 4xx counts and the page asks for a missing playlist itself
+    let auto = if std::env::var_os("MB_AUTO_TEST").is_some() {
+        AUTO_JS.replace("(st!==401&&st!==403)", "st<400").replace("location.protocol!=='https:'", "false").replace("})();", ";setTimeout(function(){fetch('/mb-auto-test.m3u8')},1500)})();")
+    } else {
+        AUTO_JS.to_string()
+    };
+    ucm.add_script(&UserScript::new(&auto, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+    ucm.register_script_message_handler("mbauto", None);
+    {
+        let hook = hook.clone();
+        ucm.connect_script_message_received(Some("mbauto"), move |_, v| {
+            let host = v.to_str().to_string();
+            let b = hook.borrow().clone();
+            if let Some(b) = b {
+                glib::idle_add_local_once(move || {
+                    if std::env::var_os("MB_NETLOG").is_some() {
+                        println!("MBNET refused video on {host}");
+                    }
+                    // only for the page this tab shows now, and once: reloading through the new connection
+                    let url = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default();
+                    if extra::site_key(&url) == host.trim_start_matches("www.") && mitm::auto_add(&b, &host) {
+                        if let Some(v) = tab_view(&b, id) {
+                            v.reload();
+                        }
+                    }
+                });
+            }
+        });
+    }
     ucm.register_script_message_handler("ipc", None);
     pwui::attach(hook, id, &ucm);
+    translate::attach(hook, id, &ucm);
     let hook = hook.clone();
     ucm.connect_script_message_received(Some("ipc"), move |_, v| {
         let text = v.to_str().to_string();
@@ -824,6 +870,7 @@ const BASE_CSS: &str = r#"
 .mb-status scale { padding: 0; margin: 0; }
 .mb-status scale trough { min-height: 3px; }
 .mb-status scale slider { min-width: 10px; min-height: 10px; margin: -4px; }
+.mb-status .mb-stsep { margin: 7px 0; }
 .mb-status .mb-pill { border-radius: 99px; border: 1px solid @mb_accent; color: @mb_accent; }
 .mb-status .mb-home { border-radius: 9px; padding: 0 9px; font-size: 0.92em; font-weight: 600; border: 1px solid alpha(currentColor, 0.3); }
 .mb-status .mb-home.on { background: #f5a524; color: #1b1200; border-color: #f5a524; }
@@ -1503,6 +1550,7 @@ fn refresh_win(b: &B, wid: u32) {
             ui.st_zoom.set_value(pct);
             b.borrow_mut().x.st_guard = false;
         }
+        ui.st_dash.set_visible(!dashboard_url(b).is_empty());
         let (h_avail, h_on) = homenet::chip(b);
         ui.st_home.set_visible(h_avail);
         if h_on { ui.st_home.add_css_class("on") } else { ui.st_home.remove_css_class("on") }
@@ -1612,6 +1660,11 @@ fn with_tab<F: FnOnce(&mut Tab)>(b: &B, id: u32, f: F) {
     if let Some(t) = b.borrow_mut().tabs.iter_mut().find(|t| t.id == id) {
         f(t);
     }
+}
+
+/// The sync server's own web page (the start page's "Server dashboard").
+fn dashboard_url(b: &B) -> String {
+    s_str(&b.borrow().settings, "sync.server").trim_end_matches('/').to_string()
 }
 
 fn icon_button(icon: &str, tip: &str) -> gtk::Button {
@@ -1886,6 +1939,33 @@ fn tab_drag_leave(b: &B, id: u32) {
     }
 }
 
+/// Duplicate a tab with its back/forward history (WebKit's session state), as other browsers do.
+fn duplicate_tab(b: &B, id: u32) {
+    let Some((src, url, private, pending)) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.view.clone(), t.url.clone(), t.private, t.pending.clone())) else { return };
+    let state = if pending.is_none() { src.session_state() } else { None };
+    let url = pending.unwrap_or(url);
+    let Some(state) = state else {
+        new_tab(b, Some(&url), private, false);
+        return;
+    };
+    // made without loading anything (a first page would stay in the history), then given the old tab's history
+    let nv = open_tab(b, NewTab { url: Some(&url), private, background: true, lazy: true, ..Default::default() });
+    let Some(nid) = b.borrow_mut().tabs.iter_mut().find(|t| t.view == nv).map(|t| {
+        t.pending = None;
+        t.id
+    }) else {
+        return;
+    };
+    nv.restore_session_state(&state);
+    match nv.back_forward_list().and_then(|l| l.current_item()) {
+        Some(item) => {
+            nv.go_to_back_forward_list_item(&item);
+        }
+        None => nv.load_uri(&url),
+    }
+    switch_tab(b, nid);
+}
+
 fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> WebView {
     open_tab(b, NewTab { url, private, background, ..Default::default() })
 }
@@ -2106,6 +2186,16 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
             }
             d.ignore();
             external_link(&b, &uri);
+            // a link with target=_blank left an empty tab behind: close it
+            let b = b.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                let empty = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| {
+                    t.opener.is_some() && t.view.back_forward_list().and_then(|l| l.back_item()).is_none() && t.view.uri().map_or(true, |u| u.is_empty() || u == "about:blank" || !is_web(&u))
+                });
+                if empty {
+                    close_tab(&b, id);
+                }
+            });
             true
         });
     }
@@ -2563,8 +2653,8 @@ fn main_menu(b: &B) {
     let items = vec![
         { let b = c(); item("New tab\tCtrl+T", move || { new_tab(&b, None, false, false); }) },
         { let b = c(); item("New window\tCtrl+N", move || open_window(&b, false)) },
+        { let b = c(); item("New private tab\tCtrl+Shift+P", move || { new_tab(&b, None, true, false); }) },
         { let b = c(); item("New private window\tCtrl+Shift+N", move || open_window(&b, true)) },
-        { let b = c(); item("New private tab", move || { new_tab(&b, None, true, false); }) },
         { let b = c(); item("Reopen closed tab\tCtrl+Shift+T", move || reopen_closed(&b)) },
         { let b = c(); let btn = ui.tl_btn.clone(); item("All tabs and recently closed\tCtrl+Shift+A", move || tablist::open(&b, &btn)) },
         { let b = c(); item("Split view\tCtrl+Alt+S", move || split::toggle(&b)) },
@@ -2579,6 +2669,7 @@ fn main_menu(b: &B) {
         { let b = c(); item("Zoom in\tCtrl++", move || zoom(&b, 1)) },
         { let b = c(); item("Zoom out\tCtrl+-", move || zoom(&b, -1)) },
         { let b = c(); item(&format!("Reset zoom ({zoom_pct}%)\tCtrl+0"), move || zoom(&b, 0)) },
+        { let b = c(); item("Translate page", move || translate::toggle(&b)) },
         { let b = c(); item("Print…\tCtrl+P", move || print(&b)) },
         { let b = c(); item("Capture page screenshot\tCtrl+Shift+S", move || screenshot(&b)) },
         { let b = c(); item("Full screen\tF11", move || toggle_fullscreen(&b)) },
@@ -2854,7 +2945,7 @@ fn tab_menu(b: &B, id: u32, x: f64, y: f64) {
     let mut items = vec![
         { let b = c(); item("New tab", move || { new_tab(&b, None, false, false); }) },
         { let b = c(); item("Reload", move || { if let Some(v) = tab_view(&b, id) { v.reload(); } }) },
-        { let b = c(); let u = url.clone(); item("Duplicate", move || { new_tab(&b, Some(&u), false, false); }) },
+        { let b = c(); item("Duplicate", move || duplicate_tab(&b, id)) },
         { let b = c(); item(if pinned { "Unpin tab" } else { "Pin tab" }, move || pin_tab(&b, id)) },
         { let b = c(); item(if muted { "Unmute tab" } else { "Mute tab" }, move || mute_tab(&b, id)) },
         { let b = c(); item("Rename tab…", move || rename_tab(&b, id)) },
@@ -3015,10 +3106,76 @@ fn view_source(b: &B) {
     });
 }
 
+/// A downloaded program (an AppImage, a .run installer or any Linux executable): downloads are saved without
+/// the "run" permission, so xdg-open refused them ("no permission"). Ask once, then make it runnable and start it.
+fn is_program(p: &std::path::Path) -> bool {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.ends_with(".appimage") || name.ends_with(".run") {
+        return true;
+    }
+    let mut head = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && &head == b"\x7fELF"
+}
+
+fn open_download(b: &B, p: &std::path::Path, url: &str) {
+    if !p.exists() {
+        toast(b, "The file is no longer there");
+        return;
+    }
+    if !is_program(p) {
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+        return;
+    }
+    let win = b.borrow().ui.win.clone();
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let from = host_of(url);
+    let d = gtk::AlertDialog::builder()
+        .message(format!("Run {name}?"))
+        .detail(format!(
+            "This is a program{}. It will be made runnable (like chmod +x) and started. Only run programs you trust.",
+            if from.is_empty() { String::new() } else { format!(" downloaded from {from}") }
+        ))
+        .buttons(["Cancel", "Run"])
+        .cancel_button(0)
+        .default_button(1)
+        .build();
+    let (b, p) = (b.clone(), p.to_path_buf());
+    d.choose(Some(&win), None::<&gio::Cancellable>, move |r| {
+        if r != Ok(1) {
+            return;
+        }
+        if let Err(e) = run_program(&p) {
+            toast(&b, &format!("Could not start {}: {e}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        }
+    });
+}
+
+fn run_program(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(p)?.permissions().mode();
+    if mode & 0o100 == 0 {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2) | 0o100))?;
+    }
+    let mut c = std::process::Command::new(p);
+    if let Some(dir) = p.parent() {
+        c.current_dir(dir);
+    }
+    // our own AppImage's variables would confuse another AppImage
+    for k in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] {
+        c.env_remove(k);
+    }
+    c.spawn().map(|_| ())
+}
+
 /// Links to other programs (mailto:, magnet:, steam: ...) ask first, then open in the desktop's handler.
 fn external_link(b: &B, uri: &str) {
     let win = b.borrow().ui.win.clone();
     let scheme = uri.split(':').next().unwrap_or("").to_string();
+    // torrents go straight to the torrent app, as in other browsers
+    if scheme.eq_ignore_ascii_case("magnet") {
+        open_magnet(b, uri);
+        return;
+    }
     let d = gtk::AlertDialog::builder()
         .message(format!("Open this {scheme}: link in another app?"))
         .detail(uri.chars().take(200).collect::<String>())
@@ -3032,6 +3189,25 @@ fn external_link(b: &B, uri: &str) {
             let _ = std::process::Command::new("xdg-open").arg(&uri).spawn();
         }
     });
+}
+
+/// The desktop's magnet: handler (any torrent app that registered x-scheme-handler/magnet, Flatpaks too),
+/// else a known torrent program on the PATH.
+fn open_magnet(b: &B, uri: &str) {
+    if let Some(app) = gio::AppInfo::default_for_uri_scheme("magnet") {
+        let own = app.id().is_some_and(|id| id.contains("mbrowser"));
+        if !own && app.launch_uris(&[uri], None::<&gio::AppLaunchContext>).is_ok() {
+            return;
+        }
+    }
+    for prog in ["qbittorrent", "transmission-gtk", "transmission-qt", "fragments", "deluge-gtk", "deluge", "ktorrent", "biglybt", "tixati"] {
+        if let Some(path) = glib::find_program_in_path(prog) {
+            if std::process::Command::new(path).arg(uri).spawn().is_ok() {
+                return;
+            }
+        }
+    }
+    toast(b, "No torrent app found for magnet links (install qBittorrent, Transmission, Fragments or Deluge)");
 }
 
 const INTERNAL_SCHEMES: &[&str] = &["http", "https", "my", "about", "data", "blob", "file", "javascript", "ws", "wss"];
@@ -3567,9 +3743,14 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             };
             let clip = || b.borrow().ui.win.clipboard();
             match act.as_str() {
-                "open" | "show" => {
+                "open" => {
                     if let Some(p) = path {
-                        let target = if act == "show" { PathBuf::from(&p).parent().map(|x| x.to_path_buf()).unwrap_or_default() } else { PathBuf::from(&p) };
+                        open_download(b, &PathBuf::from(&p), &url);
+                    }
+                }
+                "show" => {
+                    if let Some(p) = path {
+                        let target = PathBuf::from(&p).parent().map(|x| x.to_path_buf()).unwrap_or_default();
                         let _ = std::process::Command::new("xdg-open").arg(target).spawn();
                     }
                 }
@@ -4036,7 +4217,19 @@ fn build_ui(root: &std::path::Path) -> Ui {
     st_home.add_css_class("flat");
     st_home.add_css_class("mb-home");
     st_home.set_visible(false);
-    for w in [st_cog.upcast_ref::<gtk::Widget>(), st_lock.upcast_ref(), st_text.upcast_ref(), st_home.upcast_ref(), st_dl.upcast_ref(), st_zoom.upcast_ref(), st_pct.upcast_ref(), st_tabs.upcast_ref(), st_time.upcast_ref()] {
+    // shortcuts like the start page's tabs, after a line that keeps them apart from the lock
+    let st_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    st_sep.add_css_class("mb-stsep");
+    let st_links = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    let st_hist = icon_button("sb-history", "History");
+    let st_bm = icon_button("sb-bookmarks", "Bookmarks");
+    let st_notes = icon_button("sb-notes", "Notes");
+    let st_dash = icon_button("sb-dashboard", "Server dashboard");
+    st_dash.set_visible(false);
+    for w in [&st_hist, &st_bm, &st_notes, &st_dash] {
+        st_links.append(w);
+    }
+    for w in [st_cog.upcast_ref::<gtk::Widget>(), st_lock.upcast_ref(), st_sep.upcast_ref(), st_links.upcast_ref(), st_text.upcast_ref(), st_home.upcast_ref(), st_dl.upcast_ref(), st_zoom.upcast_ref(), st_pct.upcast_ref(), st_tabs.upcast_ref(), st_time.upcast_ref()] {
         status.append(w);
     }
     {
@@ -4068,7 +4261,7 @@ fn build_ui(root: &std::path::Path) -> Ui {
 
 
     Ui {
-        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_lock, st_home, drag_area, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
+        win, strip, strip_scroll, plus, toolbar, back, fwd, reload, home, shield, star, dl, profile, reader, menu, maxi, urlbox, sec, url, eng, urlwrap, url_prog, stack, over, drop_zone, tl_btn, progress, status, st_cog, st_lock, st_home, st_dash, st_hist, st_bm, st_notes, drag_area, st_text, st_dl, st_zoom, st_pct, st_tabs, st_time, hover, sug_pop, sug_list,
         find_rev, find_entry, find_count, bm_pop, bm_head, bm_title, bm_folder, bm_folders, bm_new,
         upd_rev, upd_label, upd_go, upd_later,
     }
@@ -4198,6 +4391,23 @@ fn wire_ui(b: &B, wid: u32) {
     { let b = c(); ui.eng.connect_clicked(move |btn| { set_cur(&b, wid); engine_menu(&b, btn); }); }
     { let b = c(); ui.st_cog.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://settings"); }); }
     { let b = c(); ui.st_lock.connect_clicked(move |_| lock::lock_now(&b)); }
+    for (btn, page) in [(&ui.st_hist, "my://history"), (&ui.st_bm, "my://bookmarks"), (&ui.st_notes, "my://notes")] {
+        let b = c();
+        btn.connect_clicked(move |_| {
+            set_cur(&b, wid);
+            open_page(&b, page);
+        });
+    }
+    {
+        let b = c();
+        ui.st_dash.connect_clicked(move |_| {
+            set_cur(&b, wid);
+            let u = dashboard_url(&b);
+            if !u.is_empty() {
+                new_tab(&b, Some(&u), false, false);
+            }
+        });
+    }
     { let b = c(); ui.st_home.connect_clicked(move |_| { set_cur(&b, wid); homenet::toggle(&b); }); }
     { let b = c(); ui.st_dl.connect_clicked(move |_| { set_cur(&b, wid); open_page(&b, "my://downloads"); }); }
     { let b = c(); ui.st_pct.connect_clicked(move |_| { set_cur(&b, wid); zoom(&b, 0); }); }
@@ -4602,6 +4812,7 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
         (Some('j'), _, _) => open_page(b, "my://downloads"),
         (Some('o'), true, _) => open_page(b, "my://bookmarks"),
         (Some('p'), false, _) => print(b),
+        (Some('p'), true, false) => { new_tab(b, None, true, false); }
         (Some('q'), _, _) => { save_all(&b.borrow()); quit(); }
         (Some('+'), _, _) | (Some('='), _, _) => zoom(b, 1),
         (Some('-'), _, _) => zoom(b, -1),

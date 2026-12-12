@@ -554,14 +554,7 @@ pub fn send(b: &B, ch: &str, a: &[Value], src: &str) -> bool {
                 push(b);
             }
         }
-        "translate:page" => {
-            let u = b.borrow().tabs.iter().find(|t| t.id == b.borrow().active).map(|t| t.url.clone()).unwrap_or_default();
-            if is_web(&u) {
-                if let Some(v) = active_view(b) {
-                    v.load_uri(&format!("https://translate.google.com/translate?sl=auto&tl=en&u={}", pct(&u)));
-                }
-            }
-        }
+        "translate:page" => crate::translate::toggle(b),
         _ => return false,
     }
     true

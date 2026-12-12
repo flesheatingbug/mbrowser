@@ -2,12 +2,12 @@ name: Rust GTK4 AppImage
 on:
   workflow_dispatch:
   push:
-    paths: ['rust-gtk4/**', '.github/workflows/rust-gtk4-appimage.yml', 'page-preload.js', 'pages/**', 'assets/reader.js', 'assets/cookiehide.js', 'assets/changelog.json']
+    paths: ['rust-gtk4/**', '.github/workflows/rust-gtk4-appimage.yml', 'page-preload.js', 'pages/**', 'assets/reader.js', 'assets/cookiehide.js', 'assets/translate.js', 'assets/changelog.json']
 permissions:
   contents: write
 # one build at a time: a newer push cancels an older run, so an older build can never overwrite a newer one
 concurrency:
-  group: rust-gtk4-appimage
+  group: rust-gtk4-appimage-${{ github.ref }}   # per branch: a push to one branch must not cancel master's release build
   cancel-in-progress: true
 jobs:
   appimage:

@@ -165,7 +165,10 @@ fn cover(b: &B) {
         }
         None => {
             let frameless = if b.borrow().frameless { "1" } else { "0" };
-            let v = make_view(b, &crate::wins::sname("lock", b.borrow().wid), &format!("my://chrome/lock.html?frameless={frameless}"), false, true, full_rect(b), true);
+            // the name first: a borrow inside make_view's arguments lives until the end of the statement, and
+            // make_view needs the state mutably ("RefCell already borrowed" crash on the lock button)
+            let name = crate::wins::sname("lock", b.borrow().wid);
+            let v = make_view(b, &name, &format!("my://chrome/lock.html?frameless={frameless}"), false, true, full_rect(b), true);
             b.borrow_mut().lock_v = Some(v.clone());
             v
         }

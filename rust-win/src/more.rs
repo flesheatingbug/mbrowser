@@ -392,7 +392,8 @@ pub fn main_menu(b: &B) {
     let items = vec![
         it("New Tab", "newtab", Some("Ctrl+T")),
         it("New Window", "newwindow", Some("Ctrl+N")),
-        it("New Private Tab", "privatetab", Some("Ctrl+Shift+N")),
+        it("New Private Tab", "privatetab", Some("Ctrl+Shift+P")),
+        it("New Private Window", "privatewindow", Some("Ctrl+Shift+N")),
         Mi::Sep,
         it("History", "open:my://history", Some("Ctrl+H")),
         it("Bookmark Manager", "open:my://bookmarks", Some("Ctrl+Shift+O")),

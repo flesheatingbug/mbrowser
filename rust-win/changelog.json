@@ -3,6 +3,13 @@
     "date": "2026-12-12",
     "items": [
       "Sites behind Imperva's bot check (MyGovID gave \"Access denied, Error 15\") no longer block the browser when the ad and tracker blocker is on. The blocker's changes to the page are now invisible to such checks, and MyGovID is left alone by the blocker entirely.",
+      "Main menu: New Private Window (Ctrl+Shift+N) opens a new window with a private tab; New Private Tab (Ctrl+Shift+P) sits above it and opens one in the current window.",
+      "Fixed a crash when pressing the lock button (or Ctrl+Shift+L).",
+      "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start.",
+      "Translate pages in place: pages in another language offer a small bar (Translate, Never), or use Translate page in the menu or the page's right-click menu. Text is translated where it is, links keep working, and text that appears later (comments, scrolling) is translated too. Pick the language in the bar; \"Always\" translates that language by itself from then on.",
+      "Status bar shortcuts to History, Bookmarks and Notes (and your sync server's dashboard when one is set), with the start page's icons, next to the lock button.",
+      "Duplicate tab keeps the tab's back and forward history.",
+      "Magnet links open straight in your torrent app, without an empty tab left behind.",
       "The browser now offers to save passwords on sites whose sign-in button is not a real button or form (the page signs in by script and then changes or moves on), and on password boxes shown as plain text."
     ]
   },
