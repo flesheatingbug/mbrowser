@@ -28,6 +28,8 @@ pub struct NewWin {
     pub tab: Option<u32>,
     pub at: Option<(f64, f64)>,
     pub urls: Vec<Value>,
+    /// a new window that starts with a private tab
+    pub private: bool,
 }
 
 thread_local! {
@@ -278,7 +280,7 @@ fn open(target: &EventLoopWindowTarget<Ev>, b: &B, r: NewWin) {
         None => {
             use_win(b, wid);
             if r.urls.is_empty() {
-                new_tab(b, None, false, false);
+                new_tab(b, None, r.private, false);
             } else {
                 restore_tabs(b, &r.urls);
             }
