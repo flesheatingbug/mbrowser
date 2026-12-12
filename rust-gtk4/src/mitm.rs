@@ -91,6 +91,56 @@ pub fn init(b: &B) {
     }
 }
 
+/// Automatic switch (`general.firefoxNetAuto`, on unless set to false): a page whose video playlist or segment
+/// request was refused (401/403, see AUTO_JS in main.rs) gets its site added to the list while the browser runs,
+/// and the tab reloads once. The site is also written into the setting, so it stays on the list (and can be
+/// removed there). True when the site was added now.
+pub fn auto_add(b: &B, host: &str) -> bool {
+    if !s_bool(&b.borrow().settings, "general.firefoxNetAuto", true) {
+        return false;
+    }
+    let bare = host.trim_end_matches('.').to_lowercase();
+    let bare = bare.trim_start_matches("www.").to_string();
+    if bare.is_empty() || !bare.contains('.') || wants(&bare) {
+        return false;
+    }
+    let (ns, pns) = {
+        let br = b.borrow();
+        (br.ns.clone(), br.pns.clone())
+    };
+    let _ = LEAVES.set(Mutex::new(HashMap::new()));
+    for h in [bare.clone(), format!("www.{bare}")] {
+        match leaf(&h) {
+            Ok((cfg, pem)) => {
+                if let Ok(c) = gio::TlsCertificate::from_pem(&pem) {
+                    for s in [&ns, &pns] {
+                        s.allow_tls_certificate_for_host(&c, &h);
+                    }
+                }
+                if let Some(l) = LEAVES.get() {
+                    l.lock().unwrap().insert(h.clone(), cfg);
+                }
+                HOSTS.lock().unwrap().push(h);
+            }
+            Err(e) => {
+                eprintln!("mbrowser: no certificate for {h}: {e}");
+                return false;
+            }
+        }
+    }
+    crate::homenet::init_local(b);
+    let mut list = s_str(&b.borrow().settings, "general.firefoxNetSites");
+    if !list.is_empty() && !list.ends_with('\n') {
+        list.push('\n');
+    }
+    list.push_str(&bare);
+    data::apply_setting(b, "general.firefoxNetSites", json!(list));
+    if std::env::var_os("MB_NETLOG").is_some() {
+        println!("MBNET firefox-net auto-added {bare}");
+    }
+    true
+}
+
 #[allow(deprecated)]
 /// A self-signed certificate for `host` (new every start) and the TLS server setup that presents it.
 fn leaf(host: &str) -> Result<(Arc<tokio_rustls::rustls::ServerConfig>, String), String> {
