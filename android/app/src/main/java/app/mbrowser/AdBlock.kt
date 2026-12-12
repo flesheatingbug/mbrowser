@@ -184,10 +184,11 @@ object AdBlock {
                         } else for (d in pos) byDomain.getOrPut(d) { ArrayList() }.add(sel to neg)
                         continue
                     }
-                    HIDE_EXC.matchEntire(line)?.let { m ->
-                        val opts = m.groupValues[2].split(',')
-                        if (opts.any { it == "elemhide" || it == "ehide" }) noHide.add(m.groupValues[1].lowercase())
-                        else if (opts.any { it == "generichide" || it == "ghide" }) noGeneric.add(m.groupValues[1].lowercase())
+                    val hm = HIDE_EXC.matchEntire(line)
+                    if (hm != null) {
+                        val opts = hm.groupValues[2].split(',')
+                        if (opts.any { it == "elemhide" || it == "ehide" }) noHide.add(hm.groupValues[1].lowercase())
+                        else if (opts.any { it == "generichide" || it == "ghide" }) noGeneric.add(hm.groupValues[1].lowercase())
                     }
                     val r = parseNetwork(line) ?: continue
                     addRule(if (r.first) allow else block, r.second)
