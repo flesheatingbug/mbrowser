@@ -505,6 +505,7 @@ class SettingsActivity : BaseActivity() {
     // ---------- pages ----------
     private fun browserPage() {
         switchRow("Request desktop sites", "For new tabs", { prefs.desktopSite }, { prefs.desktopSite = it })
+        switchRow("Open links in apps", "Tapping a link to YouTube, Reddit, GitHub and other sites opens their app when it is installed. Off: links always stay in the browser", { prefs.openInApps }, { prefs.openInApps = it })
         choiceRow("Text size", listOf("Small (80%)", "Normal (100%)", "Large (120%)", "Extra large (150%)"),
             { listOf(80, 100, 120, 150).indexOf(prefs.textZoom).coerceAtLeast(1) },
             { prefs.textZoom = listOf(80, 100, 120, 150)[it] })
