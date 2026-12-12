@@ -2,6 +2,7 @@
   {
     "date": "2026-12-12",
     "items": [
+      "The browser now offers to save passwords on sites whose sign-in button is not a real button or form (the page signs in by script and then changes or moves on), and on password boxes shown as plain text.",
       "NVIDIA cards: video is decoded on the graphics card again (NVIDIA's own decoders), instead of on the processor, which made HD video very slow. Settings > General > Video decoding can switch back to processor only if videos look green or garbled.",
       "Web pages no longer see Safari's ManagedMediaSource when the browser identifies as Firefox or Chrome, so video players use the same playback path they use in those browsers.",
       "Sites now see a browser vendor that matches the identity the browser gives them (it said Apple even when identifying as Firefox or Chrome), so video players should offer their quality menu instead of a single low-quality stream."

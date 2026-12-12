@@ -71,7 +71,12 @@ fn message(b: &B, owner: u32, ucm: &UserContentManager, text: &str) {
     let Some(tab) = sender(b, owner, ucm, href) else { return };
     let d = &m["d"];
     if std::env::var("MB_DEBUG").is_ok() {
-        eprintln!("pw msg tab {tab}: {text}");
+        // never the password itself: Tomas pastes these logs
+        let mut shown = m.clone();
+        if let Some(p) = shown["d"]["password"].as_str().map(|p| p.chars().count()) {
+            shown["d"]["password"] = json!(format!("<{p} chars>"));
+        }
+        eprintln!("pw msg tab {tab}: {shown}");
     }
     match m["ch"].as_str().unwrap_or("") {
         "captured" => captured(b, tab, href, d),

@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-12",
+    "items": [
+      "The browser now offers to save passwords on sites whose sign-in button is not a real button or form (the page signs in by script and then changes or moves on), and on password boxes shown as plain text."
+    ]
+  },
+  {
     "date": "2026-12-07",
     "items": [
       "Fixed crashes (\"RefCell already mutably borrowed\") when a page opened a link in a new tab or window while the browser was busy; crash reports in the log now name the code that failed.",
