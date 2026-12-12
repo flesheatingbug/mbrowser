@@ -1,5 +1,12 @@
 [
   {
+    "date": "2026-12-12",
+    "items": [
+      "Fixed a crash when pressing the lock button (or Ctrl+Shift+L).",
+      "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start."
+    ]
+  },
+  {
     "date": "2026-12-07",
     "items": [
       "Fixed crashes (\"RefCell already mutably borrowed\") when a page opened a link in a new tab or window while the browser was busy; crash reports in the log now name the code that failed.",
