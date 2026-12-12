@@ -560,7 +560,8 @@ if(window.MediaSource&&window.ManagedMediaSource){try{delete window.ManagedMedia
 // video or data requests fail only here, without asking the user to read the Web Inspector.
 const NET_LOG: &str = r#"(function(){if(!/^https?:$/.test(location.protocol))return;var top=window===window.top?'top':'frame';
 function short(u){try{var x=new URL(u,location.href);return x.host+x.pathname}catch(e){return String(u).split('?')[0]}}
-function log(m,st,t0,u,body,extra){console.log('MBNET '+top+' '+m+' '+st+' '+Math.round(performance.now()-t0)+'ms '+short(u)+(extra?' '+extra:'')+(body?' :: '+String(body).replace(/\s+/g,' ').slice(0,160):''))}
+function recheck(u,st){try{if((st>=400||st==='failed')&&/\.(m3u8|mpd|m4s|ts|mp4)(\?|$)/.test(new URL(u,location.href).pathname+'?'))window.webkit.messageHandlers.mbnet.postMessage(JSON.stringify({u:new URL(u,location.href).href,o:location.origin,ua:navigator.userAgent}))}catch(e){}}
+function log(m,st,t0,u,body,extra){recheck(u,st);console.log('MBNET '+top+' '+m+' '+st+' '+Math.round(performance.now()-t0)+'ms '+short(u)+(extra?' '+extra:'')+(body?' :: '+String(body).replace(/\s+/g,' ').slice(0,160):''))}
 var X=XMLHttpRequest.prototype,o=X.open,sd=X.send;X.open=function(m,u){this.__mb={m:m,u:u};return o.apply(this,arguments)};
 X.send=function(){var x=this,i=x.__mb||{},t0=performance.now();
 x.addEventListener('loadend',function(){var b='';if(x.status>=400||x.status===0){try{b=x.responseType===''||x.responseType==='text'?x.responseText:''}catch(e){}}
@@ -570,6 +571,35 @@ return f.apply(this,arguments).then(function(r){if(r.status>=400)r.clone().text(
 function(e){log('fetch '+m,'failed',t0,u,String(e));throw e})};
 window.addEventListener('error',function(e){var el=e.target;if(el&&el!==window&&(el.src||el.href))console.log('MBNET '+top+' load-error '+el.tagName+' '+short(el.src||el.href))},true);
 console.log('MBNET '+top+' page '+short(location.href)+' ua='+navigator.userAgent)})();"#;
+
+/// MB_NETLOG: a video request the page could not load is fetched again from here (rustls, plain HTTP/1.1) with the
+/// same user agent, Origin and Referer, over IPv4 and IPv6 separately, and without Origin/Referer. If these work while
+/// WebKit's did not, WebKit's request differs (headers, TLS); if only one address family works, the stream token is
+/// tied to the address the site saw.
+fn net_recheck(msg: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(msg) else { return };
+    let (Some(u), Some(o), Some(ua)) = (v["u"].as_str(), v["o"].as_str(), v["ua"].as_str()) else { return };
+    let short = u.split('?').next().unwrap_or(u).to_string();
+    for (label, fam, hdrs) in [("any", 0u8, true), ("ipv4", 4, true), ("ipv6", 6, true), ("no-origin", 0, false)] {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(15))
+            .resolver(move |addr: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+                use std::net::ToSocketAddrs;
+                Ok(addr.to_socket_addrs()?.filter(|a| fam == 0 || (fam == 4 && a.is_ipv4()) || (fam == 6 && a.is_ipv6())).collect())
+            })
+            .build();
+        let mut r = agent.get(u).set("User-Agent", ua).set("Accept", "*/*");
+        if hdrs {
+            r = r.set("Origin", o).set("Referer", &format!("{o}/"));
+        }
+        let out = match r.call() {
+            Ok(resp) => format!("{} {}", resp.status(), resp.into_string().unwrap_or_default().chars().take(60).collect::<String>().replace('\n', " ")),
+            Err(ureq::Error::Status(c, resp)) => format!("{c} {}", resp.into_string().unwrap_or_default().chars().take(60).collect::<String>().replace('\n', " ")),
+            Err(e) => format!("error {}", e.to_string().replace(u, &short).chars().take(100).collect::<String>()),
+        };
+        println!("MBNET recheck {label} {short} -> {out}");
+    }
+}
 
 fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let ucm = UserContentManager::new();
@@ -583,6 +613,11 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     }
     if std::env::var_os("MB_NETLOG").is_some() {
         ucm.add_script(&UserScript::new(NET_LOG, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+        ucm.register_script_message_handler("mbnet", None);
+        ucm.connect_script_message_received(Some("mbnet"), |_, v| {
+            let t = v.to_str().to_string();
+            std::thread::spawn(move || net_recheck(&t));
+        });
     }
     ucm.register_script_message_handler("ipc", None);
     pwui::attach(hook, id, &ucm);
