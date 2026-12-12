@@ -28,6 +28,7 @@ mod vault;
 mod wallpaper;
 mod wizard;
 mod translate;
+mod freeze;
 
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -2711,6 +2712,21 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
 // ---------------------------------------------------------------- events from the web views
 
 fn on_event(b: &B, ev: Ev) {
+    freeze::doing(match &ev {
+        Ev::Tick => "idle".to_string(),
+        Ev::Ipc { src, body, .. } => {
+            // the channel only (never the arguments: they can hold typed text)
+            let ch = serde_json::from_str::<Value>(body).ok().map(|m| format!("{} {}", m["k"].as_str().unwrap_or(""), m["ch"].as_str().unwrap_or(""))).unwrap_or_default();
+            format!("ipc from {src}: {ch}")
+        }
+        Ev::Title { tab, .. } => format!("title of tab {tab}"),
+        Ev::Load { src, started, .. } => format!("load {} in {src}", if *started { "started" } else { "finished" }),
+        Ev::Open { opener, .. } => format!("new window from tab {opener}"),
+        Ev::Proto { uri, .. } => format!("serving {}", from_engine(uri).split('?').next().unwrap_or("")),
+        Ev::DlStart { .. } | Ev::DlDone { .. } | Ev::DlProgress { .. } => "download event".to_string(),
+        Ev::Menu(id) => format!("menu {id}"),
+        Ev::Remote(_) => "command line from another start".to_string(),
+    });
     match ev {
         Ev::Tick => {}
         Ev::Ipc { src, uri, body } => {
@@ -2955,6 +2971,7 @@ fn main() {
     homenet::early_start(&data);
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    freeze::start(proxy.clone());
     {
         let p = Arc::new(Mutex::new(proxy.clone()));
         muda::MenuEvent::set_event_handler(Some(Arc::new(move |e: muda::MenuEvent| {
@@ -3121,6 +3138,7 @@ fn main() {
     let b2 = b.clone();
     event_loop.run(move |event, target, control_flow| {
         let b = &b2;
+        freeze::beat();
         // Windows can call this while a WebView2 callback of ours is half way through (it pumps messages while
         // a view is made): the browser state is in use then, so keep the event for later instead of crashing
         // ("RefCell already mutably borrowed" in Tomas's logs)
@@ -3169,7 +3187,9 @@ fn main() {
             }
             _ => {}
         }
+        freeze::doing("opening a window");
         wins::open_pending(target, b);
+        freeze::doing("timers (menu commands, delayed jobs)");
         let next = glib::run_due();
         if QUIT.with(|q| q.get()) {
             update::apply_on_quit();
