@@ -2,6 +2,7 @@
   {
     "date": "2026-12-12",
     "items": [
+      "Settings > Tabs: choose whether middle-click (or Ctrl+click) on a link opens a background tab (as before) or a tab in front; hold Shift for the other one.",
       "Sites behind Imperva's bot check (MyGovID gave \"Access denied, Error 15\") no longer block the browser when the ad and tracker blocker is on. The blocker's changes to the page are now invisible to such checks, and MyGovID is left alone by the blocker entirely.",
       "Sites whose video servers refuse this browser's connection are now added to \"Connect like Firefox on these sites\" by themselves, and the page reloads once. Turn it off in Settings > General (\"Add sites to that list automatically\").",
       "Main menu: New private tab (Ctrl+Shift+P) now sits above New private window, and opens a private tab in the current window.",

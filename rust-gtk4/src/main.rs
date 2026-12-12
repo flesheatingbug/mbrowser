@@ -2165,18 +2165,22 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
             }
             let Some(nd) = d.downcast_ref::<webkit6::NavigationPolicyDecision>() else { return false };
             let uri = nd.navigation_action().and_then(|a| a.request()).and_then(|r| r.uri()).map(|s| s.to_string()).unwrap_or_default();
-            // middle-click (or Ctrl+click) on a link opens it in a background tab
-            let bg = nd.navigation_action().is_some_and(|a| {
-                a.navigation_type() == webkit6::NavigationType::LinkClicked
-                    && (a.mouse_button() == 2 || (a.mouse_button() == 1 && a.modifiers() & gdk::ModifierType::CONTROL_MASK.bits() != 0))
+            // middle-click (or Ctrl+click) on a link opens it in a new tab: in the background or in front as
+            // tabs.middleClick says (default background), Shift held = the other way
+            let click = nd.navigation_action().and_then(|a| {
+                let ctrl = a.modifiers() & gdk::ModifierType::CONTROL_MASK.bits() != 0;
+                let shift = a.modifiers() & gdk::ModifierType::SHIFT_MASK.bits() != 0;
+                (a.navigation_type() == webkit6::NavigationType::LinkClicked && (a.mouse_button() == 2 || (a.mouse_button() == 1 && ctrl)))
+                    .then_some(shift)
             });
-            if bg && is_web(&uri) {
+            if let (Some(shift), true) = (click, is_web(&uri)) {
+                let background = (s_str(&b.borrow().settings, "tabs.middleClick") != "foreground") != shift;
                 d.ignore();
                 let private = b.borrow().tabs.iter().find(|t| t.id == id).is_some_and(|t| t.private);
                 let win = tab_win(&b.borrow(), id);
                 let b = b.clone();
                 glib::idle_add_local_once(move || {
-                    open_tab(&b, NewTab { url: Some(&uri), private, background: true, win, opener: Some(id), ..Default::default() });
+                    open_tab(&b, NewTab { url: Some(&uri), private, background, win, opener: Some(id), ..Default::default() });
                 });
                 return true;
             }

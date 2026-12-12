@@ -106,6 +106,7 @@
     ],
     tabs: [
       { path: 'tabs.newTabFocus', label: 'When opening a new tab, focus the', type: 'select', options: [['address', 'Address bar'], ['page', 'Page (search box on the start page)']] },
+      { path: 'tabs.middleClick', label: 'Middle-click or Ctrl+click on a link opens it in', type: 'select', options: [['background', 'A background tab'], ['foreground', 'A new tab in front']], help: 'Rust builds (Linux and Windows). Hold Shift as well to get the other one.' },
       { path: 'tabs.newTabPosition', label: 'Open new tabs', type: 'select', options: [['end', 'At the end of the tab bar'], ['afterCurrent', 'Next to the current tab']] },
       { path: 'tabs.afterClose', label: 'After closing the tab you are on, show', type: 'select', options: [['left', 'The tab on its left'], ['right', 'The tab on its right'], ['opener', 'The tab it was opened from, else the one on its right']], help: 'Rust builds (Linux and Windows). The first tab falls back to the one on its right.' },
       { path: 'tabs.lastTabSpeedDial', label: 'Closing the last tab opens the speed dial (turn off to close the window)', type: 'toggle' },
