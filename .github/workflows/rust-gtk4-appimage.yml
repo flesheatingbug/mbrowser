@@ -7,7 +7,7 @@ permissions:
   contents: write
 # one build at a time: a newer push cancels an older run, so an older build can never overwrite a newer one
 concurrency:
-  group: rust-gtk4-appimage
+  group: rust-gtk4-appimage-${{ github.ref }}   # per branch: a push to one branch must not cancel master's release build
   cancel-in-progress: true
 jobs:
   appimage:

@@ -6,7 +6,7 @@ on:
 permissions:
   contents: write
 concurrency:
-  group: rust-win
+  group: rust-win-${{ github.ref }}   # per branch: a push to one branch must not cancel master's release build
   cancel-in-progress: true
 jobs:
   windows:
