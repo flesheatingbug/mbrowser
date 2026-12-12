@@ -196,9 +196,11 @@ fn fill_tab(b: &B, tab: u32, d: &Value) {
 }
 
 /// Messages from a web page (page-preload.js). Returns true when handled.
-pub fn page_send(b: &B, tab: u32, ch: &str, a: &[Value]) -> bool {
+/// `page` is the address of the page that sent it (WebView2 reports it with the message): a password offered as the
+/// page is left must be saved for that page, not for the one the tab is going to.
+pub fn page_send(b: &B, tab: u32, page: &str, ch: &str, a: &[Value]) -> bool {
     match ch {
-        "pw:captured" => captured(b, tab, a.first().cloned().unwrap_or(Value::Null)),
+        "pw:captured" => captured(b, tab, page, a.first().cloned().unwrap_or(Value::Null)),
         "pw:form" => {
             let has = a.first().and_then(|v| v.as_bool()).unwrap_or(false);
             let changed = {
@@ -266,15 +268,15 @@ fn blur_later(b: &B, ms: u64) {
     });
 }
 
-fn captured(b: &B, tab: u32, d: Value) {
+fn captured(b: &B, tab: u32, page: &str, d: Value) {
     let Some(password) = d["password"].as_str().map(|s| s.to_string()) else { return };
     let in_private = s_bool(&b.borrow().settings, "passwords.inPrivate", true);
     if !enabled(b) || (is_private(b, tab) && !in_private) || password.is_empty() || password.len() > 1024 {
         return;
     }
-    let Some(origin) = tab_origin(b, tab) else { return };
+    let Some(origin) = vault::origin_of(page).or_else(|| tab_origin(b, tab)) else { return };
     if debug() {
-        eprintln!("pw: captured on {origin}");
+        eprintln!("pw: captured on {origin} ({})", d["why"].as_str().unwrap_or("?"));
     }
     if never(b, &origin) {
         return;
