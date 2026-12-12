@@ -248,38 +248,61 @@ fn sessions(b: &B) -> [NetworkSession; 2] {
     [br.ns.clone(), br.pns.clone()]
 }
 
-fn start(b: &B, cfg: Cfg) {
+/// The local proxy runs (and both sessions use it) while home network mode is on or "Connect like Firefox" lists
+/// any site (mitm.rs); without a home network `Cfg` it sends everything straight out.
+fn ensure_proxy(b: &B) -> Result<(u16, Arc<Mutex<Option<Cfg>>>), String> {
     if b.borrow().x.home.shared.is_none() {
-        match start_proxy() {
-            Ok((port, sh)) => {
-                let mut br = b.borrow_mut();
-                br.x.home.port = port;
-                br.x.home.shared = Some(sh);
-            }
-            Err(e) => {
-                fail(b, &format!("Could not start the tunnel: {e}"));
-                return;
-            }
-        }
+        let (port, sh) = start_proxy()?;
+        let mut br = b.borrow_mut();
+        br.x.home.port = port;
+        br.x.home.shared = Some(sh);
     }
-    let (port, sh) = {
-        let br = b.borrow();
-        (br.x.home.port, br.x.home.shared.clone().unwrap())
-    };
-    *sh.lock().unwrap() = Some(cfg);
+    let br = b.borrow();
+    Ok((br.x.home.port, br.x.home.shared.clone().unwrap()))
+}
+
+fn use_proxy(b: &B, port: u16) {
     let uri = format!("http://127.0.0.1:{port}");
     let ps = webkit6::NetworkProxySettings::new(Some(&uri), &["localhost", "127.0.0.1", "::1"]);
     for s in sessions(b) {
         s.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&ps));
     }
+}
+
+/// At start, for "Connect like Firefox" without home network mode.
+pub fn init_local(b: &B) {
+    if !crate::mitm::any() || b.borrow().x.home.active {
+        return;
+    }
+    match ensure_proxy(b) {
+        Ok((port, _)) => use_proxy(b, port),
+        Err(e) => eprintln!("mbrowser: could not start the local proxy: {e}"),
+    }
+}
+
+fn start(b: &B, cfg: Cfg) {
+    let (port, sh) = match ensure_proxy(b) {
+        Ok(x) => x,
+        Err(e) => {
+            fail(b, &format!("Could not start the tunnel: {e}"));
+            return;
+        }
+    };
+    *sh.lock().unwrap() = Some(cfg);
+    use_proxy(b, port);
     b.borrow_mut().x.home.active = true;
     push(b);
 }
 
 fn stop(b: &B) {
     if b.borrow().x.home.active {
-        for s in sessions(b) {
-            s.set_proxy_settings(webkit6::NetworkProxyMode::Default, None);
+        if let Some(sh) = b.borrow().x.home.shared.clone() {
+            *sh.lock().unwrap() = None;
+        }
+        if !crate::mitm::any() {
+            for s in sessions(b) {
+                s.set_proxy_settings(webkit6::NetworkProxyMode::Default, None);
+            }
         }
     }
     b.borrow_mut().x.home.active = false;
@@ -507,6 +530,12 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
     let (method, target, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("HTTP/1.1"));
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(target, 443);
+        if port == 443 && rest.is_empty() && crate::mitm::wants(&host) {
+            if c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_ok() {
+                crate::mitm::serve(c, host.to_lowercase());
+            }
+            return;
+        }
         match open(&cfg, &host, port) {
             Ok((up, left)) => {
                 if c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_ok() {
