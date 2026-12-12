@@ -540,6 +540,16 @@ function require(){{return {{contextBridge:{{exposeInMainWorld:function(k,o){{wi
     )
 }
 
+// WebKit reports navigator.vendor "Apple Computer, Inc." whatever the user agent says, so with the Firefox or Chrome
+// identity a page sees a Firefox/Chrome UA from Apple: video players then take their Safari path (native HLS, which
+// WebKitGTK does not do) and can end up on one low quality with no quality menu. Make vendor and productSub
+// match the identity the page was given. MB_KEEP_VENDOR=1 keeps WebKit's own values.
+const MATCH_VENDOR: &str = r#"(function(){try{var u=navigator.userAgent,v=null,p=null;
+if(/ Firefox\//.test(u)){v='';p='20100101'}else if(/ Chrome\//.test(u)){v='Google Inc.';p='20030107'}
+if(v===null)return;var N=Navigator.prototype;
+Object.defineProperty(N,'vendor',{get:function(){return v},configurable:true,enumerable:true});
+Object.defineProperty(N,'productSub',{get:function(){return p},configurable:true,enumerable:true})}catch(e){}})();"#;
+
 fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let ucm = UserContentManager::new();
     // read once: an AppImage started by another one can lose its files when the first one quits
@@ -547,6 +557,9 @@ fn make_ucm(hook: &Hook, id: u32, root: &PathBuf) -> UserContentManager {
     let pre = PRE.get_or_init(|| std::fs::read_to_string(root.join("page-preload.js")).unwrap_or_default());
     let code = shim(&format!("tab:{id}"), pre);
     ucm.add_script(&UserScript::new(&code, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+    if std::env::var_os("MB_KEEP_VENDOR").is_none() {
+        ucm.add_script(&UserScript::new(MATCH_VENDOR, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+    }
     ucm.register_script_message_handler("ipc", None);
     pwui::attach(hook, id, &ucm);
     let hook = hook.clone();
