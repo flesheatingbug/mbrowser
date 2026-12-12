@@ -3,7 +3,8 @@
     "date": "2026-12-12",
     "items": [
       "Fixed a crash when pressing the lock button (or Ctrl+Shift+L).",
-      "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start."
+      "Closing your last page (so only the speed dial is left) and then the browser no longer brings that page back on the next start.",
+      "The browser now offers to save passwords on sites whose sign-in button is not a real button or form (the page signs in by script and then changes or moves on), and on password boxes shown as plain text."
     ]
   },
   {

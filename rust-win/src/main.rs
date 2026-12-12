@@ -2036,7 +2036,7 @@ fn ipc(b: &B, src: &str, uri: &str, text: &str) {
             // a web page may only report its reader-view / find results and its login forms
             if m["k"] == "s" && matches!(ch.as_str(), "pw:captured" | "pw:form" | "pw:focus" | "pw:blur" | "card:focus" | "addr:focus") {
                 let args: Vec<Value> = m["a"].as_array().cloned().unwrap_or_default();
-                pw::page_send(b, id, &ch, &args);
+                pw::page_send(b, id, &from_engine(uri), &ch, &args);
                 return;
             }
             if !matches!(ch.as_str(), "reader:found" | "reader:toggled" | "find:count" | "zoom:ctrl-wheel") {
@@ -2557,7 +2557,9 @@ fn on_event(b: &B, ev: Ev) {
         Ev::Ipc { src, uri, body } => {
             wins::route(b, &src);
             if debug() {
-                eprintln!("ipc {src} {uri} {}", body.chars().take(200).collect::<String>());
+                // a typed password never goes into the log
+                let shown = if body.contains("\"pw:captured\"") { "pw:captured (hidden)".to_string() } else { body.chars().take(200).collect::<String>() };
+                eprintln!("ipc {src} {uri} {shown}");
             }
             ipc(b, &src, &uri, &body)
         }
