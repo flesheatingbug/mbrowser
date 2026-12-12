@@ -2653,8 +2653,8 @@ fn main_menu(b: &B) {
     let items = vec![
         { let b = c(); item("New tab\tCtrl+T", move || { new_tab(&b, None, false, false); }) },
         { let b = c(); item("New window\tCtrl+N", move || open_window(&b, false)) },
+        { let b = c(); item("New private tab\tCtrl+Shift+P", move || { new_tab(&b, None, true, false); }) },
         { let b = c(); item("New private window\tCtrl+Shift+N", move || open_window(&b, true)) },
-        { let b = c(); item("New private tab", move || { new_tab(&b, None, true, false); }) },
         { let b = c(); item("Reopen closed tab\tCtrl+Shift+T", move || reopen_closed(&b)) },
         { let b = c(); let btn = ui.tl_btn.clone(); item("All tabs and recently closed\tCtrl+Shift+A", move || tablist::open(&b, &btn)) },
         { let b = c(); item("Split view\tCtrl+Alt+S", move || split::toggle(&b)) },
@@ -4812,6 +4812,7 @@ fn shortcut(b: &B, key: gdk::Key, st: gdk::ModifierType) -> glib::Propagation {
         (Some('j'), _, _) => open_page(b, "my://downloads"),
         (Some('o'), true, _) => open_page(b, "my://bookmarks"),
         (Some('p'), false, _) => print(b),
+        (Some('p'), true, false) => { new_tab(b, None, true, false); }
         (Some('q'), _, _) => { save_all(&b.borrow()); quit(); }
         (Some('+'), _, _) | (Some('='), _, _) => zoom(b, 1),
         (Some('-'), _, _) => zoom(b, -1),

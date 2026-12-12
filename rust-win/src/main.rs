@@ -1961,7 +1961,7 @@ fn menu_cmd(b: &B, id: &str) {
             }
             "tonew" => {
                 if b.borrow().tabs.len() > 1 {
-                    wins::request(wins::NewWin { tab: Some(n), at: None, urls: vec![] });
+                    wins::request(wins::NewWin { tab: Some(n), at: None, urls: vec![], private: false });
                 }
             }
             "dup" => duplicate_tab(b, n),
@@ -1992,10 +1992,11 @@ fn menu_cmd(b: &B, id: &str) {
         "newtab" => {
             new_tab(b, None, false, false);
         }
-        "newwindow" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![] }),
+        "newwindow" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![], private: false }),
         "privatetab" => {
             new_tab(b, None, true, false);
         }
+        "privatewindow" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![], private: true }),
         "reopen" => reopen_closed(b),
         "find" => open_find(b),
         "zoom:1" => zoom(b, 1),
@@ -2075,8 +2076,9 @@ fn key(b: &B, k: &str) {
             focus_url(b);
         }
         "cs:t" => reopen_closed(b),
-        "c:n" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![] }),
-        "cs:n" | "cs:p" => {
+        "c:n" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![], private: false }),
+        "cs:n" => wins::request(wins::NewWin { tab: None, at: None, urls: vec![], private: true }),
+        "cs:p" => {
             new_tab(b, None, true, false);
         }
         "c:w" => {
@@ -2258,7 +2260,7 @@ fn send(b: &B, ch: &str, a: &[Value]) {
                 if let Some(w) = wins::strip_at(b, x, y) {
                     wins::move_tab(b, id, w);
                 } else if b.borrow().tabs.len() > 1 {
-                    wins::request(wins::NewWin { tab: Some(id), at: Some((x, y)), urls: vec![] });
+                    wins::request(wins::NewWin { tab: Some(id), at: Some((x, y)), urls: vec![], private: false });
                 }
             }
         }
@@ -3053,7 +3055,7 @@ fn main() {
             // the other windows open once the event loop runs
             for w in session["windows"].as_array().map(|a| &a[1.min(a.len())..]).unwrap_or(&[]) {
                 if let Some(t) = w["tabs"].as_array().filter(|t| !t.is_empty()) {
-                    wins::request(wins::NewWin { tab: None, at: None, urls: t.clone() });
+                    wins::request(wins::NewWin { tab: None, at: None, urls: t.clone(), private: false });
                 }
             }
         } else {
