@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-12",
+    "items": [
+      "Sites behind Imperva's bot check (MyGovID gave \"Access denied, Error 15\") no longer block the browser when the ad and tracker blocker is on. The blocker's changes to the page are now invisible to such checks, and MyGovID is left alone by the blocker entirely."
+    ]
+  },
+  {
     "date": "2026-12-07",
     "items": [
       "Fixed crashes (\"RefCell already mutably borrowed\") when a page opened a link in a new tab or window while the browser was busy; crash reports in the log now name the code that failed.",

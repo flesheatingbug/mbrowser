@@ -118,20 +118,11 @@ fn hosts_list(custom: &str) -> Vec<String> {
 /// WebKitGTK's content-filter API is not in the Rust bindings, so third-party tracker hosts are blocked by a script that
 /// runs before the page: it refuses fetch, XHR, beacons and script/img/iframe sources that point at a listed host.
 /// Sites the blocker leaves alone: web mail and sign-in pages that break when their own ad or telemetry calls fail
-/// (Outlook / Hotmail stopped loading), plus the user's own "allow" list (privacy.allowSites).
-const ALLOW_BUILTIN: &[&str] = &["outlook.live.com", "outlook.office.com", "outlook.office365.com", "outlook.cloud.microsoft", "login.live.com", "login.microsoftonline.com", "account.live.com", "account.microsoft.com"];
+/// (Outlook / Hotmail stopped loading; MyGovID's Imperva check answered "Error 15"), plus the user's own "allow" list (privacy.allowSites).
+const ALLOW_BUILTIN: &[&str] = &["outlook.live.com", "outlook.office.com", "outlook.office365.com", "outlook.cloud.microsoft", "login.live.com", "login.microsoftonline.com", "account.live.com", "account.microsoft.com", "mygovid.ie"];
 
 fn blocker_script(hosts: &[String], allow: &[String]) -> String {
-    format!(
-        "(function(){{var A={},hn=location.hostname.replace(/^www\\./,'');for(var j=0;j<A.length;j++){{if(hn===A[j]||hn.endsWith('.'+A[j]))return}}var H={};function bad(u){{try{{var x=new URL(u,location.href);if(x.hostname===location.hostname)return false;var h=x.hostname;for(var i=0;i<H.length;i++){{if(h===H[i]||h.endsWith('.'+H[i]))return true}}}}catch(e){{}}return false}}\
-var f=window.fetch;if(f)window.fetch=function(a){{var u=a&&a.url||a;if(bad(String(u)))return Promise.reject(new TypeError('blocked'));return f.apply(this,arguments)}};\
-var o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){{if(bad(String(u)))u='about:blank';return o.apply(this,arguments)}};\
-if(navigator.sendBeacon){{var sb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){{return bad(String(u))?false:sb(u,d)}}}}\
-var sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(n,v){{if((n==='src'||n==='href')&&/^(SCRIPT|IMG|IFRAME|LINK)$/.test(this.tagName)&&bad(String(v)))return;return sa.apply(this,arguments)}};\
-['src'].forEach(function(p){{[HTMLScriptElement,HTMLImageElement,HTMLIFrameElement].forEach(function(C){{var d=Object.getOwnPropertyDescriptor(C.prototype,p);if(d&&d.set)Object.defineProperty(C.prototype,p,{{get:d.get,set:function(v){{if(bad(String(v)))return;d.set.call(this,v)}},configurable:true}})}})}});}})();",
-        json!(allow),
-        json!(hosts)
-    )
+    include_str!("../../assets/blocker.js").replace("__ALLOW__", &json!(allow).to_string()).replace("__HOSTS__", &json!(hosts).to_string())
 }
 
 pub fn init_blocker(b: &B) {
