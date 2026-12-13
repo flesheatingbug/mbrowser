@@ -81,8 +81,11 @@ class ItemsActivity : BaseActivity() {
             "downloads" -> Downloads.list(this).map {
                 val state = when (it.status) {
                     android.app.DownloadManager.STATUS_SUCCESSFUL -> sizeText(it.total)
-                    android.app.DownloadManager.STATUS_FAILED -> "Failed"
-                    android.app.DownloadManager.STATUS_PAUSED -> "Paused"
+                    android.app.DownloadManager.STATUS_FAILED, android.app.DownloadManager.STATUS_PAUSED -> {
+                        val why = Downloads.reasonText(it.status, it.reason)
+                        (if (it.status == android.app.DownloadManager.STATUS_FAILED) "Failed" else "Paused") + if (why.isNotEmpty()) " ($why)" else ""
+                    }
+                    android.app.DownloadManager.STATUS_PENDING -> "Waiting to start…"
                     else -> if (it.total > 0) "Downloading… ${it.done * 100 / it.total}%" else "Downloading…"
                 }
                 Row(it.name, state + "  ·  " + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it.time)), "", it)

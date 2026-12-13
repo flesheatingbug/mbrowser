@@ -1157,6 +1157,11 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 req.setMimeType(mime)
                 req.addRequestHeader("User-Agent", ua)
                 CookieManager.getInstance().getCookie(dl)?.let { req.addRequestHeader("Cookie", it) }
+                // the page the download came from: sites such as APKMirror (behind Cloudflare) refuse a download link without it,
+                // and the system downloader then sits at "waiting to retry" forever
+                tab.url.takeIf { it.startsWith("http") && it != dl }?.let { req.addRequestHeader("Referer", it) }
+                req.addRequestHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                req.addRequestHeader("Accept-Language", java.util.Locale.getDefault().toLanguageTag() + ",en;q=0.8")
                 req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(dl, cd, mime))
                 val id = (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)

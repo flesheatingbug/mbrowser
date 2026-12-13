@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-13",
+    "items": [
+      "Android: downloads now tell the site which page they came from, which APKMirror needs. The Downloads list also shows why a download is paused or failed (for example \"the site refused it, retrying\") instead of saying \"Downloading…\" forever."
+    ]
+  },
+  {
     "date": "2026-12-12",
     "items": [
       "Android: long-press the tabs button for a new \"Close all tabs\" item (private tabs stay open, closed tabs go to Recently closed).",
