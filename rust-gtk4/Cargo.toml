@@ -28,6 +28,7 @@ http-body-util = "0.1"
 bytes = "1"
 futures-util = "0.3"
 rcgen = "0.13"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

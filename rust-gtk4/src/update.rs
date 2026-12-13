@@ -132,7 +132,7 @@ pub struct Upd {
 pub fn install(b: &B) {
     let Ok(current) = std::env::var("APPIMAGE") else {
         // not started from an AppImage (e.g. cargo run): just show where the download is
-        let _ = std::process::Command::new("xdg-open").arg(RELEASE_PAGE).spawn();
+        let _ = crate::log::cmd("xdg-open").arg(RELEASE_PAGE).spawn();
         hide(b);
         return;
     };
@@ -203,12 +203,15 @@ pub fn install(b: &B) {
                 Ok(path) => {
                     banner(&b, "Update installed. Restarting…", None);
                     save_all(&b.borrow());
-                    match std::process::Command::new(&path).arg("--restore").spawn() {
+                    match crate::log::cmd(&path).arg("--restore").spawn() {
                         Ok(_) => quit(),
                         Err(e) => banner(&b, &format!("Update installed; restart mbrowser to use it ({e})."), None),
                     }
                 }
-                Err(e) => banner(&b, &format!("Update failed: {e}"), Some("Try again")),
+                Err(e) => {
+                    crate::log::log(&format!("update failed: {e}"));
+                    banner(&b, &format!("Update failed: {e}"), Some("Try again"))
+                }
             }
         },
     );
