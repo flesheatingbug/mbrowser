@@ -16,7 +16,14 @@ object AdBlock {
         "https://easylist.to/easylist/easylist.txt" to "easylist.txt",
         "https://easylist.to/easylist/easyprivacy.txt" to "easyprivacy.txt",
         "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt" to "ublock.txt",
+        // uBlock keeps many site fixes (APKMirror's included) in yearly files next to filters.txt
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2024.txt" to "ublock-2024.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2025.txt" to "ublock-2025.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2026.txt" to "ublock-2026.txt",
     )
+    /** Page scripts to neutralise before they run (uBlock's `+js(rmnt, script, needle)`), for sites whose anti-ad-blocker
+     *  locks up the page; used until the lists that carry the rule are downloaded. */
+    private val BUILTIN_DEFUSE = mapOf("apkmirror.com" to listOf("document.createTextNode"))
     private const val MAX_AGE_MS = 3L * 24 * 3600 * 1000
 
     const val T_SCRIPT = 1; const val T_IMAGE = 2; const val T_STYLE = 4; const val T_XHR = 8; const val T_SUBDOC = 16
@@ -62,7 +69,7 @@ object AdBlock {
     private class Engine(val block: Index, val allow: Index, val generic: HashMap<String, MutableList<String>>,
                          val always: List<String>, val byDomain: HashMap<String, MutableList<Pair<String, List<String>>>>,
                          val exceptions: HashMap<String, MutableList<String>>, val hideCount: Int,
-                         val noGeneric: Set<String>, val noHide: Set<String>)
+                         val noGeneric: Set<String>, val noHide: Set<String>, val defuse: Map<String, List<String>>)
 
     // ---------- parsing ----------
     private val OPT_OK = Regex("^[~a-zA-Z0-9_,=|.\\-]+$")
@@ -156,6 +163,7 @@ object AdBlock {
         val exceptions = HashMap<String, MutableList<String>>()
         var hides = 0
         val noGeneric = HashSet<String>(); val noHide = HashSet<String>()   // sites whose lists say: no generic hiding / no hiding at all
+        val defuse = HashMap<String, MutableList<String>>()                  // site -> inline-script texts to empty before they run
         for (f in files) {
             f.bufferedReader().useLines { lines ->
                 for (raw in lines) {
@@ -169,6 +177,15 @@ object AdBlock {
                         continue
                     }
                     if (line.contains("#?#") || line.contains("#\$#") || line.contains("#%#")) continue
+                    val js = line.indexOf("##+js(")
+                    if (js > 0 && line.endsWith(")")) {
+                        val args = line.substring(js + 6, line.length - 1).split(", ")
+                        if (args.size >= 3 && (args[0] == "rmnt" || args[0] == "remove-node-text") && args[1] == "script") {
+                            val needle = args.drop(2).joinToString(", ")
+                            for (d in line.substring(0, js).split(',')) if (d.isNotEmpty() && !d.startsWith("~")) defuse.getOrPut(d.lowercase()) { ArrayList() }.add(needle)
+                        }
+                        continue
+                    }
                     val h = line.indexOf("##")
                     if (h >= 0) {
                         val sel = line.substring(h + 2)
@@ -195,7 +212,7 @@ object AdBlock {
                 }
             }
         }
-        return Engine(block, allow, generic, always, byDomain, exceptions, hides, noGeneric, noHide)
+        return Engine(block, allow, generic, always, byDomain, exceptions, hides, noGeneric, noHide, defuse)
     }
 
     // ---------- matching ----------
@@ -209,6 +226,17 @@ object AdBlock {
             h = h.substring(i + 1)
         }
         return out
+    }
+
+    /** Texts of inline page scripts to neutralise on [host] (see BUILTIN_DEFUSE). */
+    fun scriptDefuse(host: String): List<String> {
+        val e = engine
+        val out = LinkedHashSet<String>()
+        for (s in suffixes(host.lowercase().removePrefix("www."))) {
+            e?.defuse?.get(s)?.let { out.addAll(it) }
+            BUILTIN_DEFUSE[s]?.let { out.addAll(it) }
+        }
+        return out.toList()
     }
 
     /** The registrable part of a host ("m.youtube.com" -> "youtube.com"), to tell one site from another. */
