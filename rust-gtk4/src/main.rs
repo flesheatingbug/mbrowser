@@ -2487,7 +2487,7 @@ fn apply_zoom(b: &B, v: &WebView, url: &str) {
     }
 }
 
-/// Cookie pop-ups (privacy.hideCookieBanners, on by default): the same script as the Electron and Android
+/// Cookie pop-ups (privacy.hideCookieBanners, off by default since Dec 13): the same script as the Electron and Android
 /// versions, run when a page starts and again when it has loaded (it only runs once per page).
 /// A site whose shield is off (privacy.allowSites) is left alone too: hiding a banner can leave a page
 /// blurred or unusable (omniplex.ie), and the shield is the one-click way out.
@@ -2496,7 +2496,7 @@ fn hide_cookie_banners(b: &B, v: &WebView) {
     let (on, root) = {
         let br = b.borrow();
         let site = extra::site_key(&u);
-        (s_bool(&br.settings, "privacy.hideCookieBanners", true) && (site.is_empty() || !extra::site_allowed(&br.settings, &site)), br.root.clone())
+        (s_bool(&br.settings, "privacy.hideCookieBanners", false) && (site.is_empty() || !extra::site_allowed(&br.settings, &site)), br.root.clone())
     };
     if !on || !(u.starts_with("http://") || u.starts_with("https://")) {
         return;

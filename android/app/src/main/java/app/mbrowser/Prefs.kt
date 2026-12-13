@@ -240,7 +240,7 @@ class Prefs(ctx: Context) {
         get() = int("textZoom", 100)
         set(v) = putI("textZoom", v)
     var hideCookies: Boolean
-        get() = bool("hideCookies", true)
+        get() = bool("hideCookies", false)
         set(v) = putB("hideCookies", v)
 
     var blockTrackers: Boolean

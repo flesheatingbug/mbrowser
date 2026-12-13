@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-13",
+    "items": [
+      "Android: Hide cookie pop-ups is now off by default, since hiding a banner can break a site. Turn it back on in Settings if you want it."
+    ]
+  },
+  {
     "date": "2026-12-12",
     "items": [
       "Android: long-press the tabs button for a new \"Close all tabs\" item (private tabs stay open, closed tabs go to Recently closed).",
