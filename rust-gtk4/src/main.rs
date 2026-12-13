@@ -1495,11 +1495,11 @@ fn refresh_win(b: &B, wid: u32) {
     let tip = if !shield {
         "Tracker blocker is off everywhere (click to turn it on)".to_string()
     } else if site_allowed {
-        format!("Tracker blocker is off for {site} (click to turn it back on)")
+        format!("Tracker blocker and cookie pop-up hiding are off for {site} (click to turn them back on)")
     } else if site.is_empty() {
         "Tracker blocker is on".to_string()
     } else {
-        format!("Tracker blocker is on (click to turn it off for {site})")
+        format!("Tracker blocker and cookie pop-up hiding are on (click to turn them off for {site})")
     };
     ui.shield.set_tooltip_text(Some(&tip));
     let (busy, total) = {
@@ -2489,12 +2489,15 @@ fn apply_zoom(b: &B, v: &WebView, url: &str) {
 
 /// Cookie pop-ups (privacy.hideCookieBanners, on by default): the same script as the Electron and Android
 /// versions, run when a page starts and again when it has loaded (it only runs once per page).
+/// A site whose shield is off (privacy.allowSites) is left alone too: hiding a banner can leave a page
+/// blurred or unusable (omniplex.ie), and the shield is the one-click way out.
 fn hide_cookie_banners(b: &B, v: &WebView) {
+    let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
     let (on, root) = {
         let br = b.borrow();
-        (s_bool(&br.settings, "privacy.hideCookieBanners", true), br.root.clone())
+        let site = extra::site_key(&u);
+        (s_bool(&br.settings, "privacy.hideCookieBanners", true) && (site.is_empty() || !extra::site_allowed(&br.settings, &site)), br.root.clone())
     };
-    let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
     if !on || !(u.starts_with("http://") || u.starts_with("https://")) {
         return;
     }
