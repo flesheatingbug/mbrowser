@@ -134,6 +134,17 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
       document.addEventListener('touchend',function(){tell(false);},{passive:true,capture:true});
     })();"""
     // Hides the page's ad elements using the filter lists (asked for in small batches through the bridge).
+    // runs before the page's own scripts: empties inline scripts that the filter lists name for this site (uBlock's rmnt),
+    // such as APKMirror's anti-ad-blocker, which froze the page on Download when a network ad blocker was in use
+    private val DEFUSE_JS = """(function(){try{if(window.__mbDefuse)return;window.__mbDefuse=1;
+      var n=JSON.parse(mbNative.defuse(location.hostname)||'[]');if(!n.length)return;
+      var rx=n.map(function(s){if(s.length>2&&s.charAt(0)=='/'&&s.charAt(s.length-1)=='/'){try{return new RegExp(s.slice(1,-1));}catch(e){return null;}}return s;}).filter(function(r){return r!==null;});
+      function hit(t){for(var i=0;i<rx.length;i++){var r=rx[i];if(typeof r==='string'?t.indexOf(r)>=0:r.test(t))return true;}return false;}
+      function chk(s){if(s&&s.tagName==='SCRIPT'&&!s.src&&hit(s.textContent||''))s.textContent='';}
+      new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){var a=ms[i].addedNodes;for(var j=0;j<a.length;j++){var x=a[j];
+        if(x.nodeType===3)chk(x.parentNode);else if(x.nodeType===1){if(x.tagName==='SCRIPT')chk(x);else if(x.querySelectorAll){var ss=x.querySelectorAll('script');for(var k=0;k<ss.length;k++)chk(ss[k]);}}}}})
+        .observe(document,{childList:true,subtree:true});
+    }catch(e){}})();"""
     private val HIDE_JS = """(function(){if(window.__mbCos)return;window.__mbCos=1;
       var st=document.createElement('style');(document.head||document.documentElement).appendChild(st);
       var sI={},sC={};
@@ -1074,6 +1085,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         }
         w.addJavascriptInterface(object {
             @JavascriptInterface fun blockRefresh(b: Boolean) { refreshBlocked = b }
+            @JavascriptInterface fun defuse(host: String): String = org.json.JSONArray(AdBlock.scriptDefuse(host)).toString()
             @JavascriptInterface fun cast() { runOnUiThread { castAction(tab) } }
             @JavascriptInterface fun loginFocus(url: String, x: Float, top: Float, bottom: Float, w: Float) { runOnUiThread { showLoginPopup(tab, url, x.toInt(), top.toInt(), bottom.toInt(), w.toInt()) } }
             @JavascriptInterface fun loginBlur() { runOnUiThread { loginPopup?.dismiss() } }
@@ -1087,6 +1099,9 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 } catch (_: Exception) { "" }
             }
         }, "mbNative")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try { androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, DEFUSE_JS, setOf("*")) } catch (_: Exception) { }
+        }
         w.setOnTouchListener { _, ev -> if (ev.actionMasked == MotionEvent.ACTION_DOWN) { lastTouchAt = System.currentTimeMillis(); tab.restoreY = -1; refreshBlocked = false; refreshOutside = when (prefs.pullArea) { "top" -> ev.y > w.height / 3f; "bottom" -> ev.y < w.height * 2f / 3f; else -> false }; if (swipe.isRefreshing && w.progress >= 100) swipe.isRefreshing = false }; false }
         w.webChromeClient = object : WebChromeClient() {
             // window.open from a tap (Google / PayPal sign-in popups): a real tab that keeps its opener, so the page can hear back from it
