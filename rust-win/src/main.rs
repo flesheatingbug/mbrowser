@@ -22,6 +22,7 @@ mod sync;
 mod thumbs;
 mod dl;
 mod dlown;
+mod archive;
 mod wins;
 mod update;
 mod vault;
@@ -2559,6 +2560,11 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
         new_tab(b, Some("my://downloads"), false, false);
         return json!(true);
     }
+    if ch == "dlpanel:ctx" {
+        // right-click on a row of the downloads list: the themed menu replaces the list
+        more::send(b, "downloads:ctxmenu", a);
+        return json!(true);
+    }
     if ch == "dlpanel:folder" {
         hide_overlay(b, false);
         open_external(&downloads_dir());
@@ -2662,6 +2668,11 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
             let act = arg_str(a, 1);
             let path = b.borrow().downloads.iter().find(|d| d["id"].as_u64() == Some(id)).and_then(|d| d["path"].as_str().map(|s| s.to_string()));
             match (act.as_str(), path) {
+                ("zip", _) => {
+                    archive::start(b, id);
+                }
+                ("canZip", _) => return json!("zip-ok"),
+                ("cancel", _) if archive::cancel(id) => {}
                 ("pause" | "resume" | "cancel", Some(p)) => {
                     if !dl::action(&p, &act) && act == "cancel" {
                         dl::progress(b, &p, 0, 0, "cancelled");

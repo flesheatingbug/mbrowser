@@ -26,6 +26,7 @@ mod wizard;
 mod addprofile;
 mod thumbs;
 mod dlpanel;
+mod archive;
 mod homenet;
 mod translate;
 mod mitm;
@@ -3810,6 +3811,11 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
                 }
                 "copyUrl" => clip().set_text(&url),
                 "copyPath" => clip().set_text(&path.unwrap_or_default()),
+                "zip" => {
+                    archive::start(b, id);
+                }
+                "canZip" => return json!("zip-ok"),
+                "cancel" if archive::cancel(id) => {}
                 "cancel" => {
                     let d = b.borrow().x.dl_objs.iter().find(|(i, _)| *i == id).map(|(_, d)| d.clone());
                     if let Some(d) = d {

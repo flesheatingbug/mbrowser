@@ -768,14 +768,14 @@
         s.textContent = fmtB(it.received) + (it.total ? ' of ' + fmtB(it.total) : '') + (it.state === 'paused' ? ' · paused ' : ' · ');
         const pz = mk('a', null, it.state === 'paused' ? 'Resume' : 'Pause'); pz.onclick = () => act(it.state === 'paused' ? 'resume' : 'pause');
         const cx = mk('a', null, 'Cancel'); cx.onclick = () => act('cancel');
-        s.append(pz, document.createTextNode(' · '), cx);
+        if (it.archive) s.append(cx); else s.append(pz, document.createTextNode(' · '), cx);
       } else s.textContent = it.error || (it.state === 'cancelled' ? 'Cancelled' : it.state || '');
       m.append(s);
       if ((it.state === 'progressing' || it.state === 'paused') && it.total) { const bar = mk('div', 'dbar'); const i = mk('i'); i.style.width = Math.min(100, it.received / it.total * 100).toFixed(1) + '%'; bar.append(i); m.append(bar); }
       r.append(m);
       if (it.state === 'completed') { const sh = mk('button', 'ib dx', ICO.show); sh.title = 'Show in folder'; sh.onclick = () => { act('show'); api.closeOverlay(); }; r.append(sh); }
       const rm = mk('button', 'ib dx', ICO.close); rm.title = 'Remove from list'; rm.onclick = () => act('remove'); r.append(rm);
-      r.oncontextmenu = (e) => { e.preventDefault(); };
+      r.oncontextmenu = (e) => { e.preventDefault(); api.invoke('dlpanel:ctx', it.id).catch(() => {}); };
       L.append(r);
     }
     const f = mk('div', 'dfoot');

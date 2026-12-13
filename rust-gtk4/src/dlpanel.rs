@@ -110,8 +110,50 @@ fn fill(b: &B, list: &gtk::Box, pop: &gtk::Popover) {
             rm.set_valign(gtk::Align::Center);
             row.append(&rm);
         }
+        row_menu(b, list, pop, &row, id, &state, it["url"].as_str().is_some_and(|u| !u.is_empty()));
         list.append(&row);
     }
+}
+
+/// Right-click on a row: the same actions as the buttons plus "Add to zip archive". The menu hangs off the
+/// list (rows are rebuilt while downloads move, which would take a menu parented to a row with them).
+fn row_menu(b: &B, list: &gtk::Box, pop: &gtk::Popover, row: &gtk::Box, id: u64, state: &str, has_url: bool) {
+    let g = gtk::GestureClick::new();
+    g.set_button(3);
+    let (b, list, pop, r, state) = (b.clone(), list.clone(), pop.clone(), row.clone(), state.to_string());
+    g.connect_pressed(move |g, _, x, y| {
+        g.set_state(gtk::EventSequenceState::Claimed);
+        let at = r.compute_point(&list, &gtk::graphene::Point::new(x as f32, y as f32)).map(|p| (p.x() as f64, p.y() as f64));
+        let mut items: Vec<Item> = vec![];
+        let a = |what: &'static str, close: bool| {
+            let (b, pop) = (b.clone(), pop.clone());
+            move || {
+                act(&b, id, what);
+                if close {
+                    pop.popdown();
+                }
+            }
+        };
+        if state == "completed" {
+            items.push(item("Open file", a("open", true)));
+            items.push(item("Show in folder", a("show", true)));
+            items.push(item("Add to zip archive", a("zip", false)));
+            items.push(item("-", || {}));
+        }
+        if state == "progressing" {
+            items.push(item("Cancel", a("cancel", false)));
+        }
+        if has_url {
+            items.push(item("Copy download link", a("copyUrl", false)));
+        }
+        items.push(item("Copy file path", a("copyPath", false)));
+        if state != "progressing" {
+            items.push(item("-", || {}));
+            items.push(item("Remove from list", a("remove", false)));
+        }
+        popup_menu(&list, at, items);
+    });
+    row.add_controller(g);
 }
 
 pub fn open(b: &B, btn: &gtk::Button) {

@@ -36,6 +36,9 @@
   const fmt = (n) => n > 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? Math.round(n / 1e3) + ' KB' : n + ' B';
 
   const ctx = document.getElementById('ctx');
+  // the Rust builds can pack a finished download into a .zip next to it
+  let canZip = false;
+  Promise.resolve(browser.downloadAction(null, 'canZip')).then((r) => { canZip = r === 'zip-ok'; }).catch(() => {});
 
   function showCtx(e, d) {
     e.preventDefault();
@@ -52,17 +55,18 @@
     if (d.state === 'completed') {
       item('Open', () => browser.downloadAction(d.id, 'open'));
       item('Show in file manager', () => browser.downloadAction(d.id, 'show'));
+      if (canZip) item('Add to zip archive', () => { browser.downloadAction(d.id, 'zip'); setTimeout(tick, 300); });
       sep();
     }
-    item('Copy download address', () => browser.downloadAction(d.id, 'copyUrl'));
+    if (d.url) item('Copy download address', () => browser.downloadAction(d.id, 'copyUrl'));
     if (d.path) item('Copy local path', () => browser.downloadAction(d.id, 'copyPath'));
     if (active) {
       sep();
-      if (d.state === 'progressing') item('Pause', () => { browser.downloadAction(d.id, 'pause'); tick(); });
+      if (d.state === 'progressing' && !d.archive) item('Pause', () => { browser.downloadAction(d.id, 'pause'); tick(); });
       if (d.state === 'paused') item('Resume', () => { browser.downloadAction(d.id, 'resume'); tick(); });
       item('Cancel', () => { browser.downloadAction(d.id, 'cancel'); tick(); }, true);
     }
-    if (d.state !== 'progressing') {
+    if (d.state !== 'progressing' && d.url) {
       sep();
       item('Restart download', () => browser.downloadAction(d.id, 'restart'));
     }
@@ -113,7 +117,7 @@
       };
       if (d.state === 'completed') { btn('Open', 'open'); btn('Show', 'show'); }
       if (active) {
-        btn(d.state === 'paused' ? 'Resume' : 'Pause', d.state === 'paused' ? 'resume' : 'pause');
+        if (!d.archive) btn(d.state === 'paused' ? 'Resume' : 'Pause', d.state === 'paused' ? 'resume' : 'pause');
         btn('Cancel', 'cancel', 'danger');
       }
       btn('Remove', 'remove', 'danger');

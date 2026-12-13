@@ -91,6 +91,10 @@ pub fn send(b: &B, ch: &str, a: &[Value]) -> bool {
             if st == "completed" {
                 items.push(("Open", f("open")));
                 items.push(("Show in folder", f("show")));
+                items.push(("Add to zip archive", f("zip")));
+            }
+            if st == "progressing" {
+                items.push(("Cancel", f("cancel")));
             }
             items.push(("Copy download link", f("copyUrl")));
             items.push(("", "-".into()));

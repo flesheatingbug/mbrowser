@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-13",
+    "items": [
+      "Downloads: right-click a finished download (in the downloads list under the toolbar button or on the Downloads page) and pick \"Add to zip archive\" to pack it into a .zip next to the file. The archive appears in the list, where it can be opened or shown in its folder."
+    ]
+  },
+  {
     "date": "2026-12-12",
     "items": [
       "Middle-click (or Ctrl+click) on a link now opens it in a background tab. Settings > Tabs lets you choose a tab in front instead; hold Shift for the other one.",
