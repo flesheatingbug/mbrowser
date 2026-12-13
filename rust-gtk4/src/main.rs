@@ -29,6 +29,7 @@ mod dlpanel;
 mod homenet;
 mod translate;
 mod mitm;
+mod log;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -2070,6 +2071,16 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
             push(&b);
         });
     }
+    // problems that are hard to see otherwise go to mbrowser.log (More tools > Open log file)
+    view.connect_load_failed(move |_, _, uri, e| {
+        if !e.matches(webkit6::NetworkError::Cancelled) && !e.matches(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange) {
+            log::log(&format!("tab {id}: load failed {uri}: {e}"));
+        }
+        false
+    });
+    view.connect_web_process_terminated(move |v, why| {
+        log::log(&format!("tab {id}: page process ended ({why:?}) {}", v.uri().map(|s| s.to_string()).unwrap_or_default()));
+    });
     {
         let b = b.clone();
         view.connect_load_changed(move |v, ev| {
@@ -2678,18 +2689,54 @@ fn main_menu(b: &B) {
         { let b = c(); item(&format!("Reset zoom ({zoom_pct}%)\tCtrl+0"), move || zoom(&b, 0)) },
         { let b = c(); item("Translate page", move || translate::toggle(&b)) },
         { let b = c(); item("Print…\tCtrl+P", move || print(&b)) },
-        { let b = c(); item("Capture page screenshot\tCtrl+Shift+S", move || screenshot(&b)) },
-        { let b = c(); item("Full screen\tF11", move || toggle_fullscreen(&b)) },
-        { let b = c(); item("View page source\tCtrl+U", move || view_source(&b)) },
         { let b = c(); let m = ui.menu.clone(); item("Identify this page as…", move || ctxmenu::identity_menu(&b, m.upcast_ref())) },
-        { let b = c(); item("Developer tools\tF12", move || dev_tools(&b)) },
         item("-", || {}),
-        { let b = c(); item("Profiles", move || open_page(&b, "my://profiles")) },
-        { let b = c(); item("Lock profile\tCtrl+Shift+L", move || lock::lock_now(&b)) },
+        { let b = c(); item("More tools\t›", move || more_tools_menu(&b)) },
+        item("-", || {}),
         { let b = c(); item("Settings", move || open_page(&b, "my://settings")) },
         { let b = c(); item(&format!("Check for updates\tbuild {}", update::build()), move || update::check(&b, true)) },
         { let b = c(); item("Quit\tCtrl+Q", move || { save_all(&b.borrow()); quit(); }) },
     ];
+    popup_menu(&ui.menu, None, items);
+}
+
+/// Main menu > More tools (the same list as the Windows build's submenu; GTK popovers have no submenus,
+/// so it opens as a second menu at the same place).
+fn more_tools_menu(b: &B) {
+    let (ui, url, title) = {
+        let br = b.borrow();
+        let t = br.tabs.iter().find(|t| t.id == br.active);
+        (br.ui.clone(), t.map(|t| t.url.clone()).unwrap_or_default(), t.map(|t| t.title.clone()).unwrap_or_default())
+    };
+    let c = || b.clone();
+    let mut items = vec![{ let b = c(); item("Start page", move || open_page(&b, "my://start")) }];
+    if is_web(&url) {
+        let b = c();
+        items.push(item("Add page to speed dial", move || {
+            let ok = data::add_speed_dial(&b, &url, &title);
+            toast(&b, if ok { "Added to Speed Dial ✓" } else { "Already in Speed Dial" });
+        }));
+    }
+    items.extend([
+        item("-", || {}),
+        { let b = c(); item("Capture page screenshot\tCtrl+Shift+S", move || screenshot(&b)) },
+        { let b = c(); item("Full screen\tF11", move || toggle_fullscreen(&b)) },
+        { let b = c(); item("View page source\tCtrl+U", move || view_source(&b)) },
+        { let b = c(); item("Developer tools\tF12", move || dev_tools(&b)) },
+        item("Open log file", log::open_in_editor),
+        item("-", || {}),
+        { let b = c(); item("Profiles", move || open_page(&b, "my://profiles")) },
+        { let b = c(); item("Library", move || open_page(&b, "my://library")) },
+        { let b = c(); item("Import bookmarks and passwords", move || open_page(&b, "my://import")) },
+        { let b = c(); item("Server admin", move || {
+            // the server's own admin pages (server-admin.html needs Electron's <webview>)
+            let server = s_str(&b.borrow().settings, "sync.server").trim_end_matches('/').to_string();
+            if server.starts_with("http") { new_tab(&b, Some(&server), false, false); } else { open_page(&b, "my://settings#sync"); }
+        }) },
+        item("-", || {}),
+        { let b = c(); item("Sync now", move || sync::start(&b, None)) },
+        { let b = c(); item("Lock profile\tCtrl+Shift+L", move || lock::lock_now(&b)) },
+    ]);
     popup_menu(&ui.menu, None, items);
 }
 
@@ -3130,7 +3177,7 @@ fn open_download(b: &B, p: &std::path::Path, url: &str) {
         return;
     }
     if !is_program(p) {
-        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+        let _ = crate::log::cmd("xdg-open").arg(p).spawn();
         return;
     }
     let win = b.borrow().ui.win.clone();
@@ -3163,7 +3210,7 @@ fn run_program(p: &std::path::Path) -> std::io::Result<()> {
     if mode & 0o100 == 0 {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2) | 0o100))?;
     }
-    let mut c = std::process::Command::new(p);
+    let mut c = crate::log::cmd(p);
     if let Some(dir) = p.parent() {
         c.current_dir(dir);
     }
@@ -3193,7 +3240,7 @@ fn external_link(b: &B, uri: &str) {
     let uri = uri.to_string();
     d.choose(Some(&win), None::<&gio::Cancellable>, move |r| {
         if r == Ok(1) {
-            let _ = std::process::Command::new("xdg-open").arg(&uri).spawn();
+            let _ = crate::log::cmd("xdg-open").arg(&uri).spawn();
         }
     });
 }
@@ -3209,7 +3256,7 @@ fn open_magnet(b: &B, uri: &str) {
     }
     for prog in ["qbittorrent", "transmission-gtk", "transmission-qt", "fragments", "deluge-gtk", "deluge", "ktorrent", "biglybt", "tixati"] {
         if let Some(path) = glib::find_program_in_path(prog) {
-            if std::process::Command::new(path).arg(uri).spawn().is_ok() {
+            if crate::log::cmd(path).arg(uri).spawn().is_ok() {
                 return;
             }
         }
@@ -3758,7 +3805,7 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
                 "show" => {
                     if let Some(p) = path {
                         let target = PathBuf::from(&p).parent().map(|x| x.to_path_buf()).unwrap_or_default();
-                        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                        let _ = crate::log::cmd("xdg-open").arg(target).spawn();
                     }
                 }
                 "copyUrl" => clip().set_text(&url),
@@ -3832,6 +3879,7 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
                     let (b, url) = (b.clone(), url.clone());
                     move |d: &webkit6::Download, path: PathBuf| {
                         d.set_destination(&path.to_string_lossy());
+                        log::log(&format!("download {id} started {url} -> {}", path.display()));
                         b.borrow_mut().downloads.push(json!({"id": id, "name": path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), "url": url, "total": 0, "received": 0, "state": "progressing", "path": path.to_string_lossy(), "started": now_ms()}));
                         push(&b);
                         // after the button has appeared: fly a dot from the page to it
@@ -3885,6 +3933,7 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
             let b = b.clone();
             dl.connect_finished(move |_| {
                 b.borrow_mut().x.dl_objs.retain(|(i, _)| *i != id);
+                log::log(&format!("download {id} finished"));
                 for x in b.borrow_mut().downloads.iter_mut().filter(|x| x["id"].as_u64() == Some(id) && x["state"] == "progressing") {
                     x["state"] = json!("completed");
                 }
@@ -3893,8 +3942,9 @@ fn hook_downloads(ns: &NetworkSession, b: &B) {
         }
         {
             let b = b.clone();
-            dl.connect_failed(move |_, _| {
+            dl.connect_failed(move |_, e| {
                 b.borrow_mut().x.dl_objs.retain(|(i, _)| *i != id);
+                log::log(&format!("download {id} failed: {e}"));
                 for x in b.borrow_mut().downloads.iter_mut().filter(|x| x["id"].as_u64() == Some(id)) {
                     x["state"] = json!("cancelled");
                 }
@@ -4889,6 +4939,8 @@ fn main() {
     let profile = extra::profile_id();
     let data = extra::profile_dir(&profile);
     let _ = std::fs::create_dir_all(&data);
+    log::init(&data);
+    log::log(&format!("start: build {}, profile {profile}, GTK {}.{}.{}, WebKitGTK {}.{}.{}", update::build(), gtk::major_version(), gtk::minor_version(), gtk::micro_version(), webkit6::functions::major_version(), webkit6::functions::minor_version(), webkit6::functions::micro_version()));
     let cache = PathBuf::from(std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_else(|_| ".".into()))))
         .join("mbrowser-gtk4")
         .join(&profile);

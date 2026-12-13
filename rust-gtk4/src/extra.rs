@@ -258,7 +258,7 @@ pub fn profile_dir(id: &str) -> PathBuf {
 pub fn spawn_self(args: &[String], unlocked: Option<&str>) {
     let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok());
     let Some(exe) = exe else { return };
-    let mut c = std::process::Command::new(exe);
+    let mut c = crate::log::cmd(exe);
     c.args(args);
     if let Some(id) = unlocked {
         c.env("MB_UNLOCKED", id);
@@ -491,7 +491,7 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
         }
         "default:status" => json!({"supported": true, "isDefault": false}),
         "default:set" => {
-            let _ = std::process::Command::new("xdg-settings").args(["set", "default-web-browser", "mbrowser.desktop"]).spawn();
+            let _ = crate::log::cmd("xdg-settings").args(["set", "default-web-browser", "mbrowser.desktop"]).spawn();
             json!(true)
         }
         "icon:apply" => {
