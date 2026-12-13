@@ -7,7 +7,7 @@ history, tabs, passwords, settings and profile picture follow you between device
 Download the latest APK: [mbrowser.apk](https://github.com/flesheatingbug/mbrowser/releases/download/latest-apk/mbrowser.apk)
 and open it (allow *Install unknown apps* for your browser or file manager the first time).
 Every build is signed with the same key, so new builds install over the old one. The app also checks for updates itself
-(menu > Check for updates) and installs them for you. The last few builds are kept as `apk-build-N` releases if you need to go back.
+(menu > Check for updates) and installs them for you.
 
 The APK is built only by GitHub Actions (`.github/workflows/android.yml`) on every change under `android/`. Each build's release notes list the commits it contains.
 
