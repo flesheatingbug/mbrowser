@@ -135,7 +135,7 @@ pub fn open(b: &B, btn: &gtk::Button) {
     {
         let pop = pop.clone();
         fb.connect_clicked(move |_| {
-            let _ = std::process::Command::new("xdg-open").arg(downloads_dir()).spawn();
+            let _ = crate::log::cmd("xdg-open").arg(downloads_dir()).spawn();
             pop.popdown();
         });
     }

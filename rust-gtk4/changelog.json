@@ -1,5 +1,14 @@
 [
   {
+    "date": "2026-12-13",
+    "items": [
+      "Main menu: new More tools menu, like the Windows build: Start page, Add page to speed dial, Capture page screenshot, Full screen, View page source, Developer tools, Open log file, Profiles, Library, Import bookmarks and passwords, Server admin, Sync now and Lock profile.",
+      "The browser now keeps a log file (mbrowser.log in the profile folder; More tools > Open log file): everything it would print in a terminal, page console messages included, plus failed page loads, downloads and crashes, so problems can be looked at without starting it from a terminal.",
+      "The shield next to the address bar now also turns cookie pop-up hiding off for that site. If a page is stuck, blurred or missing parts after its cookie banner was hidden (omniplex.ie), click the shield and the page reloads with its own banner.",
+      "Hide cookie pop-ups (Settings > Privacy) is now off by default, since hiding a banner can break a site. Turn it back on there if you want it."
+    ]
+  },
+  {
     "date": "2026-12-12",
     "items": [
       "Settings > Tabs: choose whether middle-click (or Ctrl+click) on a link opens a background tab (as before) or a tab in front; hold Shift for the other one.",
