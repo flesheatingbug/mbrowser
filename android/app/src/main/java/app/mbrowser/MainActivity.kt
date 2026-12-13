@@ -78,6 +78,10 @@ class MainActivity : BaseActivity() {
         @Volatile var hiddenCss: String = ""                                   // the element-hiding rules applied on this page
         @Volatile var lastMaster: String? = null  // the last HLS master playlist (better to cast than one quality's chunk list)
         @Volatile var lastMedia: String? = null   // the last stream or media file the page asked for, for casting
+        // the site whose page is loading, set from the page request itself on the network thread. tab.url only changes in
+        // onPageStarted (main thread), which can come after the new page's first scripts were already requested, so the
+        // blocker judged those (the ad scripts at the top of APKMirror) by the previous page and its per-site switch
+        @Volatile var netHost: String = ""
         val appOffers = HashSet<String>()  // sites that already got their one "open in app" offer in this tab
         var lastAppLaunch = 0L             // when a link of this tab last opened another app
     }
@@ -1012,8 +1016,10 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                         if (cu.substringBefore('?').endsWith(".m3u8", true) && !cu.contains("chunklist", true)) tab.lastMaster = cu
                     }
                 }
-                if (prefs.blockTrackers && !request.isForMainFrame && !prefs.blockerOff(Thumbs.hostOf(tab.url)) &&
-                    AdBlock.shouldBlock(request.url.toString(), Thumbs.hostOf(tab.url), requestType(request))) {
+                if (request.isForMainFrame) { tab.netHost = (request.url.host ?: "").removePrefix("www.").lowercase(); return null }
+                val pageHost = tab.netHost.ifEmpty { Thumbs.hostOf(tab.url) }
+                if (prefs.blockTrackers && !prefs.blockerOff(pageHost) &&
+                    AdBlock.shouldBlock(request.url.toString(), pageHost, requestType(request))) {
                     tab.blocked.add(request.url.host + request.url.path.orEmpty().take(60)); while (tab.blocked.size > 60) tab.blocked.pollFirst()
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
@@ -1032,7 +1038,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 if (wantDesktop != tab.desktop && (url.startsWith("http://") || url.startsWith("https://"))) {
                     tab.desktop = wantDesktop; applyUa(tab); ui.post { tab.web.reload() }
                 }
-                tab.url = url; tab.home = false; tab.returnUrl = ""; tab.icon = favicon ?: tab.icon
+                tab.url = url; tab.netHost = Thumbs.hostOf(url); tab.home = false; tab.returnUrl = ""; tab.icon = favicon ?: tab.icon
                 if (tab === cur()) { urlBar.setText(url); progress.visibility = View.VISIBLE; syncReloadIcon(); pillFill.setColor(tc(R.attr.mbAccent)); pillFill.set(5); updateChrome() }
             }
 
