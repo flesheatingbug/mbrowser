@@ -1,5 +1,13 @@
 [
   {
+    "date": "2026-12-13",
+    "items": [
+      "Android: the ad blocker's per-site switch now also covers the first things a page loads. Before, the ads at the top of a page could still be blocked by mistake, which set off APKMirror's anti-ad-blocker warning.",
+      "Android: downloads now tell the site which page they came from, which APKMirror needs. The Downloads list also shows why a download is paused or failed (for example \"the site refused it, retrying\") instead of saying \"Downloading…\" forever.",
+      "Android: Hide cookie pop-ups is now off by default, since hiding a banner can break a site. Turn it back on in Settings if you want it."
+    ]
+  },
+  {
     "date": "2026-12-12",
     "items": [
       "Android: long-press the tabs button for a new \"Close all tabs\" item (private tabs stay open, closed tabs go to Recently closed).",
