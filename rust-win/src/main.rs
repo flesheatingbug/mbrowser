@@ -453,6 +453,7 @@ pub fn s_bool(s: &Value, path: &str, dflt: bool) -> bool {
 }
 
 fn save_all(br: &Br) {
+    note_dl_prefs(&br.settings);
     write_json(&br.data.join("settings.json"), &br.settings);
     write_json(&br.data.join("bookmarks.json"), &Value::Array(br.bookmarks.clone()));
     let h = br.history.len().saturating_sub(20000);
@@ -480,6 +481,9 @@ fn save_all(br: &Br) {
 }
 
 pub fn schedule_save(b: &B) {
+    if let Ok(br) = b.try_borrow() {
+        note_dl_prefs(&br.settings);
+    }
     if b.borrow().save_pending {
         return;
     }
@@ -1157,6 +1161,25 @@ fn downloads_dir() -> String {
     std::env::var("XDG_DOWNLOAD_DIR").unwrap_or_else(|_| format!("{}/Downloads", std::env::var("HOME").unwrap_or_else(|_| ".".into())))
 }
 
+/// Download settings as last seen: WebView2 can raise DownloadStarting while the browser state is borrowed,
+/// and then the settings could not be read (downloads went to the system folder, no Save dialog).
+static DL_PREFS: Mutex<Option<(bool, String)>> = Mutex::new(None);
+
+pub fn note_dl_prefs(settings: &Value) {
+    *DL_PREFS.lock().unwrap() = Some((s_bool(settings, "downloads.askWhere", false), save_dir(settings)));
+}
+
+/// (ask where to save, folder): from the live settings, else the last copy seen.
+pub fn dl_prefs() -> (bool, String) {
+    if let Some(p) = with_br(|br| (s_bool(&br.settings, "downloads.askWhere", false), save_dir(&br.settings))) {
+        *DL_PREFS.lock().unwrap() = Some(p.clone());
+        return p;
+    }
+    #[cfg(windows)]
+    dl::log("download settings busy: using the last copy");
+    DL_PREFS.lock().unwrap().clone().unwrap_or_else(|| (false, downloads_dir()))
+}
+
 /// Where downloads go: Settings > Downloads > Download folder, else the system Downloads folder.
 pub fn save_dir(settings: &Value) -> String {
     let set = s_str(settings, "downloads.directory");
@@ -1323,7 +1346,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
             let p = proxy.clone();
             wb = wb.with_download_started_handler(move |url, path| {
             let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string());
-            let dir = with_br(|br| save_dir(&br.settings)).unwrap_or_else(downloads_dir);
+            let dir = dl_prefs().1;
             let _ = std::fs::create_dir_all(&dir);
             // the same downloader as on Windows (dlown.rs), so it can be tested here
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -3100,6 +3123,7 @@ fn main() {
         let mut br = b.borrow_mut();
         br.x.defaults = serde_json::from_str(include_str!("../data/defaults.json")).unwrap_or(json!({}));
         data::load_files(&mut br);
+        note_dl_prefs(&br.settings);
     }
     extra::init_blocker(&b);
     vault::init(&b);
