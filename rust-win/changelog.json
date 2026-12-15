@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-15",
+    "items": [
+      "Make default browser (Settings > General) works with the zip download too: the browser now registers itself with Windows before opening Default apps, so mbrowser shows up there (Windows 11 opens mbrowser's own page). Settings also says when mbrowser already is your default. The work now runs in the background instead of inside the browser window."
+    ]
+  },
+  {
     "date": "2026-12-12",
     "items": [
       "Middle-click (or Ctrl+click) on a link now opens it in a background tab. Settings > Tabs lets you choose a tab in front instead; hold Shift for the other one.",
