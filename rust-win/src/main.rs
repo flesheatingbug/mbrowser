@@ -400,7 +400,17 @@ pub fn read_json(p: &std::path::Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
 }
 
+/// Written to `<name>.tmp` and renamed over the old file, so a crash or a kill mid-write can't leave a
+/// cut-off file (a broken settings.json meant defaults on the next start, and sync brought back
+/// everything but the computer-only settings such as the download folder).
 pub fn write_json(p: &std::path::Path, v: &Value) {
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, p).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::write(p, v.to_string());
 }
 
