@@ -428,7 +428,13 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             b.borrow().win.set_window_icon(icon);
             json!({"window": ok, "launcher": "none"})
         }
-        "folder:pick" => match rfd::FileDialog::new().set_title("Choose a folder").pick_folder() {
+        "folder:pick" => match {
+            let start = a.first().and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let d = rfd::FileDialog::new().set_title("Choose a folder");
+            if !start.is_empty() && std::path::Path::new(&start).is_dir() { d.set_directory(&start) } else { d }
+        }
+        .pick_folder()
+        {
             Some(p) => json!({"path": p.to_string_lossy()}),
             None => json!({"canceled": true}),
         },

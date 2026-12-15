@@ -1135,7 +1135,20 @@ pub fn with_tab<F: FnOnce(&mut Tab)>(b: &B, id: u32, f: F) {
     }
 }
 
+/// The system Downloads folder. Windows: the real known folder (it can be moved to another drive or OneDrive,
+/// so %USERPROFILE%\Downloads is not always it).
 fn downloads_dir() -> String {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
+            let s = p.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
     if cfg!(windows) {
         if let Ok(h) = std::env::var("USERPROFILE") {
             return format!("{h}\\Downloads");
@@ -1144,11 +1157,18 @@ fn downloads_dir() -> String {
     std::env::var("XDG_DOWNLOAD_DIR").unwrap_or_else(|_| format!("{}/Downloads", std::env::var("HOME").unwrap_or_else(|_| ".".into())))
 }
 
+/// Where downloads go: Settings > Downloads > Download folder, else the system Downloads folder.
+pub fn save_dir(settings: &Value) -> String {
+    let set = s_str(settings, "downloads.directory");
+    let set = set.trim();
+    if set.is_empty() { downloads_dir() } else { set.to_string() }
+}
+
 fn unique_path(dir: &str, name: &str) -> PathBuf {
     let name = if name.is_empty() { "download" } else { name };
     let mut path = PathBuf::from(dir).join(name);
     let mut n = 1;
-    while path.exists() {
+    while path.exists() || dlown::part_path(&path).exists() {
         let (stem, ext) = match name.rsplit_once('.') {
             Some((s, e)) => (s.to_string(), format!(".{e}")),
             None => (name.to_string(), String::new()),
@@ -1303,7 +1323,7 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
             let p = proxy.clone();
             wb = wb.with_download_started_handler(move |url, path| {
             let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string());
-            let dir = downloads_dir();
+            let dir = with_br(|br| save_dir(&br.settings)).unwrap_or_else(downloads_dir);
             let _ = std::fs::create_dir_all(&dir);
             // the same downloader as on Windows (dlown.rs), so it can be tested here
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -2553,7 +2573,7 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
     }
     if ch == "dlpanel:list" {
         let br = b.borrow();
-        return json!({"items": br.downloads.iter().rev().take(30).cloned().collect::<Vec<_>>(), "dir": downloads_dir()});
+        return json!({"items": br.downloads.iter().rev().take(30).cloned().collect::<Vec<_>>(), "dir": save_dir(&br.settings)});
     }
     if ch == "dlpanel:all" {
         hide_overlay(b, false);
@@ -2562,7 +2582,8 @@ fn invoke(b: &B, ch: &str, a: &[Value]) -> Value {
     }
     if ch == "dlpanel:folder" {
         hide_overlay(b, false);
-        open_external(&downloads_dir());
+        let dir = save_dir(&b.borrow().settings);
+        open_external(&dir);
         return json!(true);
     }
     if ch == "fx:whoosh" {
