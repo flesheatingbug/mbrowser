@@ -416,14 +416,8 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
             data::apply_setting(b, "privacy.certExceptions", Value::Array(list));
             json!(true)
         }
-        "default:status" => json!({"supported": true, "isDefault": false}),
-        "default:set" => {
-            #[cfg(not(windows))]
-            let _ = std::process::Command::new("xdg-settings").args(["set", "default-web-browser", "mbrowser.desktop"]).spawn();
-            #[cfg(windows)]
-            let _ = std::process::Command::new("cmd").args(["/c", "start", "ms-settings:defaultapps"]).spawn();
-            json!(true)
-        }
+        "default:status" => crate::defbrowser::status(),
+        "default:set" => crate::defbrowser::set(),
         "thumb:refresh" => crate::thumbs::refresh(b, a.get(0).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])),
         "icon:apply" => {
             // a new window and taskbar icon now; the Start menu shortcut keeps the program's own icon

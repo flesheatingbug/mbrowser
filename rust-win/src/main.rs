@@ -29,6 +29,7 @@ mod wallpaper;
 mod wizard;
 mod translate;
 mod freeze;
+mod defbrowser;
 
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
