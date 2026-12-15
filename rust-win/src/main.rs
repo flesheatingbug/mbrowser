@@ -80,6 +80,11 @@ pub mod glib {
         timeout_add_local(Duration::from_secs(s as u64), f)
     }
 
+    /// When the next timer is due.
+    pub fn next_due() -> Option<Instant> {
+        TIMERS.with(|t| t.borrow().iter().map(|x| x.0).min())
+    }
+
     /// Runs the timers that are due; returns when the next one is.
     pub fn run_due() -> Option<Instant> {
         let now = Instant::now();
@@ -116,6 +121,7 @@ thread_local! {
     static NESTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// events that arrived while the state was busy; handled as soon as it is free
     static DEFERRED: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
+    static WAKE_POSTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static DEFERRED_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -334,6 +340,8 @@ pub enum Ev {
     #[allow(dead_code)]
     DlProgress { path: String, received: i64, total: i64, state: String },
     Menu(String),
+    /// our turn to run timers / held-back events (see the event loop)
+    Wake,
     /// another start of this profile handed over its command line
     Remote(Vec<String>),
 }
@@ -2726,10 +2734,12 @@ fn on_event(b: &B, ev: Ev) {
         Ev::Proto { uri, .. } => format!("serving {}", from_engine(uri).split('?').next().unwrap_or("")),
         Ev::DlStart { .. } | Ev::DlDone { .. } | Ev::DlProgress { .. } => "download event".to_string(),
         Ev::Menu(id) => format!("menu {id}"),
+        Ev::Wake => "timers (menu commands, delayed jobs)".to_string(),
         Ev::Remote(_) => "command line from another start".to_string(),
     });
     match ev {
         Ev::Tick => {}
+        Ev::Wake => WAKE_POSTED.with(|w| w.set(None)),
         Ev::Ipc { src, uri, body } => {
             wins::route(b, &src);
             if debug() {
@@ -3137,9 +3147,15 @@ fn main() {
         });
     }
     let b2 = b.clone();
+    let loop_proxy = proxy.clone();
     event_loop.run(move |event, target, control_flow| {
         let b = &b2;
         freeze::beat();
+        // Our own work (timers, held-back events, new windows) runs only on our own posted events. tao also calls
+        // this handler from inside window procedures (paint flushes while Windows delivers a sent message); making
+        // a WebView2 view there never finishes (Tomas's freeze dumps: menu > Settings -> new_tab -> controller
+        // creation waiting forever). A posted event runs from the plain message loop, like Ctrl+T does.
+        let own_turn = matches!(event, Event::UserEvent(_));
         // Windows can call this while a WebView2 callback of ours is half way through (it pumps messages while
         // a view is made): the browser state is in use then, so keep the event for later instead of crashing
         // ("RefCell already mutably borrowed" in Tomas's logs)
@@ -3152,7 +3168,7 @@ fn main() {
             *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(15));
             return;
         }
-        let waiting: Vec<Ev> = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        let waiting: Vec<Ev> = if own_turn { DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut())) } else { vec![] };
         for ev in waiting {
             on_event(b, ev);
         }
@@ -3188,10 +3204,27 @@ fn main() {
             }
             _ => {}
         }
-        freeze::doing("opening a window");
-        wins::open_pending(target, b);
-        freeze::doing("timers (menu commands, delayed jobs)");
-        let next = glib::run_due();
+        if own_turn {
+            freeze::doing("opening a window");
+            wins::open_pending(target, b);
+            freeze::doing("timers (menu commands, delayed jobs)");
+            glib::run_due();
+        }
+        let next = glib::next_due();
+        // something waits for our turn (a due timer, a held-back event, a window to open): post one
+        let now = Instant::now();
+        if next.is_some_and(|t| t <= now) || DEFERRED.with(|d| !d.borrow().is_empty()) || wins::has_pending() {
+            WAKE_POSTED.with(|w| {
+                // re-post if the last one got lost (tao drops events that arrive inside a nested message loop)
+                if w.get().is_none_or(|t| now.duration_since(t) > Duration::from_millis(200)) {
+                    w.set(Some(now));
+                    let _ = loop_proxy.send_event(Ev::Wake);
+                }
+            });
+        }
+        // between passes the thread is in Windows' message loop (tao, WebView2, the shell): a freeze reported with
+        // this label happened outside our handler, so only the minidump's stacks can say where
+        freeze::doing("waiting for Windows between events (outside mbrowser's handler)");
         if QUIT.with(|q| q.get()) {
             update::apply_on_quit();
             *control_flow = ControlFlow::Exit;

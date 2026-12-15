@@ -245,6 +245,10 @@ pub fn open_pending(target: &EventLoopWindowTarget<Ev>, b: &B) {
     }
 }
 
+pub fn has_pending() -> bool {
+    PENDING.with(|p| !p.borrow().is_empty())
+}
+
 pub fn request(r: NewWin) {
     PENDING.with(|p| p.borrow_mut().push(r));
 }
