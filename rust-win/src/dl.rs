@@ -282,9 +282,9 @@ mod imp {
                     PathBuf::from(webview2_com::take_pwstr(s))
                 };
                 let name = suggested.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string());
-                let (ask, set_dir) = crate::with_br(|br| (s_bool(&br.settings, "downloads.askWhere", false), s_str(&br.settings, "downloads.directory"))).unwrap_or((false, String::new()));
-                let dir = if set_dir.is_empty() { downloads_dir() } else { set_dir };
+                let (ask, dir) = crate::dl_prefs();
                 let _ = std::fs::create_dir_all(&dir);
+                log(&format!("download folder {dir} (ask {ask}) for {url}"));
                 let own = url.starts_with("http://") || url.starts_with("https://");
                 if own {
                     // our own downloader (dlown.rs): WebView2's own can stop at 100% for good
