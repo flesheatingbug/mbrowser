@@ -3192,6 +3192,9 @@ fn main() {
         wins::open_pending(target, b);
         freeze::doing("timers (menu commands, delayed jobs)");
         let next = glib::run_due();
+        // between passes the thread is in Windows' message loop (tao, WebView2, the shell): a freeze reported with
+        // this label happened outside our handler, so only the minidump's stacks can say where
+        freeze::doing("waiting for Windows between events (outside mbrowser's handler)");
         if QUIT.with(|q| q.get()) {
             update::apply_on_quit();
             *control_flow = ControlFlow::Exit;
