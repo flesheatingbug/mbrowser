@@ -23,7 +23,15 @@ struct Job {
     got: Arc<AtomicI64>,
     total: Arc<AtomicI64>,
     end: Arc<Mutex<Option<String>>>,
+    /// the first answer: 0 not yet, 1 the file is coming, 2 refused / failed before any byte
+    first: Arc<AtomicU8>,
+    /// someone else (WebView2) can still take the download over, so a failed first request is not retried
+    fallback: bool,
 }
+
+/// Called once the first answer is known (true = the file is coming). Returns true when it took the
+/// download over (WebView2 keeps its own copy), and this one is then dropped without a trace.
+pub type Decide = Box<dyn FnOnce(bool) -> bool>;
 
 thread_local! {
     static PROXY: RefCell<Option<EventLoopProxy<Ev>>> = const { RefCell::new(None) };
@@ -38,12 +46,22 @@ pub fn part_path(path: &std::path::Path) -> PathBuf {
 
 /// Start (or, with `resume`, continue) the download of `spec.url` into `path`.
 pub fn begin(spec: Spec, path: PathBuf, p: &EventLoopProxy<Ev>, resume: bool) {
+    begin_with(spec, path, p, resume, None)
+}
+
+/// `begin`, with a way back: some links answer only once (WeTransfer's signed download links gave
+/// "404 Not Found" to our second request after WebView2's first), so when the first request is refused
+/// `decide(false)` can hand the download back to WebView2, which already has the file coming.
+pub fn begin_with(spec: Spec, path: PathBuf, p: &EventLoopProxy<Ev>, resume: bool, decide: Option<Decide>) {
     let key = path.to_string_lossy().to_string();
-    let job = Job::default();
+    let job = Job { fallback: decide.is_some(), ..Default::default() };
+    let mut decide = decide;
     PROXY.with(|x| *x.borrow_mut() = Some(p.clone()));
     if !resume {
         let _ = std::fs::remove_file(part_path(&path));
-        let _ = p.send_event(Ev::DlStart { url: spec.url.clone(), path: path.clone() });
+        if decide.is_none() {
+            let _ = p.send_event(Ev::DlStart { url: spec.url.clone(), path: path.clone() });
+        }
         dl::log(&format!("download (own) start {} -> {key}", spec.url));
     } else {
         dl::log(&format!("download (own) resume {key}"));
@@ -51,6 +69,7 @@ pub fn begin(spec: Spec, path: PathBuf, p: &EventLoopProxy<Ev>, resume: bool) {
     JOBS.with(|m| m.borrow_mut().insert(key.clone(), (spec.clone(), job.clone())));
     let j2 = job.clone();
     let path2 = path.clone();
+    let (url2, path3) = (spec.url.clone(), path.clone());
     std::thread::spawn(move || {
         let r = run(&spec, &path2, &j2);
         *j2.end.lock().unwrap() = Some(r);
@@ -59,6 +78,23 @@ pub fn begin(spec: Spec, path: PathBuf, p: &EventLoopProxy<Ev>, resume: bool) {
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let (got, total) = (job.got.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed));
         let end = job.end.lock().unwrap().clone();
+        if decide.is_some() {
+            let first = job.first.load(Ordering::Relaxed);
+            if first == 0 && end.is_none() {
+                return glib::ControlFlow::Continue;
+            }
+            let ok = first == 1;
+            let f = decide.take().unwrap();
+            if !ok {
+                dl::log(&format!("download (own) first request failed ({}), handing it back to WebView2 {key}", end.clone().unwrap_or_default()));
+            }
+            if f(ok) {
+                JOBS.with(|m| m.borrow_mut().remove(&key));
+                let _ = std::fs::remove_file(part_path(&path3));
+                return glib::ControlFlow::Break;
+            }
+            let _ = p2.send_event(Ev::DlStart { url: url2.clone(), path: path3.clone() });
+        }
         match end {
             None => {
                 let _ = p2.send_event(Ev::DlProgress { path: key.clone(), received: got, total, state: "progressing".into() });
@@ -128,6 +164,10 @@ fn run(spec: &Spec, path: &std::path::Path, job: &Job) -> String {
         match attempt(spec, path, &part, job) {
             Ok(st) => return st,
             Err(e) => {
+                if job.fallback && job.first.load(Ordering::Relaxed) == 0 {
+                    job.first.store(2, Ordering::Relaxed);
+                    return format!("interrupted:{e}");
+                }
                 fails += 1;
                 dl::log(&format!("download (own) error ({fails}): {e} {}", path.display()));
                 if fails > 5 || job.cmd.load(Ordering::Relaxed) != 0 {
@@ -175,6 +215,12 @@ fn attempt(spec: &Spec, path: &std::path::Path, part: &std::path::Path, job: &Jo
             }
             Err(ureq::Error::Status(c, r)) => {
                 let msg = format!("server said {c} {}", r.status_text());
+                if job.first.load(Ordering::Relaxed) == 0 {
+                    job.first.store(2, Ordering::Relaxed);
+                    if job.fallback {
+                        return Ok(format!("interrupted:{msg}"));
+                    }
+                }
                 return if c >= 500 || c == 429 || c == 408 { Err(msg) } else { Ok(format!("interrupted:{msg}")) };
             }
             Err(e) => return Err(e.to_string()),
@@ -190,6 +236,7 @@ fn attempt(spec: &Spec, path: &std::path::Path, part: &std::path::Path, job: &Jo
         }
         break r;
     };
+    job.first.store(1, Ordering::Relaxed);
     let partial = resp.status() == 206;
     let len: i64 = resp.header("content-length").and_then(|s| s.parse().ok()).unwrap_or(-1);
     let full: i64 = if partial {
@@ -284,5 +331,70 @@ mod tests {
         assert!(!part_path(&path).exists());
         assert_eq!(std::fs::read(&path).unwrap(), std::fs::read("/tmp/dlsrv/big.bin").unwrap());
         println!("paused at {at}, resumed and completed");
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    /// a server that answers `codes` in turn (then 200 with "hello"), one connection each
+    fn serve(codes: Vec<u16>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f.bin", l.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        std::thread::spawn(move || {
+            for (i, s) in l.incoming().enumerate() {
+                let Ok(mut s) = s else { break };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).map(|n| n > 2).unwrap_or(false) {
+                    line.clear();
+                }
+                h2.fetch_add(1, Ordering::Relaxed);
+                let c = codes.get(i).copied().unwrap_or(200);
+                let body = if c == 200 { "hello" } else { "" };
+                let _ = write!(s, "HTTP/1.1 {c} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (url, hits)
+    }
+
+    fn spec(url: &str) -> Spec {
+        Spec { url: url.into(), cookie: String::new(), ua: String::new(), referer: String::new(), proxy: None }
+    }
+
+    #[test]
+    fn refused_first_request_is_handed_back() {
+        let dir = std::env::temp_dir().join(format!("dlown-fb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a one-time link already used by WebView2: 404, no retry, no file left behind
+        let (url, hits) = serve(vec![404]);
+        let job = Job { fallback: true, ..Default::default() };
+        let path = dir.join("a.bin");
+        assert_eq!(run(&spec(&url), &path, &job), "interrupted:server said 404 X");
+        assert_eq!(job.first.load(Ordering::Relaxed), 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(!part_path(&path).exists() && !path.exists());
+        // a server error on the first request: handed back at once too (WebView2 is already downloading)
+        let (url, hits) = serve(vec![503]);
+        let job = Job { fallback: true, ..Default::default() };
+        assert!(run(&spec(&url), &path, &job).starts_with("interrupted:"));
+        assert_eq!((job.first.load(Ordering::Relaxed), hits.load(Ordering::Relaxed)), (2, 1));
+        // without a fallback a server error is still retried
+        let (url, hits) = serve(vec![503]);
+        let job = Job::default();
+        assert_eq!(run(&spec(&url), &path, &job), "completed");
+        assert_eq!((job.first.load(Ordering::Relaxed), hits.load(Ordering::Relaxed)), (1, 2));
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        // the normal case: the file comes, first = 1
+        let (url, _) = serve(vec![]);
+        let job = Job { fallback: true, ..Default::default() };
+        let path = dir.join("b.bin");
+        assert_eq!(run(&spec(&url), &path, &job), "completed");
+        assert_eq!(job.first.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

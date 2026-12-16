@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-16",
+    "items": [
+      "Downloads from WeTransfer (and other sites whose download links work only once) no longer fail with \"server said 404 Not Found\": when the link refuses mbrowser's own download, the browser's built-in download finishes it instead, saved to the same place."
+    ]
+  },
+  {
     "date": "2026-12-15",
     "items": [
       "Fixed the browser freezing when opening Settings (or anything else) from the main menu. The new tab waited forever for Windows to create its page; menu commands now open tabs the same way Ctrl+T does.",

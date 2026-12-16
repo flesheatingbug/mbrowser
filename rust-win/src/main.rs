@@ -1459,6 +1459,12 @@ pub fn with_br<R>(f: impl FnOnce(&Br) -> R) -> Option<R> {
     Some(f(&br))
 }
 
+/// Linux test builds: no WebView2 callbacks, the settings copy from `note_dl_prefs` is enough
+#[cfg(not(windows))]
+pub fn with_br<R>(_f: impl FnOnce(&Br) -> R) -> Option<R> {
+    None
+}
+
 /// The last link middle- or Ctrl+clicked on a web page: (tab, when, Shift held).
 static LINK_CLICK: Mutex<Option<(u32, std::time::Instant, bool)>> = Mutex::new(None);
 
