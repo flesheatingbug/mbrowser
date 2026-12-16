@@ -306,7 +306,7 @@ mod imp {
                     let host = url.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("").split(':').next().unwrap_or("").to_string();
                     let proxy_for = crate::homenet::proxy_for(&host);
                     let deferral = args.GetDeferral()?;
-                    let (args2, p2) = (args.clone(), p.clone());
+                    let (args2, p2, op2, c92) = (args.clone(), p.clone(), op.clone(), core9.clone());
                     glib::timeout_add_local_once(Duration::from_millis(1), move || {
                         let path = if ask {
                             match rfd::FileDialog::new().set_directory(&dir).set_file_name(&name).save_file() {
@@ -319,16 +319,32 @@ mod imp {
                         } else {
                             Some(unique_path(&dir, &name))
                         };
-                        // WebView2 lets go of it; we fetch it ourselves
-                        let _ = args2.SetCancel(true);
-                        let _ = deferral.Complete();
-                        let Some(path) = path else { return };
-                        let spec = crate::dlown::Spec { url: url.clone(), cookie: String::new(), ua, referer, proxy: proxy_for };
-                        let Some(cm) = cm else {
-                            crate::dlown::begin(spec, path, &p2, false);
+                        let Some(path) = path else {
+                            let _ = args2.SetCancel(true);
+                            let _ = deferral.Complete();
                             return;
                         };
-                        let (spec2, path2, p3) = (spec.clone(), path.clone(), p2.clone());
+                        // WebView2 waits (deferral) until our own request has its answer: the file is coming = WebView2
+                        // lets go of it; refused (a link that answers only once, as WeTransfer's) = WebView2 keeps
+                        // the download it already has going, saved to the same place
+                        let (url5, p5, path_wv) = (url.clone(), p2.clone(), path.clone());
+                        let decide: crate::dlown::Decide = Box::new(move |ok| {
+                            if ok {
+                                let _ = args2.SetCancel(true);
+                                let _ = deferral.Complete();
+                                return false;
+                            }
+                            let _ = start(&args2, &op2, &url5, &suggested, path_wv, &p5, c92);
+                            let _ = deferral.Complete();
+                            true
+                        });
+                        let decide = std::rc::Rc::new(std::cell::RefCell::new(Some(decide)));
+                        let spec = crate::dlown::Spec { url: url.clone(), cookie: String::new(), ua, referer, proxy: proxy_for };
+                        let Some(cm) = cm else {
+                            crate::dlown::begin_with(spec, path, &p2, false, decide.borrow_mut().take());
+                            return;
+                        };
+                        let (spec2, path2, p3, d2) = (spec.clone(), path.clone(), p2.clone(), decide.clone());
                         let h = GetCookiesCompletedHandler::create(Box::new(move |_r, list: Option<ICoreWebView2CookieList>| {
                             let mut spec = spec2.clone();
                             if let Some(list) = list {
@@ -345,11 +361,15 @@ mod imp {
                                 }
                                 spec.cookie = parts.join("; ");
                             }
-                            crate::dlown::begin(spec, path2.clone(), &p3, false);
+                            if let Some(d) = d2.borrow_mut().take() {
+                                crate::dlown::begin_with(spec, path2.clone(), &p3, false, Some(d));
+                            }
                             Ok(())
                         }));
                         if cm.GetCookies(&windows::core::HSTRING::from(url.as_str()), &h).is_err() {
-                            crate::dlown::begin(spec, path, &p2, false);
+                            if let Some(d) = decide.borrow_mut().take() {
+                                crate::dlown::begin_with(spec, path, &p2, false, Some(d));
+                            }
                         }
                     });
                     return Ok(());
