@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-19",
+    "items": [
+      "Sites that keep several live connections open, such as Dockhand, no longer time out while home network mode or \"Connect like Firefox\" is on. Secure sites now keep HTTP/2 through the browser's local proxy instead of falling back to six connections per site."
+    ]
+  },
+  {
     "date": "2026-12-13",
     "items": [
       "Main menu: new More tools menu, like the Windows build: Start page, Add page to speed dial, Capture page screenshot, Full screen, View page source, Developer tools, Open log file, Profiles, Library, Import bookmarks and passwords, Server admin, Sync now and Lock profile.",

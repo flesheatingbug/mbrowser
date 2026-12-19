@@ -1,11 +1,5 @@
 [
   {
-    "date": "2026-12-19",
-    "items": [
-      "Linux: sites that keep several live connections open, such as Dockhand, no longer time out while home network mode or \"Connect like Firefox\" is on. Secure sites now keep HTTP/2 through the browser's local proxy instead of falling back to six connections per site."
-    ]
-  },
-  {
     "date": "2026-12-13",
     "items": [
       "Android: APKMirror no longer freezes when you tap Download while an ad blocker on your network is active. The browser now switches off the site's anti-ad-blocker script before it runs, the same way uBlock Origin does.",
