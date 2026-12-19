@@ -193,7 +193,7 @@ class HistoryActivity : BaseActivity() {
         actBtn.text = if (bin) "Restore" else "Delete"
         binBtn.text = if (bin) "Done" else "Bin"
         clearBtn.text = if (bin) "Empty" else "Clear"
-        clearBtn.visibility = if (shownKeys.isEmpty() && !bin) View.GONE else View.VISIBLE
+        clearBtn.visibility = View.VISIBLE  // "Clear cache only" is offered even with no history
         titleView.text = if (bin) "Recycle bin (30 days)" else "History"
         filterChip.text = "$filterLabel ▾"
         allBox.isChecked = keys.isNotEmpty() && selected.containsAll(keys)
@@ -261,6 +261,26 @@ class HistoryActivity : BaseActivity() {
                 .setPositiveButton("Empty") { _, _ -> Store.emptyHistoryBin(); refresh() }.setNegativeButton("Cancel", null).show()
             return
         }
+        val n = shownKeys.size
+        if (n == 0) { clearCacheOnly(); return }
+        val entries = if (n == 1) "1 history entry" else "$n history entries"
+        AlertDialog.Builder(this).setTitle("Clear")
+            .setItems(arrayOf("Remove $entries…", "Clear cache only")) { _, w -> if (w == 0) removeShown() else clearCacheOnly() }
+            .show()
+    }
+
+    /** Empties the WebView cache (shared by every tab); history, cookies, sign-ins and saved passwords stay. */
+    private fun clearCacheOnly() {
+        AlertDialog.Builder(this).setTitle("Clear the cache only?")
+            .setMessage("History, cookies, sign-ins and saved passwords are kept.")
+            .setPositiveButton("Clear cache") { _, _ ->
+                android.webkit.WebView(this).apply { clearCache(true); destroy() }
+                Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun removeShown() {
         val n = shownKeys.size
         if (n == 0) return
         val what = if (query.isEmpty() && filterLabel == "All time") "all $n entries" else "$n " + (if (n == 1) "entry" else "entries") + (if (filterLabel != "All time") " from " + filterLabel.lowercase() else "") + (if (query.isNotEmpty()) " matching \"$query\"" else "")

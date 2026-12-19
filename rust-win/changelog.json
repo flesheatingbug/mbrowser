@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-19",
+    "items": [
+      "History: new \"Clear cache only\" button. It empties the browser cache and keeps your history, cookies, sign-ins and saved passwords. Clear cache in Settings > Privacy also no longer signs you out of sites."
+    ]
+  },
+  {
     "date": "2026-12-16",
     "items": [
       "Downloads from WeTransfer (and other sites whose download links work only once) no longer fail with \"server said 404 Not Found\": when the link refuses mbrowser's own download, the browser's built-in download finishes it instead, saved to the same place."

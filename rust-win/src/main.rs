@@ -901,8 +901,43 @@ pub fn clear_web_data(b: &B, what: &str) {
     if matches!(what, "cookies" | "cache" | "all") {
         let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
         if let Some(v) = views.first() {
+            // "cache" must leave cookies and logins alone, so only the profile's chosen kinds go
+            #[cfg(windows)]
+            if clear_kinds(v, what) {
+                return;
+            }
+            #[cfg(not(windows))]
+            if what == "cache" {
+                return; // wry offers no cache-only clear on WebKitGTK (Linux test build)
+            }
             let _ = v.clear_all_browsing_data();
         }
+    }
+}
+
+/// WebView2 profile ClearBrowsingData: cache = disk cache only, cookies = site data, all = everything.
+#[cfg(windows)]
+fn clear_kinds(v: &WebView, what: &str) -> bool {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+    let kinds = match what {
+        "cache" => COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+        "cookies" => COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE,
+        _ => COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE,
+    };
+    unsafe {
+        let Ok(core) = v.controller().CoreWebView2() else { return false };
+        let Ok(core13) = core.cast::<ICoreWebView2_13>() else { return false };
+        let Ok(profile) = core13.Profile() else { return false };
+        let Ok(p2) = profile.cast::<ICoreWebView2Profile2>() else { return false };
+        let w = what.to_string();
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |r| {
+            dl::log(&format!("clear data {w}: {:?}", r));
+            Ok(())
+        }));
+        p2.ClearBrowsingData(kinds, &handler).is_ok()
     }
 }
 

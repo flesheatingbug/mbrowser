@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-19",
+    "items": [
+      "History: new \"Clear cache only\" button. It empties the browser cache and keeps your history, cookies, sign-ins and saved passwords."
+    ]
+  },
+  {
     "date": "2026-12-13",
     "items": [
       "Main menu: new More tools menu, like the Windows build: Start page, Add page to speed dial, Capture page screenshot, Full screen, View page source, Developer tools, Open log file, Profiles, Library, Import bookmarks and passwords, Server admin, Sync now and Lock profile.",
