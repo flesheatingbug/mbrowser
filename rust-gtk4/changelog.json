@@ -2,6 +2,7 @@
   {
     "date": "2026-12-19",
     "items": [
+      "Sites that keep several live connections open, such as Dockhand, no longer time out while home network mode or \"Connect like Firefox\" is on. Secure sites now keep HTTP/2 through the browser's local proxy instead of falling back to six connections per site.",
       "History: new \"Clear cache only\" button. It empties the browser cache and keeps your history, cookies, sign-ins and saved passwords."
     ]
   },

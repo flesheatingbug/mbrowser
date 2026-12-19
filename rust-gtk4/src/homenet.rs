@@ -261,9 +261,17 @@ fn ensure_proxy(b: &B) -> Result<(u16, Arc<Mutex<Option<Cfg>>>), String> {
     Ok((br.x.home.port, br.x.home.shared.clone().unwrap()))
 }
 
+/// https (and wss) go to the proxy as SOCKS5, plain http as an HTTP proxy (same port, `handle` tells them apart).
+/// libsoup never offers HTTP/2 through an HTTP proxy, so with only the HTTP proxy every https site fell back to
+/// HTTP/1.1 and its limit of 6 connections per host; sites that keep several live streams open (Dockhand's
+/// dashboard: stats, events, activity) then had requests queue until they timed out. Through SOCKS libsoup 3.6+
+/// still negotiates h2. Plain http stays on the HTTP proxy so tunnel errors still show as a readable 502 page.
 fn use_proxy(b: &B, port: u16) {
-    let uri = format!("http://127.0.0.1:{port}");
-    let ps = webkit6::NetworkProxySettings::new(Some(&uri), &["localhost", "127.0.0.1", "::1"]);
+    let uri = format!("socks5://127.0.0.1:{port}");
+    let mut ps = webkit6::NetworkProxySettings::new(Some(&uri), &["localhost", "127.0.0.1", "::1"]);
+    let http = format!("http://127.0.0.1:{port}");
+    ps.add_proxy_for_scheme("http", &http);
+    ps.add_proxy_for_scheme("ws", &http);
     for s in sessions(b) {
         s.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&ps));
     }
@@ -522,6 +530,11 @@ fn split_host_port(s: &str, dflt: u16) -> (String, u16) {
 
 fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
     let _ = c.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut first = [0u8; 1];
+    if matches!(c.peek(&mut first), Ok(1)) && first[0] == 5 {
+        socks5(c, cfg);
+        return;
+    }
     let Ok((head, rest)) = read_head(&mut c) else { return };
     let _ = c.set_read_timeout(None);
     let mut lines = head.split("\r\n");
@@ -578,6 +591,88 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
             pipe(c, up, first, left);
         }
         Err(e) => bad_gateway(&mut c, &e),
+    }
+}
+
+/// A SOCKS5 CONNECT (RFC 1928, no authentication): the same choices as CONNECT above, as a raw byte pipe.
+fn socks5(mut c: TcpStream, cfg: Option<Cfg>) {
+    let mut hdr = [0u8; 2];
+    if c.read_exact(&mut hdr).is_err() {
+        return;
+    }
+    let mut methods = vec![0u8; hdr[1] as usize];
+    if c.read_exact(&mut methods).is_err() {
+        return;
+    }
+    if !methods.contains(&0) {
+        let _ = c.write_all(&[5, 0xff]);
+        return;
+    }
+    if c.write_all(&[5, 0]).is_err() {
+        return;
+    }
+    let mut req = [0u8; 4];
+    if c.read_exact(&mut req).is_err() || req[0] != 5 {
+        return;
+    }
+    let host = match req[3] {
+        1 => {
+            let mut a = [0u8; 4];
+            if c.read_exact(&mut a).is_err() {
+                return;
+            }
+            Ipv4Addr::from(a).to_string()
+        }
+        3 => {
+            let mut n = [0u8; 1];
+            if c.read_exact(&mut n).is_err() {
+                return;
+            }
+            let mut name = vec![0u8; n[0] as usize];
+            if c.read_exact(&mut name).is_err() {
+                return;
+            }
+            String::from_utf8_lossy(&name).to_string()
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            if c.read_exact(&mut a).is_err() {
+                return;
+            }
+            std::net::Ipv6Addr::from(a).to_string()
+        }
+        _ => {
+            let _ = c.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
+            return;
+        }
+    };
+    let mut p = [0u8; 2];
+    if c.read_exact(&mut p).is_err() {
+        return;
+    }
+    let port = u16::from_be_bytes(p);
+    const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    if req[1] != 1 {
+        let _ = c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return;
+    }
+    let _ = c.set_read_timeout(None);
+    if port == 443 && crate::mitm::wants(&host) {
+        if c.write_all(&OK).is_ok() {
+            crate::mitm::serve(c, host.to_lowercase());
+        }
+        return;
+    }
+    match open(&cfg, &host, port) {
+        Ok((up, left)) => {
+            if c.write_all(&OK).is_ok() {
+                pipe(c, up, vec![], left);
+            }
+        }
+        Err(e) => {
+            eprintln!("mbrowser: proxy could not open {host}:{port}: {e}");
+            let _ = c.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
     }
 }
 
