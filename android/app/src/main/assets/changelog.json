@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-19",
+    "items": [
+      "Android: History > Clear now offers \"Clear cache only\", which empties the browser cache and keeps your history, cookies, sign-ins and saved passwords."
+    ]
+  },
+  {
     "date": "2026-12-13",
     "items": [
       "Android: APKMirror no longer freezes when you tap Download while an ad blocker on your network is active. The browser now switches off the site's anti-ad-blocker script before it runs, the same way uBlock Origin does.",
