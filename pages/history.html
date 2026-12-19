@@ -53,6 +53,8 @@
       <option value="shown">Everything matching the search and filter</option>
       <option value="all">Everything</option>
     </select>
+    <button id="clrcache" title="Empties the browser cache only. History, cookies, sign-ins and saved passwords stay.">Clear cache only</button>
+    <span class="muted" id="cachemsg"></span>
   </div>
   <div id="list"></div>
   <div id="binview" style="display:none"></div>
@@ -208,6 +210,14 @@
     if (!confirm('Delete browsing history for ' + label + '? They go to the recycle bin for 30 days. This only affects this computer; entries already on the sync server are not removed.')) return;
     await browser.historyDelete(spec);
     selected.clear(); load();
+  };
+  $('clrcache').onclick = async () => {
+    if (!confirm('Clear the browser cache? History, cookies, sign-ins and saved passwords are kept.')) return;
+    $('clrcache').disabled = true;
+    try { await browser.clearData('cache'); $('cachemsg').textContent = 'Cache cleared.'; }
+    catch (e) { $('cachemsg').textContent = 'Could not clear the cache.'; }
+    $('clrcache').disabled = false;
+    setTimeout(() => { $('cachemsg').textContent = ''; }, 4000);
   };
   // ---- recycle bin (removed history is kept for 30 days) ----
   let inBin = false;
