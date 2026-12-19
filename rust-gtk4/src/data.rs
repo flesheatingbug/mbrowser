@@ -15,7 +15,9 @@ pub fn excluded(top: &str) -> &'static [&'static str] {
         "panel" => &["open", "last"],
         "privacy" => &["certExceptions"],
         "downloads" => &["directory"],
-        "general" => &["beta", "homeNetwork"],
+        // the Firefox-connection list is for this Linux computer only: a synced copy from another device must
+        // never bring back sites removed here
+        "general" => &["beta", "homeNetwork", "firefoxNetSites", "firefoxNetRemoved", "videoDecode"],
         _ => &[],
     }
 }
@@ -163,6 +165,9 @@ pub fn touch(b: &B) {
 // ---------------------------------------------------------------- settings
 
 pub fn apply_setting(b: &B, path: &str, value: Value) {
+    if path == "general.firefoxNetSites" {
+        crate::mitm::list_edited(b, value.as_str().unwrap_or(""));
+    }
     let top = path.split('.').next().unwrap_or("").to_string();
     {
         let mut br = b.borrow_mut();
