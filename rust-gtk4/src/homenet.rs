@@ -261,17 +261,20 @@ fn ensure_proxy(b: &B) -> Result<(u16, Arc<Mutex<Option<Cfg>>>), String> {
     Ok((br.x.home.port, br.x.home.shared.clone().unwrap()))
 }
 
-/// https (and wss) go to the proxy as SOCKS5, plain http as an HTTP proxy (same port, `handle` tells them apart).
-/// libsoup never offers HTTP/2 through an HTTP proxy, so with only the HTTP proxy every https site fell back to
-/// HTTP/1.1 and its limit of 6 connections per host; sites that keep several live streams open (Dockhand's
-/// dashboard: stats, events, activity) then had requests queue until they timed out. Through SOCKS libsoup 3.6+
-/// still negotiates h2. Plain http stays on the HTTP proxy so tunnel errors still show as a readable 502 page.
-fn use_proxy(b: &B, port: u16) {
+/// Everything reaches the proxy as SOCKS5, so WebKit talks to sites exactly as it would without a proxy:
+/// libsoup never offers HTTP/2 through an HTTP proxy (with only that, https sites with several live streams, like
+/// Dockhand's dashboard, queued on HTTP/1.1's 6 connections per host until they timed out; libsoup 3.6+ keeps h2
+/// through SOCKS), and plain http keeps its own keep-alive connections instead of one rewritten request per
+/// connection. Only while home network mode is on does plain http (and ws) use the proxy as an HTTP proxy, so a
+/// failed tunnel shows as a readable 502 page instead of a bare connection error.
+fn use_proxy(b: &B, port: u16, home: bool) {
     let uri = format!("socks5://127.0.0.1:{port}");
     let mut ps = webkit6::NetworkProxySettings::new(Some(&uri), &["localhost", "127.0.0.1", "::1"]);
-    let http = format!("http://127.0.0.1:{port}");
-    ps.add_proxy_for_scheme("http", &http);
-    ps.add_proxy_for_scheme("ws", &http);
+    if home {
+        let http = format!("http://127.0.0.1:{port}");
+        ps.add_proxy_for_scheme("http", &http);
+        ps.add_proxy_for_scheme("ws", &http);
+    }
     for s in sessions(b) {
         s.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&ps));
     }
@@ -283,7 +286,7 @@ pub fn init_local(b: &B) {
         return;
     }
     match ensure_proxy(b) {
-        Ok((port, _)) => use_proxy(b, port),
+        Ok((port, _)) => use_proxy(b, port, false),
         Err(e) => eprintln!("mbrowser: could not start the local proxy: {e}"),
     }
 }
@@ -297,7 +300,7 @@ fn start(b: &B, cfg: Cfg) {
         }
     };
     *sh.lock().unwrap() = Some(cfg);
-    use_proxy(b, port);
+    use_proxy(b, port, true);
     b.borrow_mut().x.home.active = true;
     push(b);
 }
@@ -307,7 +310,10 @@ fn stop(b: &B) {
         if let Some(sh) = b.borrow().x.home.shared.clone() {
             *sh.lock().unwrap() = None;
         }
-        if !crate::mitm::any() {
+        if crate::mitm::any() {
+            let port = b.borrow().x.home.port;
+            use_proxy(b, port, false);
+        } else {
             for s in sessions(b) {
                 s.set_proxy_settings(webkit6::NetworkProxyMode::Default, None);
             }
@@ -529,6 +535,8 @@ fn split_host_port(s: &str, dflt: u16) -> (String, u16) {
 }
 
 fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
+    // without this, small writes on a kept-alive connection wait ~40 ms for the delayed ACK
+    let _ = c.set_nodelay(true);
     let _ = c.set_read_timeout(Some(Duration::from_secs(30)));
     let mut first = [0u8; 1];
     if matches!(c.peek(&mut first), Ok(1)) && first[0] == 5 {
@@ -536,6 +544,9 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
         return;
     }
     let Ok((head, rest)) = read_head(&mut c) else { return };
+    if std::env::var_os("MB_PROXY_DEBUG").is_some() {
+        eprintln!("mbrowser: proxy request: {}", head.replace("\r\n", " | "));
+    }
     let _ = c.set_read_timeout(None);
     let mut lines = head.split("\r\n");
     let first = lines.next().unwrap_or("");
@@ -559,7 +570,8 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
         }
         return;
     }
-    let Some(after) = target.strip_prefix("http://") else {
+    // WebSockets arrive as `GET ws://host/path` (libsoup keeps the ws scheme in absolute-form)
+    let Some(after) = target.strip_prefix("http://").or_else(|| target.strip_prefix("ws://")) else {
         bad_gateway(&mut c, "only http:// requests can go through this proxy");
         return;
     };
