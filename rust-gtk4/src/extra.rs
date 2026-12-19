@@ -503,8 +503,9 @@ pub fn invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
         }
         "thumb:refresh" => crate::thumbs::refresh(b, a.get(0).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])),
         "app:relaunch" => {
-            spawn_self(&[format!("--profile={}", profile_id())], None);
+            // write everything first: the new copy reads the files as it starts
             save_all(&b.borrow());
+            spawn_self(&[format!("--profile={}", profile_id())], None);
             quit();
             json!(true)
         }

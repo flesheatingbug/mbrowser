@@ -4,6 +4,7 @@
     "items": [
       "Sites on your home network (Dockhand, Jellyfin and other http:// addresses) work as they do without a proxy while \"Connect like Firefox\" lists any site: live updates over WebSockets connect again (they were refused), and plain http pages no longer go through a rewriting proxy one request at a time.",
       "Sites that keep several live connections open, such as Dockhand, no longer time out while home network mode or \"Connect like Firefox\" is on. Secure sites now keep HTTP/2 through the browser's local proxy instead of falling back to six connections per site.",
+      "Settings: the \"Connect like Firefox on these sites\" list now saves while you type, so a site you remove stays removed even if you reload or leave the page straight away. Restarting is offered in a small bar instead of a pop-up (the pop-up could freeze the browser when the page was reloaded), the restart saves everything first, and a site you remove is not added back by the automatic switch or by sync from another device.",
       "History: new \"Clear cache only\" button. It empties the browser cache and keeps your history, cookies, sign-ins and saved passwords."
     ]
   },
