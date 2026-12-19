@@ -91,6 +91,27 @@ pub fn init(b: &B) {
     }
 }
 
+/// The list was edited (settings page): sites taken off it go into `general.firefoxNetRemoved`, so the automatic
+/// switch does not put them back; a site typed in again leaves that list.
+pub fn list_edited(b: &B, new: &str) {
+    let (old, removed) = {
+        let br = b.borrow();
+        (s_str(&br.settings, "general.firefoxNetSites"), s_str(&br.settings, "general.firefoxNetRemoved"))
+    };
+    let (old, now) = (parse_sites(&old), parse_sites(new));
+    let mut gone: Vec<String> = parse_sites(&removed).into_iter().filter(|h| !h.starts_with("www.") && !now.contains(h)).collect();
+    for h in old {
+        if !h.starts_with("www.") && !now.contains(&h) && !gone.contains(&h) {
+            gone.push(h);
+        }
+    }
+    let text = gone.join("\n");
+    if text != removed {
+        let mut br = b.borrow_mut();
+        set_path(&mut br.settings, "general.firefoxNetRemoved", json!(text));
+    }
+}
+
 /// Automatic switch (`general.firefoxNetAuto`, on unless set to false): a page whose video playlist or segment
 /// request was refused (401/403, see AUTO_JS in main.rs) gets its site added to the list while the browser runs,
 /// and the tab reloads once. The site is also written into the setting, so it stays on the list (and can be
@@ -102,6 +123,10 @@ pub fn auto_add(b: &B, host: &str) -> bool {
     let bare = host.trim_end_matches('.').to_lowercase();
     let bare = bare.trim_start_matches("www.").to_string();
     if bare.is_empty() || !bare.contains('.') || wants(&bare) {
+        return false;
+    }
+    // a site the user took off the list stays off
+    if parse_sites(&s_str(&b.borrow().settings, "general.firefoxNetRemoved")).contains(&bare) {
         return false;
     }
     let (ns, pns) = {
