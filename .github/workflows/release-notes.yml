@@ -32,9 +32,16 @@ jobs:
         run: |
           python3 .github/scripts/release_notes.py android > notes.md
           gh release edit latest-apk --notes-file notes.md --latest=false
+      - name: Remove old releases
+        run: |
+          # Keep one release per platform: gtk4-latest, win-rust-latest, latest-apk (+ the old Electron latest-desktop).
+          for t in $(gh release list --limit 100 --json tagName -q '.[].tagName' | grep -E '^(apk-build-[0-9]+|pre-apk|pre-desktop|desktop-backup-[0-9]+)$'); do
+            echo "deleting $t"
+            gh release delete "$t" --yes --cleanup-tag || true
+          done
       - name: Old Electron release
         run: |
-          for t in latest-desktop desktop-backup-1 desktop-backup-2; do
+          for t in latest-desktop; do
             gh release view "$t" > /dev/null 2>&1 || continue
             OLD=$(gh release view "$t" --json body -q .body)
             # keep the original Electron notes below the notice (strip a notice added by an earlier run)

@@ -61,7 +61,6 @@
 | 🤖 **Android** (APK) | [mbrowser.apk](https://github.com/flesheatingbug/mbrowser/releases/download/latest-apk/mbrowser.apk) |
 | 🐳 **Sync server** (Docker) | [Setup guide](#sync-server--docker-setup-dockhand--dockge--portainer--compose) |
 
-> **Pre-release builds:** the `next` branch publishes newer builds to the `pre-desktop` and `pre-apk` releases.
 > **Android:** enable *Install from unknown sources* in your device settings, then open the APK to install.
 
 ---

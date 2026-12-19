@@ -4,7 +4,7 @@
 The changelog lists the last builds of one workflow, each with the commits since the previous
 successful build of that workflow, limited to the paths that go into that platform's build.
 
-  python3 .github/scripts/release_notes.py linux   [--build N --sha SHA] [--builds 15]
+  python3 .github/scripts/release_notes.py linux   [--build N --sha SHA] [--builds 5]
   python3 .github/scripts/release_notes.py windows ...
   python3 .github/scripts/release_notes.py android ... [--archived]   (one build only, for apk-build-N)
   python3 .github/scripts/release_notes.py electron                    (old Electron release, no longer updated)
@@ -127,7 +127,7 @@ def main():
     ap.add_argument("platform", choices=[*PLATFORMS, "electron"])
     ap.add_argument("--build", type=int)
     ap.add_argument("--sha")
-    ap.add_argument("--builds", type=int, default=15)
+    ap.add_argument("--builds", type=int, default=5)
     ap.add_argument("--archived", action="store_true", help="one build only (numbered Android releases)")
     a = ap.parse_args()
 
