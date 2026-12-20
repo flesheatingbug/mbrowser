@@ -32,6 +32,7 @@ class ItemsActivity : BaseActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_items)
         Store.init(this)
+        Store.awaitHistory()   // only waits if opened in the first moment after the app started
         mode = intent.getStringExtra("mode") ?: "bookmarks"
         list = findViewById(R.id.list)
         list.layoutManager = LinearLayoutManager(this)

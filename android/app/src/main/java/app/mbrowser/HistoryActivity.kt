@@ -73,6 +73,7 @@ class HistoryActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Store.init(this)
+        Store.awaitHistory()   // only waits if opened in the first moment after the app started
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(col(R.attr.mbBg)); fitsSystemWindows = true }
 
         normalBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(col(R.attr.mbBar)); setPadding(dpi(6), dpi(4), dpi(6), dpi(4)) }
