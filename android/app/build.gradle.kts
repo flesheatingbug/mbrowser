@@ -37,11 +37,15 @@ android {
     }
     buildTypes {
         getByName("debug") { signingConfigs.findByName("mb")?.let { signingConfig = it } }
+        // CI ships the release build: a debug build is marked debuggable, so Android runs it with fewer optimisations.
+        // Same key as the old debug builds, so it installs over them and keeps the app's data.
         release {
             isMinifyEnabled = false
             signingConfigs.findByName("mb")?.let { signingConfig = it }
         }
     }
+    // assembleRelease also runs lint's release checks; those never ran on the debug builds and must not stop a build
+    lint { checkReleaseBuilds = false; abortOnError = false }
     buildFeatures { buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

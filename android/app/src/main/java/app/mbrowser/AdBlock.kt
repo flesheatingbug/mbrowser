@@ -60,6 +60,7 @@ object AdBlock {
     }
 
     private class Index {
+        val hosts = HashSet<String>()   // plain "||host^" rules with no options: most of the lists, kept as bare host names to save memory
         val byHost = HashMap<String, MutableList<Rule>>()
         val byToken = HashMap<String, MutableList<Rule>>()
         val loose = ArrayList<Rule>()
@@ -75,6 +76,8 @@ object AdBlock {
     private val OPT_OK = Regex("^[~a-zA-Z0-9_,=|.\\-]+$")
     private val BAD_PSEUDO = listOf(":-abp", ":has-text", ":xpath", ":matches", ":upward", ":remove", ":style", ":nth-ancestor", ":min-text", ":watch", ":contains(")
     private val TOKEN = Regex("[a-z0-9]+")
+    private val HOST_PART = Regex("^[a-z0-9.-]+")
+    private val SEL_KEY = Regex("^[#.][A-Za-z0-9_-]+")
     private val HIDE_EXC = Regex("^@@\\|\\|([A-Za-z0-9.-]+)\\^?\\$([a-z,~=|.0-9-]+)$")
 
     private fun typeBit(n: String): Int = when (n) {
@@ -120,23 +123,26 @@ object AdBlock {
         if (l.isEmpty()) return null
         var pure = false
         if (hostAnchor) {
-            val m = Regex("^[a-z0-9.-]+").find(l)
+            val m = HOST_PART.find(l)
             if (m != null) {
                 val rest = l.substring(m.value.length)
                 pure = (rest.isEmpty() || rest == "^") && !endAnchor
             }
         }
-        return exception to Rule(l, hostAnchor, startAnchor, endAnchor, third, types, notTypes, domIn, domOut, pure)
+        // most rules have no $domain=: share one empty list instead of two empty ArrayLists per rule (about 100k rules)
+        return exception to Rule(l, hostAnchor, startAnchor, endAnchor, third, types, notTypes,
+            if (domIn.isEmpty()) emptyList() else domIn, if (domOut.isEmpty()) emptyList() else domOut, pure)
     }
 
     private fun addRule(ix: Index, r: Rule) {
         ix.count++
         if (r.hostAnchor) {
-            val m = Regex("^[a-z0-9.-]+").find(r.pattern)
+            val m = HOST_PART.find(r.pattern)
             if (m != null) {
                 val after = r.pattern.getOrNull(m.value.length)
                 if (after == null || after == '/' || after == '^' || after == '?' || after == ':') {
-                    ix.byHost.getOrPut(m.value) { ArrayList() }.add(r); return
+                    if (r.pure && r.third == 0 && r.types == 0 && r.notTypes == 0 && r.domIn.isEmpty() && r.domOut.isEmpty()) { ix.hosts.add(m.value); return }
+                    ix.byHost.getOrPut(m.value) { ArrayList(1) }.add(r); return
                 }
             }
         }
@@ -149,7 +155,7 @@ object AdBlock {
             val endOk = if (e >= r.pattern.length) r.endAnchor else r.pattern[e] != '*'
             if (startOk && endOk && (best == null || m.value.length > best.length)) best = m.value
         }
-        if (best != null) ix.byToken.getOrPut(best) { ArrayList() }.add(r) else ix.loose.add(r)
+        if (best != null) ix.byToken.getOrPut(best) { ArrayList(1) }.add(r) else ix.loose.add(r)
     }
 
     private fun build(ctx: Context): Engine? {
@@ -195,7 +201,7 @@ object AdBlock {
                         val neg = doms.filter { it.startsWith("~") }.map { it.substring(1) }
                         hides++
                         if (pos.isEmpty()) {
-                            val m = Regex("^[#.][A-Za-z0-9_-]+").find(sel)
+                            val m = SEL_KEY.find(sel)
                             if (m != null && neg.isEmpty()) generic.getOrPut(m.value) { ArrayList() }.add(sel)
                             else if (always.size < 2000 && neg.isEmpty()) always.add(sel)
                         } else for (d in pos) byDomain.getOrPut(d) { ArrayList() }.add(sel to neg)
@@ -267,6 +273,7 @@ object AdBlock {
 
     private fun matches(ix: Index, url: String, host: String, type: Int, third: Boolean, pageHost: String): Boolean {
         for (s in suffixes(host)) {
+            if (s in ix.hosts) return true
             val l = ix.byHost[s] ?: continue
             for (r in l) if (applies(r, type, third, pageHost) && (r.pure || r.regex().containsMatchIn(url))) return true
         }
@@ -330,9 +337,93 @@ object AdBlock {
         }.start()
     }
 
-    private fun reload(ctx: Context) {
+    // ---------- saved rule set ----------
+    // Parsing ~4.5 MB of lists on every start took a few seconds of CPU on a phone, so the parsed rules are saved
+    // (adblock/rules.bin) and read back while the lists are unchanged. The key is the format version plus each list's size and date.
+    private const val CACHE_VERSION = 1
+
+    private fun cacheKey(ctx: Context): String {
+        val dir = File(ctx.filesDir, "adblock")
+        return "v$CACHE_VERSION;" + LISTS.joinToString(";") { val f = File(dir, it.second); if (f.exists()) "${it.second}:${f.length()}:${f.lastModified()}" else "${it.second}:-" }
+    }
+
+    private fun java.io.DataOutputStream.str(v: String) { val b = v.toByteArray(Charsets.UTF_8); writeInt(b.size); write(b) }
+    private fun java.io.DataInputStream.str(): String { val n = readInt(); val b = ByteArray(n); readFully(b); return String(b, Charsets.UTF_8) }
+    private fun java.io.DataOutputStream.strs(v: Collection<String>) { writeInt(v.size); for (x in v) str(x) }
+    private fun java.io.DataInputStream.strs(): MutableList<String> { val n = readInt(); val out = ArrayList<String>(n); repeat(n) { out.add(str()) }; return out }
+
+    private fun writeRule(o: java.io.DataOutputStream, r: Rule) {
+        o.str(r.pattern)
+        o.writeByte((if (r.hostAnchor) 1 else 0) or (if (r.startAnchor) 2 else 0) or (if (r.endAnchor) 4 else 0) or (if (r.pure) 8 else 0))
+        o.writeByte(r.third); o.writeInt(r.types); o.writeInt(r.notTypes); o.strs(r.domIn); o.strs(r.domOut)
+    }
+    private fun readRule(i: java.io.DataInputStream): Rule {
+        val p = i.str(); val f = i.readByte().toInt(); val third = i.readByte().toInt(); val types = i.readInt(); val notTypes = i.readInt()
+        val di = i.strs(); val dout = i.strs()
+        return Rule(p, f and 1 != 0, f and 2 != 0, f and 4 != 0, third, types, notTypes,
+            if (di.isEmpty()) emptyList() else di, if (dout.isEmpty()) emptyList() else dout, f and 8 != 0)
+    }
+    private fun writeIndex(o: java.io.DataOutputStream, ix: Index) {
+        o.writeInt(ix.count); o.strs(ix.hosts)
+        for (m in listOf(ix.byHost, ix.byToken)) {
+            o.writeInt(m.size)
+            for ((k, l) in m) { o.str(k); o.writeInt(l.size); for (r in l) writeRule(o, r) }
+        }
+        o.writeInt(ix.loose.size); for (r in ix.loose) writeRule(o, r)
+    }
+    private fun readIndex(i: java.io.DataInputStream): Index {
+        val ix = Index()
+        ix.count = i.readInt()
+        repeat(i.readInt()) { ix.hosts.add(i.str()) }
+        for (m in listOf(ix.byHost, ix.byToken)) repeat(i.readInt()) {
+            val k = i.str(); val n = i.readInt(); val l = ArrayList<Rule>(n); repeat(n) { l.add(readRule(i)) }; m[k] = l
+        }
+        repeat(i.readInt()) { ix.loose.add(readRule(i)) }
+        return ix
+    }
+    private fun strMap(o: java.io.DataOutputStream, m: Map<String, List<String>>) { o.writeInt(m.size); for ((k, v) in m) { o.str(k); o.strs(v) } }
+    private fun strMap(i: java.io.DataInputStream): HashMap<String, MutableList<String>> { val n = i.readInt(); val m = HashMap<String, MutableList<String>>(n * 2); repeat(n) { m[i.str()] = i.strs() }; return m }
+
+    private fun saveCache(ctx: Context, e: Engine, key: String) {
+        val dir = File(ctx.filesDir, "adblock"); val tmp = File(dir, "rules.bin.tmp")
         try {
-            val e = build(ctx)
+            java.io.DataOutputStream(java.io.BufferedOutputStream(tmp.outputStream(), 1 shl 16)).use { o ->
+                o.str(key)
+                writeIndex(o, e.block); writeIndex(o, e.allow)
+                strMap(o, e.generic); o.strs(e.always)
+                o.writeInt(e.byDomain.size)
+                for ((k, l) in e.byDomain) { o.str(k); o.writeInt(l.size); for ((sel, neg) in l) { o.str(sel); o.strs(neg) } }
+                strMap(o, e.exceptions); o.writeInt(e.hideCount); o.strs(e.noGeneric); o.strs(e.noHide); strMap(o, e.defuse)
+            }
+            tmp.renameTo(File(dir, "rules.bin"))
+        } catch (_: Throwable) { tmp.delete() }
+    }
+
+    private fun loadCache(ctx: Context, key: String): Engine? {
+        val f = File(File(ctx.filesDir, "adblock"), "rules.bin")
+        if (!f.exists()) return null
+        return try {
+            java.io.DataInputStream(java.io.BufferedInputStream(f.inputStream(), 1 shl 16)).use { i ->
+                if (i.str() != key) return null
+                val block = readIndex(i); val allow = readIndex(i)
+                val generic = strMap(i); val always = i.strs()
+                val byDomain = HashMap<String, MutableList<Pair<String, List<String>>>>()
+                repeat(i.readInt()) {
+                    val k = i.str(); val n = i.readInt(); val l = ArrayList<Pair<String, List<String>>>(n)
+                    repeat(n) { val sel = i.str(); val neg = i.strs(); l.add(sel to (if (neg.isEmpty()) emptyList() else neg)) }
+                    byDomain[k] = l
+                }
+                val exceptions = strMap(i); val hides = i.readInt()
+                val noGeneric = i.strs().toHashSet(); val noHide = i.strs().toHashSet(); val defuse = strMap(i)
+                Engine(block, allow, generic, always, byDomain, exceptions, hides, noGeneric, noHide, defuse)
+            }
+        } catch (_: Throwable) { null }
+    }
+
+    private fun reload(ctx: Context, fresh: Boolean = false) {
+        try {
+            val key = cacheKey(ctx)
+            val e = (if (fresh) null else loadCache(ctx, key)) ?: build(ctx)?.also { saveCache(ctx, it, key) }
             engine = e
             if (e != null) status = "${e.block.count + e.allow.count} blocking rules and ${e.hideCount} hiding rules" + updatedText(ctx)
         } catch (t: Throwable) { engine = null; status = "Could not read the filter lists: ${t.message}" }
@@ -369,7 +460,7 @@ object AdBlock {
                 } catch (_: Exception) { }
             }
             if (ok == 0) return "Could not download the filter lists. Check your connection."
-            reload(ctx)
+            reload(ctx, fresh = true)
             return "Filter lists updated ($ok of ${LISTS.size}). $status"
         } finally { busy = false }
     }

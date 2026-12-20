@@ -36,21 +36,21 @@ jobs:
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:KEYSTORE_PASSPHRASE \
             -in android/app/mbrowser.keystore.enc -out android/app/mbrowser-ci.keystore
           echo "KEYSTORE_PASSPHRASE=$KEYSTORE_PASSPHRASE" >> "$GITHUB_ENV"
-      - name: Build debug APK
+      - name: Build release APK
         working-directory: android
         env:
           MB_PRE: ${{ github.ref_name == 'next' && '1' || '0' }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: mbrowser-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: mbrowser-apk
+          path: android/app/build/outputs/apk/release/*.apk
       - name: Publish APK as a release (downloadable from the GitHub app)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk mbrowser.apk
+          cp android/app/build/outputs/apk/release/app-release.apk mbrowser.apk
           BEFORE="${{ github.event.before }}"
           if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE" 2>/dev/null; then RANGE="$BEFORE..HEAD"; else RANGE="-n 10"; fi
           NL=$'\n'

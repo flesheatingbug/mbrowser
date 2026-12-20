@@ -84,6 +84,7 @@ class MainActivity : BaseActivity() {
         @Volatile var netHost: String = ""
         val appOffers = HashSet<String>()  // sites that already got their one "open in app" offer in this tab
         var lastAppLaunch = 0L             // when a link of this tab last opened another app
+        var paused = false                 // WebView.onPause() was called because the tab is in the background
     }
 
     // Tells the app when a touch starts on a video, player, slider or scrolled inner list, so pulling down there does not refresh the page.
@@ -1236,15 +1237,19 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
     }
 
     /** Runs a moment after a page loads: keeps a tab preview and refreshes the speed dial thumbnail for known sites. */
-    private fun afterLoad(tab: Tab, url: String) {
+    private fun afterLoad(tab: Tab, url: String, tries: Int = 0) {
         if (tab !== cur() || tab.home || tab.url != url || switcher.visibility == View.VISIBLE) return
+        // not while a finger is on the page: the software paint would make the scroll stutter
+        if (System.currentTimeMillis() - lastTouchAt < 800 && tries < 3) { ui.postDelayed({ afterLoad(tab, url, tries + 1) }, 1000); return }
         val shot = capture(tab, 360) ?: return
         tab.thumb = shot
         if (tab.priv) return
         val host = Thumbs.hostOf(url)
-        val known = host in Settings.dialHosts() || Store.bookmarkList().any { Thumbs.hostOf(it.url) == host }
         val root = Uri.parse(url).path.let { it.isNullOrEmpty() || it == "/" }
-        if (known && (root || Thumbs.ageMs(this, host) == Long.MAX_VALUE) && Thumbs.ageMs(this, host) > 6 * 3600_000L) {
+        val age = Thumbs.ageMs(this, host)
+        if (!(root || age == Long.MAX_VALUE) || age <= 6 * 3600_000L) return
+        val known = host in Settings.dialHosts() || Store.bookmarkList().any { Thumbs.hostOf(it.url) == host }
+        if (known) {
             Thumbs.saveThumb(this, host, shot)
         }
     }
@@ -1306,16 +1311,19 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         next()
     }
 
+    // Drawing a page into a bitmap makes the engine paint it in software on the main thread. The page is drawn straight
+    // into the small preview (scaled canvas) instead of a full-screen bitmap that is then shrunk: about a tenth of the pixels.
     private fun capture(tab: Tab, outW: Int): Bitmap? {
         val w = tab.web.width
         val h = tab.web.height
         if (w <= 0 || h <= 0) return null
         val ch = minOf(h, (w * 0.62f).toInt())
+        val scale = outW.toFloat() / w
         return try {
-            val full = Bitmap.createBitmap(w, ch, Bitmap.Config.ARGB_8888)
-            tab.web.draw(Canvas(full))
-            val out = Bitmap.createScaledBitmap(full, outW, (outW * 0.62f).toInt(), true)
-            if (out !== full) full.recycle()
+            val out = Bitmap.createBitmap(outW, (ch * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            val c = Canvas(out)
+            c.scale(scale, scale)
+            tab.web.draw(c)
             out
         } catch (_: Throwable) { null }
     }
@@ -1387,6 +1395,12 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             if (playing && c is WebView && tabs.any { it.web === c }) c.visibility = View.INVISIBLE else container.removeViewAt(i)
         }
         val t = cur() ?: return
+        // hidden tabs are paused (animations, video, timers slow down) so they stop using the CPU in the background;
+        // while something is playing nothing is paused, since we can't tell which tab the sound comes from
+        for (o in tabs) {
+            val hide = o !== t && !playing
+            if (hide != o.paused) { o.paused = hide; if (hide) o.web.onPause() else o.web.onResume() }
+        }
         if (t.home && t.priv) {
             // a private tab shows the speed dial like any other; a slim note at the bottom says what private means here
             setBars(true)

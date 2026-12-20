@@ -1,5 +1,14 @@
 [
   {
+    "date": "2026-12-20",
+    "items": [
+      "Android: faster overall. The app is now built as a release build instead of a debug build, so Android optimises it fully. It installs over the old one as usual.",
+      "Android: quicker start. History loads in the background instead of before the first screen, and the ad blocker keeps its prepared rules instead of re-reading all its lists at every start (about 5 times quicker, and half the memory).",
+      "Android: smoother after a page loads. The tab preview is drawn at preview size, and not while you are touching the page.",
+      "Android: tabs you are not looking at are paused, so they stop using the processor in the background (unless something is playing)."
+    ]
+  },
+  {
     "date": "2026-12-19",
     "items": [
       "Android: History > Clear now offers \"Clear cache only\", which empties the browser cache and keeps your history, cookies, sign-ins and saved passwords."

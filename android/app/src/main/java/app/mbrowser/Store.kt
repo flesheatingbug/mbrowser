@@ -46,36 +46,60 @@ object Store {
     }
     private fun noteRestored(v: Visit) { tombs[v.url + "|" + v.time]?.let { if (it.del) { it.del = false; it.sent = false; it.at = System.currentTimeMillis() } } }
     /** Removals and restores not yet sent, as explicit state changes. */
-    @Synchronized fun historyChanges(): List<Tomb> = tombs.values.filter { !it.sent }.take(5000).map { Tomb(it.url, it.time, it.at, it.del, false) }
-    @Synchronized fun markChangesSent(sent: List<Tomb>) {
+    fun historyChanges(): List<Tomb> { awaitHistory(); return synchronized(this) { tombs.values.filter { !it.sent }.take(5000).map { Tomb(it.url, it.time, it.at, it.del, false) } } }
+    fun markChangesSent(sent: List<Tomb>) {
+        awaitHistory()
+        synchronized(this) {
         for (s in sent) tombs[s.url + "|" + s.time]?.let { if (it.del == s.del) it.sent = true }
         saveTombs()
+    }
     }
     private var loaded = false
     private const val MAX_HISTORY = 20000
 
-    @Synchronized
+    // History (a few MB at 20k visits) is read on a background thread, so it never holds up the first screen.
+    // Everything that changes or sends history waits for it (awaitHistory); lists read before it is in are just shorter.
+    private val historyReady = java.util.concurrent.CountDownLatch(1)
+    private var historyStarted = false
+
+    /** Blocks until history, its bin and the removal notes are loaded (normally done within a moment of start). */
+    fun awaitHistory() { try { historyReady.await() } catch (_: InterruptedException) { } }
+
     fun init(ctx: Context) {
-        if (loaded) return
-        dir = ctx.applicationContext.filesDir
-        try {
-            val b = File(dir, "bookmarks.json")
-            if (b.exists()) {
-                val a = JSONArray(b.readText())
-                for (i in 0 until a.length()) {
-                    val o = a.getJSONObject(i)
-                    bookmarks[o.getString("url")] = Bookmark(
-                        o.getString("url"), o.optString("title"), cleanPath(o.optString("folder")),
-                        o.optLong("added"), o.optLong("updated"), o.optBoolean("deleted"), o.optBoolean("dirty"), o.optBoolean("bin"),
-                    )
+        synchronized(this) {
+            if (loaded) return
+            dir = ctx.applicationContext.filesDir
+            try {
+                val b = File(dir, "bookmarks.json")
+                if (b.exists()) {
+                    val a = JSONArray(b.readText())
+                    for (i in 0 until a.length()) {
+                        val o = a.getJSONObject(i)
+                        bookmarks[o.getString("url")] = Bookmark(
+                            o.getString("url"), o.optString("title"), cleanPath(o.optString("folder")),
+                            o.optLong("added"), o.optLong("updated"), o.optBoolean("deleted"), o.optBoolean("dirty"), o.optBoolean("bin"),
+                        )
+                    }
                 }
+            } catch (_: Exception) {
+                // a corrupt file just starts empty
             }
+            loaded = true
+            if (historyStarted) return
+            historyStarted = true
+        }
+        Thread({ loadHistory() }, "history-load").start()
+    }
+
+    private fun loadHistory() {
+        val tl = LinkedHashMap<String, Tomb>(); val bin = ArrayList<BinVisit>(); val hist = ArrayList<Visit>()
+        try {
             val ht = File(dir, "history-del.json")
             if (ht.exists()) {
                 val a = JSONArray(ht.readText()); val cut = System.currentTimeMillis() - 90L * 86_400_000L
                 for (i in 0 until a.length()) {
                     val o = a.getJSONObject(i)
-                    if (!o.optBoolean("sent") || o.optLong("at") > cut) tombs[o.getString("url") + "|" + o.optLong("time")] = Tomb(o.getString("url"), o.optLong("time"), o.optLong("at"), o.optBoolean("del", true), o.optBoolean("sent"))
+                    if (!o.optBoolean("sent") || o.optLong("at") > cut) tl[o.getString("url") + "|" + o.optLong("time")] = Tomb(o.getString("url"), o.optLong("time"), o.optLong("at"), o.optBoolean("del", true), o.optBoolean("sent"))
                 }
             }
             val hb = File(dir, "history-bin.json")
@@ -83,21 +107,26 @@ object Store {
                 val a = JSONArray(hb.readText()); val cut = System.currentTimeMillis() - 30L * 86_400_000L
                 for (i in 0 until a.length()) {
                     val o = a.getJSONObject(i)
-                    if (o.optLong("binTime") > cut) historyBin.add(BinVisit(Visit(o.getString("url"), o.optString("title"), o.optLong("time"), false), o.optLong("binTime")))
+                    if (o.optLong("binTime") > cut) bin.add(BinVisit(Visit(o.getString("url"), o.optString("title"), o.optLong("time"), false), o.optLong("binTime")))
                 }
             }
             val h = File(dir, "history.json")
             if (h.exists()) {
                 val a = JSONArray(h.readText())
+                hist.ensureCapacity(a.length())
                 for (i in 0 until a.length()) {
                     val o = a.getJSONObject(i)
-                    history.add(Visit(o.getString("url"), o.optString("title"), o.optLong("time"), o.optBoolean("dirty")))
+                    hist.add(Visit(o.getString("url"), o.optString("title"), o.optLong("time"), o.optBoolean("dirty")))
                 }
             }
         } catch (_: Exception) {
             // a corrupt file just starts empty
         }
-        loaded = true
+        synchronized(this) {
+            // nothing can have changed these meanwhile: every change waits for historyReady
+            tombs.putAll(tl); historyBin.addAll(0, bin); history.addAll(0, hist)
+        }
+        historyReady.countDown()
     }
 
     @Synchronized
@@ -156,11 +185,14 @@ object Store {
         saveBookmarks()
     }
 
-    @Synchronized fun addVisit(url: String, title: String) {
+    fun addVisit(url: String, title: String) {
+        awaitHistory()
+        synchronized(this) {
         if (!url.startsWith("http")) return
         history.add(Visit(url, title, System.currentTimeMillis(), true))
         if (history.size > MAX_HISTORY) history.subList(0, history.size - MAX_HISTORY).clear()
         saveHistory()
+    }
     }
 
     // ---- history manager helpers (removing history only affects this phone; the server keeps no deletions) ----
@@ -177,7 +209,9 @@ object Store {
     @Synchronized fun historyBinList(): List<BinVisit> = historyBin.sortedByDescending { it.binTime }
 
     /** Moves visits (keys are "url|time") to the recycle bin, kept 30 days. Returns how many were removed. */
-    @Synchronized fun removeVisits(keys: Set<String>): Int {
+    fun removeVisits(keys: Set<String>): Int {
+        awaitHistory()
+        return synchronized(this) {
         val gone = history.filter { vkey(it) in keys }
         if (gone.isEmpty()) return 0
         history.removeAll(gone.toSet())
@@ -187,8 +221,11 @@ object Store {
         saveHistory(); saveHistoryBin(); saveTombs()
         return gone.size
     }
+    }
 
-    @Synchronized fun restoreVisits(keys: Set<String>): Int {
+    fun restoreVisits(keys: Set<String>): Int {
+        awaitHistory()
+        return synchronized(this) {
         val back = historyBin.filter { vkey(it.visit) in keys }
         if (back.isEmpty()) return 0
         historyBin.removeAll(back.toSet())
@@ -198,25 +235,38 @@ object Store {
         saveHistory(); saveHistoryBin(); saveTombs()
         return back.size
     }
+    }
 
-    @Synchronized fun emptyHistoryBin() { historyBin.clear(); saveHistoryBin() }
+    fun emptyHistoryBin() {
+        awaitHistory()
+        synchronized(this) { historyBin.clear(); saveHistoryBin() }
+    }
 
     @Synchronized fun historyList(): List<Visit> = history.sortedByDescending { it.time }
 
-    @Synchronized fun clearHistory() { for (v in history) noteRemoved(v); history.clear(); saveHistory(); saveTombs() }
+    fun clearHistory() {
+        awaitHistory()
+        synchronized(this) { for (v in history) noteRemoved(v); history.clear(); saveHistory(); saveTombs() }
+    }
     fun visitKey(v: Visit) = v.url + "|" + v.time
 
     /** Everything is sent again (the sync backend changed, so the new place starts empty). */
-    @Synchronized fun markAllDirty() {
+    fun markAllDirty() {
+        awaitHistory()
+        synchronized(this) {
         for (b in bookmarks.values) b.dirty = true
         for (v in history) v.dirty = true
         saveBookmarks(); saveHistory()
     }
+    }
 
     /** Forgets all local bookmarks and history (used when the phone is pointed at a different server profile). */
-    @Synchronized fun resetAll() {
+    fun resetAll() {
+        awaitHistory()
+        synchronized(this) {
         bookmarks.clear(); history.clear(); historyBin.clear()
         saveBookmarks(); saveHistory(); saveHistoryBin()
+    }
     }
 
     // ---- speed dial = bookmark folders (top-level folder name is the dial) ----
@@ -338,15 +388,20 @@ object Store {
         saveBookmarks()
     }
 
-    @Synchronized fun dirtyHistory(): List<Visit> = history.filter { it.dirty }.take(MAX_HISTORY).map { it.copy() }
+    fun dirtyHistory(): List<Visit> { awaitHistory(); return synchronized(this) { history.filter { it.dirty }.take(MAX_HISTORY).map { it.copy() } } }
 
-    @Synchronized fun markHistorySent(sent: List<Visit>) {
+    fun markHistorySent(sent: List<Visit>) {
+        awaitHistory()
+        synchronized(this) {
         val keys = sent.map { it.url + "|" + it.time }.toSet()
         for (v in history) if (v.dirty && (v.url + "|" + v.time) in keys) v.dirty = false
         saveHistory()
     }
+    }
 
-    @Synchronized fun mergeHistory(items: JSONArray) {
+    fun mergeHistory(items: JSONArray) {
+        awaitHistory()
+        synchronized(this) {
         val have = history.map { it.url + "|" + it.time }.toHashSet()
         var removedAny = false
         for (i in 0 until items.length()) {
@@ -369,5 +424,6 @@ object Store {
         if (history.size > MAX_HISTORY) history.subList(0, history.size - MAX_HISTORY).clear()
         saveHistory()
         if (removedAny) saveTombs()
+    }
     }
 }
