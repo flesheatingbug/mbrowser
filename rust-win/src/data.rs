@@ -64,11 +64,19 @@ pub fn all_folder_paths(br: &Br) -> Vec<String> {
 }
 
 pub fn save_files(br: &Br) {
-    write_json(&br.data.join("bookmarks.json"), &Value::Array(br.bookmarks.clone()));
-    write_json(&br.data.join("bookmark-folders.json"), &json!(br.x.folders));
-    write_json(&br.data.join("notes.json"), &Value::Array(br.x.notes.clone()));
-    write_json(&br.data.join("history-bin.json"), &Value::Array(br.x.hbin.clone()));
-    write_json(&br.data.join("history-del.json"), &Value::Array(br.x.hdel.clone()));
+    // through the writer thread (and waited for), so a save still queued there cannot land after this one
+    crate::write_files(files(br), true);
+}
+
+/// The bookmark, notes and history-removal files, as text.
+pub fn files(br: &Br) -> Vec<(std::path::PathBuf, String)> {
+    vec![
+        (br.data.join("bookmarks.json"), serde_json::to_string(&br.bookmarks).unwrap_or_default()),
+        (br.data.join("bookmark-folders.json"), json!(br.x.folders).to_string()),
+        (br.data.join("notes.json"), serde_json::to_string(&br.x.notes).unwrap_or_default()),
+        (br.data.join("history-bin.json"), serde_json::to_string(&br.x.hbin).unwrap_or_default()),
+        (br.data.join("history-del.json"), serde_json::to_string(&br.x.hdel).unwrap_or_default()),
+    ]
 }
 
 // ---------------------------------------------------------------- history removals (same rules as main.js)

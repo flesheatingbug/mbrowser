@@ -225,7 +225,7 @@ pub fn install_with(b: &B, restart_now: bool) {
             for v in chrome_views(&b) {
                 emit(&v, "app:update-downloading", json!([pct]));
             }
-            let pages: Vec<WebView> = b.borrow().tabs.iter().filter(|t| t.url.starts_with("my://settings")).map(|t| t.view.clone()).collect();
+            let pages: Vec<WebView> = b.borrow().tabs.iter().filter(|t| t.url.starts_with("my://settings")).filter_map(|t| t.view.clone()).collect();
             for v in pages {
                 emit(&v, "app:dl-progress", json!([pct]));
             }
@@ -255,7 +255,7 @@ pub fn install_with(b: &B, restart_now: bool) {
                     for v in chrome_views(&b2) {
                         emit(&v, "app:update-ready", json!([info(n)]));
                     }
-                    let pages: Vec<WebView> = b2.borrow().tabs.iter().filter(|t| t.url.starts_with("my://settings")).map(|t| t.view.clone()).collect();
+                    let pages: Vec<WebView> = b2.borrow().tabs.iter().filter(|t| t.url.starts_with("my://settings")).filter_map(|t| t.view.clone()).collect();
                     for v in pages {
                         emit(&v, "app:update-ready", json!([info(n)]));
                     }

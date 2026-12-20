@@ -1,5 +1,15 @@
 [
   {
+    "date": "2026-12-20",
+    "items": [
+      "Faster start with many tabs: tabs restored from your last session load their page only when you first open them, instead of all at once.",
+      "Opening a tab no longer sets up the page engine from scratch each time, so new tabs open faster.",
+      "Saving history after each page now happens in the background, so the window no longer stutters for a moment after a page loads.",
+      "Tabs you aren't looking at use less memory, and after 5 minutes in the background they are paused (tabs playing sound keep running). They wake up when you open them.",
+      "The tab bar only redraws the tabs that changed."
+    ]
+  },
+  {
     "date": "2026-12-19",
     "items": [
       "History: new \"Clear cache only\" button. It empties the browser cache and keeps your history, cookies, sign-ins and saved passwords. Clear cache in Settings > Privacy also no longer signs you out of sites."

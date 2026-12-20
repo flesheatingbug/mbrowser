@@ -1388,7 +1388,7 @@ pub fn sync_finish(b: &B, sent: Option<String>, r: Result<VOut, String>) {
     }
     if o.write.is_some() {
         push(b);
-        let views: Vec<WebView> = b.borrow().tabs.iter().filter(|t| t.url.starts_with("my://passwords")).map(|t| t.view.clone()).collect();
+        let views: Vec<WebView> = b.borrow().tabs.iter().filter(|t| t.url.starts_with("my://passwords")).filter_map(|t| t.view.clone()).collect();
         for v in views {
             emit(&v, "vault:changed", json!([]));
         }
