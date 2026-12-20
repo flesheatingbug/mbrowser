@@ -368,13 +368,88 @@ fn s_bool(s: &Value, path: &str, dflt: bool) -> bool {
     c.as_bool().unwrap_or(dflt)
 }
 
+// ---------------------------------------------------------------- saving
+//
+// The profile files are written by one writer thread, in the order they were handed over, and only when their
+// text changed since the last write. Writing everything on the interface thread after every page (2.5 MB of
+// history at 20,000 entries) froze the window for 30-40 ms each time.
+
+enum WriteJob {
+    Files(Vec<(PathBuf, String)>),
+    /// answered once every job before it is written
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// Hash of the text last written to each file.
+static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u64>>> = std::sync::Mutex::new(None);
+
+fn text_hash(t: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
+fn writer() -> std::sync::mpsc::Sender<WriteJob> {
+    static TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<WriteJob>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<WriteJob>();
+        std::thread::spawn(move || {
+            for job in rx {
+                match job {
+                    WriteJob::Files(files) => {
+                        for (p, text) in files {
+                            if std::fs::write(&p, &text).is_ok() {
+                                WRITTEN.lock().unwrap().get_or_insert_with(Default::default).insert(p, text_hash(&text));
+                            }
+                        }
+                    }
+                    WriteJob::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        std::sync::Mutex::new(tx)
+    })
+    .lock()
+    .unwrap()
+    .clone()
+}
+
+/// Hand files to the writer thread (those whose text is what was last written are skipped). With `wait`, returns
+/// once they and everything handed over before them are on disk.
+pub fn write_files(files: Vec<(PathBuf, String)>, wait: bool) {
+    let files: Vec<(PathBuf, String)> = {
+        let w = WRITTEN.lock().unwrap();
+        files.into_iter().filter(|(p, t)| w.as_ref().and_then(|m| m.get(p)) != Some(&text_hash(t))).collect()
+    };
+    let tx = writer();
+    if !files.is_empty() {
+        let _ = tx.send(WriteJob::Files(files));
+    }
+    if wait {
+        let (dtx, drx) = std::sync::mpsc::channel();
+        if tx.send(WriteJob::Flush(dtx)).is_ok() {
+            let _ = drx.recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
+/// Save everything now (before quitting, restarting, closing a window).
 fn save_all(br: &Br) {
-    write_json(&br.data.join("settings.json"), &br.settings);
-    write_json(&br.data.join("bookmarks.json"), &Value::Array(br.bookmarks.clone()));
+    write_files(state_files(br), true);
+}
+
+fn state_files(br: &Br) -> Vec<(PathBuf, String)> {
+    let mut out = vec![];
+    let mut put = |name: &str, text: String| out.push((br.data.join(name), text));
+    put("settings.json", br.settings.to_string());
+    put("bookmarks.json", serde_json::to_string(&br.bookmarks).unwrap_or_default());
     let h = br.history.len().saturating_sub(20000);
-    write_json(&br.data.join("history.json"), &Value::Array(br.history[h..].to_vec()));
+    put("history.json", serde_json::to_string(&br.history[h..]).unwrap_or_default());
     let zooms: Map<String, Value> = br.zooms.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    write_json(&br.data.join("zoom.json"), &Value::Object(zooms));
+    put("zoom.json", Value::Object(zooms).to_string());
     // every regular window with its tabs (private windows and tabs are never saved)
     let wins: Vec<Value> = br
         .wins
@@ -396,11 +471,12 @@ fn save_all(br: &Br) {
     // written even when nothing is left (only a speed dial open), so the next start does not bring back tabs that
     // were closed
     let first = wins.first().map(|w| w["tabs"].clone()).unwrap_or(json!([]));
-    write_json(&br.data.join("session.json"), &json!({"tabs": first, "windows": wins}));
+    put("session.json", json!({"tabs": first, "windows": wins}).to_string());
     let n = br.closed.len().saturating_sub(50);
-    write_json(&br.data.join("closed.json"), &Value::Array(br.closed[n..].to_vec()));
+    put("closed.json", serde_json::to_string(&br.closed[n..]).unwrap_or_default());
     let fold: Vec<&String> = br.x.tl_fold.iter().collect();
-    write_json(&br.data.join("tablist.json"), &json!({"fold": fold}));
+    put("tablist.json", json!({"fold": fold}).to_string());
+    out
 }
 
 /// Remember a closed tab for Reopen Closed Tab and the All Tabs list.
@@ -419,7 +495,9 @@ fn schedule_save(b: &B) {
     let b = b.clone();
     glib::timeout_add_local_once(Duration::from_secs(2), move || {
         b.borrow_mut().save_pending = false;
-        save_all(&b.borrow());
+        // only the text is made here; the writing happens on the writer thread
+        let files = state_files(&b.borrow());
+        write_files(files, false);
     });
 }
 
@@ -1365,11 +1443,18 @@ fn refresh_win(b: &B, wid: u32) {
     for s in &snaps {
         let w = &s.w;
         let small = compact(s);
-        w.root.set_size_request(if small { 44 } else { tw }, -1);
+        // only touch what changed: setting every tab's tooltip on every refresh took ~10 ms with 60 tabs, and
+        // refreshes run up to ~30 times a second while a page loads
+        let width = if small { 44 } else { tw };
+        if w.root.size_request().0 != width {
+            w.root.set_size_request(width, -1);
+        }
         if w.label.text() != s.title {
             w.label.set_text(&s.title);
         }
-        w.root.set_tooltip_text(Some(&s.tip));
+        if w.root.tooltip_text().as_deref() != Some(s.tip.as_str()) {
+            w.root.set_tooltip_text(Some(&s.tip));
+        }
         for (cls, on) in [
             ("active", s.active),
             ("pinned", s.pinned),
@@ -1390,7 +1475,9 @@ fn refresh_win(b: &B, wid: u32) {
         w.spin.set_spinning(s.loading);
         match &s.fav {
             Some(t) => {
-                w.icon.set_paintable(Some(t));
+                if w.icon.paintable().as_ref() != Some(t.upcast_ref::<gdk::Paintable>()) {
+                    w.icon.set_paintable(Some(t));
+                }
                 w.icon.set_visible(!s.loading);
                 w.glyph.set_visible(false);
             }

@@ -1,5 +1,12 @@
 [
   {
+    "date": "2026-12-20",
+    "items": [
+      "Smoother with many tabs open: the tab bar no longer redoes every tab's tooltip each time a page updates (with 60 tabs that took about 12 ms, many times a second while pages load; now about 2 ms).",
+      "No more short freeze after each page you open: history, bookmarks, tabs and settings are now saved in the background, and only the files that changed are written (with a full history the window used to stop for 30-40 ms)."
+    ]
+  },
+  {
     "date": "2026-12-19",
     "items": [
       "Sites on your home network (Dockhand, Jellyfin and other http:// addresses) work as they do without a proxy while \"Connect like Firefox\" lists any site: live updates over WebSockets connect again (they were refused), and plain http pages no longer go through a rewriting proxy one request at a time.",
