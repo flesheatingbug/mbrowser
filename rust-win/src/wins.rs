@@ -158,7 +158,7 @@ pub fn view_any(b: &B, src: &str) -> Option<WebView> {
     if w == 0 {
         let id = src.strip_prefix("tab:")?.parse::<u32>().ok()?;
         let br = b.borrow();
-        return br.tabs.iter().chain(br.others.iter().flat_map(|p| p.tabs.iter())).find(|t| t.id == id).map(|t| t.view.clone());
+        return br.tabs.iter().chain(br.others.iter().flat_map(|p| p.tabs.iter())).find(|t| t.id == id).and_then(|t| t.view.clone());
     }
     let br = b.borrow();
     let pick = |tabs_v: &WebView, tool_v: &WebView, status_v: &WebView, overlay_v: &WebView, lock_v: &Option<WebView>| -> Option<WebView> {
@@ -301,8 +301,8 @@ fn open(target: &EventLoopWindowTarget<Ev>, b: &B, r: NewWin) {
 pub fn restore_tabs(b: &B, saved: &[Value]) {
     for t in saved {
         if let Some(u) = t["url"].as_str() {
-            new_tab(b, Some(u), false, true);
-            let id = b.borrow().tabs.last().map(|x| x.id).unwrap_or(0);
+            // no view yet: it is made (and the page loaded) when the tab is first shown
+            let id = crate::add_pending_tab(b, u, t["name"].as_str().unwrap_or(""));
             with_tab(b, id, |x| {
                 x.pinned = t["pinned"].as_bool().unwrap_or(false);
                 x.custom = t["title"].as_str().map(|s| s.to_string());
@@ -339,7 +339,9 @@ pub fn move_tab(b: &B, id: u32, to: u32) {
     }
     let Some(pos) = b.borrow().tabs.iter().position(|t| t.id == id) else { return };
     let tab = b.borrow_mut().tabs.remove(pos);
-    let _ = tab.view.set_visible(false);
+    if let Some(v) = &tab.view {
+        let _ = v.set_visible(false);
+    }
     // the source window: another tab becomes active, or the window goes
     let empty = b.borrow().tabs.is_empty();
     if !empty && b.borrow().active == id {
@@ -355,7 +357,9 @@ pub fn move_tab(b: &B, id: u32, to: u32) {
     use_win(b, to);
     {
         let br = b.borrow();
-        reparent(&tab.view, &br.win);
+        if let Some(v) = &tab.view {
+            reparent(v, &br.win);
+        }
     }
     b.borrow_mut().tabs.push(tab);
     switch_tab(b, id);
@@ -383,7 +387,9 @@ pub fn close_window(b: &B, wid: u32) {
         if is_web(&t.url) && !t.private {
             b.borrow_mut().closed.push(t.url.clone());
         }
-        dl::park(t.view);
+        if let Some(v) = t.view {
+            dl::park(v);
+        }
     }
     // swap another window in and drop this one
     let mut part = b.borrow_mut().others.remove(0);
@@ -434,7 +440,7 @@ pub fn fixed_for(win: &Window) -> gtk::Fixed {
 
 /// The page views of every window.
 pub fn all_views(b: &B) -> Vec<WebView> {
-    all_tabs(&b.borrow()).into_iter().map(|(_, t)| t.view.clone()).collect()
+    all_tabs(&b.borrow()).into_iter().filter_map(|(_, t)| t.view.clone()).collect()
 }
 
 /// The chrome of every window shows the new state (settings, theme ...).

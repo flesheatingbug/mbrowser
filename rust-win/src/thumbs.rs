@@ -88,7 +88,7 @@ pub fn page_loaded(b: &B, tab: u32) {
     glib::timeout_add_local_once(Duration::from_millis(2500), move || {
         let view = {
             let br = b.borrow();
-            br.tabs.iter().find(|t| t.id == tab && br.active == tab && key(&t.url).as_deref() == Some(k.as_str())).map(|t| t.view.clone())
+            br.tabs.iter().find(|t| t.id == tab && br.active == tab && key(&t.url).as_deref() == Some(k.as_str())).and_then(|t| t.view.clone())
         };
         if let Some(v) = view {
             if !lock::is_locked() && b.borrow().mode.is_none() {

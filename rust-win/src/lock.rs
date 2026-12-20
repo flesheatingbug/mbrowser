@@ -153,7 +153,7 @@ fn cover(b: &B) {
     if b.borrow().mode.is_some() {
         hide_overlay(b, false);
     }
-    let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
+    let views: Vec<WebView> = b.borrow().tabs.iter().filter_map(|t| t.view.clone()).collect();
     for v in views {
         v.run_js(PAUSE_JS);
     }
@@ -210,7 +210,7 @@ pub fn unlock_now(b: &B) {
         if let Some(v) = b.borrow().lock_v.clone() {
             let _ = v.set_visible(false);
         }
-        let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
+        let views: Vec<WebView> = b.borrow().tabs.iter().filter_map(|t| t.view.clone()).collect();
         for v in views {
             v.run_js(RESUME_JS);
         }

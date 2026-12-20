@@ -673,6 +673,8 @@
   }
   api.onTabRenameStart((id) => setTimeout(() => editTab(id), 60));
 
+  /** tab id -> { sig: the data its element was made from, el } */
+  let tabCache = new Map();
   function tabEl(t, activeId) {
     const el = document.createElement('div');
     el.className = 'tab' + (t.id === activeId ? ' active' : '') + (t.pinned ? ' pinned' : '')
@@ -918,19 +920,31 @@
       const strip = $('tabs-wrap');
       const prevActive = lastActiveId;
       lastActiveId = s.activeId;
-      strip.textContent = '';
-      const lastOf = new Map(), idxOf = new Map();
+      // only tabs whose data changed get a new element, and the strip is only re-filled when the order changed
+      // (rebuilding every tab on every update cost several ms with many tabs, and updates come often while pages load)
+      const lastOf = new Map(), idxOf = new Map(), keep = new Map(), els = [];
       s.tabs.forEach((t) => { if (t.group) lastOf.set(t.group, t.id); });
       for (const t of s.tabs) {
         if (t.group) { t.groupEnd = lastOf.get(t.group) === t.id; t.groupIdx = idxOf.get(t.group) || 0; idxOf.set(t.group, t.groupIdx + 1); }
-        strip.appendChild(tabEl(t, s.activeId));
+        const sig = JSON.stringify(t) + '|' + (t.id === s.activeId) + '|' + !!s.pointerTabDrag;
+        let c = tabCache.get(t.id);
+        if (!c || c.sig !== sig) c = { sig, el: tabEl(t, s.activeId) };
+        keep.set(t.id, c);
+        els.push(c.el);
       }
-      const plus = document.createElement('button');
-      plus.id = 'newtab';
-      plus.textContent = s.tabBar === 'left' ? '+  New tab' : '+';
-      plus.onclick = () => api.newTab();
-      plus.oncontextmenu = (e) => { e.preventDefault(); api.newtabMenu(); };
-      strip.appendChild(plus);
+      tabCache = keep;
+      let plus = $('newtab');
+      if (!plus) {
+        plus = document.createElement('button');
+        plus.id = 'newtab';
+        plus.onclick = () => api.newTab();
+        plus.oncontextmenu = (e) => { e.preventDefault(); api.newtabMenu(); };
+      }
+      const plusText = s.tabBar === 'left' ? '+  New tab' : '+';
+      if (plus.textContent !== plusText) plus.textContent = plusText;
+      els.push(plus);
+      const kids = strip.children;
+      if (kids.length !== els.length || els.some((e, i) => kids[i] !== e)) strip.replaceChildren(...els);
       strip.classList.toggle('compact', s.tabs.length >= 12);
       // scroll active tab into view when it changes
       if (s.activeId !== prevActive) {

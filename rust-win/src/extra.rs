@@ -15,7 +15,7 @@ pub fn profile_id() -> String {
 fn run_reader(b: &B, id: u32, call: &str, channel: &str) {
     let (view, root) = {
         let br = b.borrow();
-        (br.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone()), br.root.clone())
+        (br.tabs.iter().find(|t| t.id == id).and_then(|t| t.view.clone()), br.root.clone())
     };
     let Some(view) = view else { return };
     let Ok(js) = std::fs::read_to_string(root.join("assets/reader.js")) else { return };
@@ -382,7 +382,9 @@ pub fn profiles_invoke(b: &B, ch: &str, a: &[Value]) -> Option<Value> {
                 return Some(json!({"error": "Unknown profile."}));
             }
             let dir = profile_dir(&id);
-            // the data files only (the default profile's folder also holds the other profiles)
+            // the data files only (the default profile's folder also holds the other profiles); saves still queued
+            // for the writer thread go first, so none lands after the files are gone
+            crate::write_files(vec![], true);
             for f in RESET_FILES {
                 let p = dir.join(f);
                 let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };

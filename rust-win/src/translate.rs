@@ -27,7 +27,7 @@ fn prefs(b: &B) -> Value {
 }
 
 fn run(b: &B, tab: u32, js: &str) {
-    let v = b.borrow().tabs.iter().find(|t| t.id == tab).map(|t| t.view.clone());
+    let v = b.borrow().tabs.iter().find(|t| t.id == tab).and_then(|t| t.view.clone());
     if let Some(v) = v {
         v.run_js(js);
     }

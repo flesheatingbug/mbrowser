@@ -12,6 +12,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod data;
+mod idle;
 mod addprofile;
 mod extra;
 mod homenet;
@@ -191,7 +192,9 @@ fn from_engine_deep(v: &mut Value) {
 
 pub struct Tab {
     pub id: u32,
-    pub view: WebView,
+    /// None for a tab restored from the last session that has not been shown yet: its view (and page) is made
+    /// when it is first shown (`ensure_view`), so a big session does not load every page at start
+    pub view: Option<WebView>,
     pub title: String,
     pub url: String,
     pub loading: bool,
@@ -470,12 +473,98 @@ pub fn s_bool(s: &Value, path: &str, dflt: bool) -> bool {
     c.as_bool().unwrap_or(dflt)
 }
 
+// ---------------------------------------------------------------- saving
+//
+// The profile files are written by one writer thread, in the order they were handed over, and only when their
+// text changed since the last write. Writing everything on the interface thread after every page (2.5 MB of
+// history at 20,000 entries) held the window for 20-50 ms each time.
+
+enum WriteJob {
+    Files(Vec<(PathBuf, String)>),
+    /// answered once every job before it is written
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// Hash of the text last written to each file.
+static WRITTEN: Mutex<Option<std::collections::HashMap<PathBuf, u64>>> = Mutex::new(None);
+
+fn text_hash(t: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
+/// Same as write_json: `<name>.tmp`, then renamed over the old file.
+fn write_text(p: &std::path::Path, text: &str) -> bool {
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, p).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(p, text).is_ok()
+}
+
+fn writer() -> std::sync::mpsc::Sender<WriteJob> {
+    static TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<WriteJob>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<WriteJob>();
+        std::thread::spawn(move || {
+            for job in rx {
+                match job {
+                    WriteJob::Files(files) => {
+                        for (p, text) in files {
+                            if write_text(&p, &text) {
+                                WRITTEN.lock().unwrap().get_or_insert_with(Default::default).insert(p, text_hash(&text));
+                            }
+                        }
+                    }
+                    WriteJob::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Mutex::new(tx)
+    })
+    .lock()
+    .unwrap()
+    .clone()
+}
+
+/// Hand files to the writer thread (those whose text is what was last written are skipped). With `wait`, returns
+/// once they and everything handed over before them are on disk.
+pub fn write_files(files: Vec<(PathBuf, String)>, wait: bool) {
+    let files: Vec<(PathBuf, String)> = {
+        let w = WRITTEN.lock().unwrap();
+        files.into_iter().filter(|(p, t)| w.as_ref().and_then(|m| m.get(p)) != Some(&text_hash(t))).collect()
+    };
+    let tx = writer();
+    if !files.is_empty() {
+        let _ = tx.send(WriteJob::Files(files));
+    }
+    if wait {
+        let (dtx, drx) = std::sync::mpsc::channel();
+        if tx.send(WriteJob::Flush(dtx)).is_ok() {
+            let _ = drx.recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
+/// Save everything now (before quitting, restarting, closing a window).
 fn save_all(br: &Br) {
     note_dl_prefs(&br.settings);
-    write_json(&br.data.join("settings.json"), &br.settings);
-    write_json(&br.data.join("bookmarks.json"), &Value::Array(br.bookmarks.clone()));
+    write_files(state_files(br), true);
+}
+
+fn state_files(br: &Br) -> Vec<(PathBuf, String)> {
+    let mut out = vec![];
+    let mut put = |name: &str, text: String| out.push((br.data.join(name), text));
+    put("settings.json", br.settings.to_string());
     let h = br.history.len().saturating_sub(20000);
-    write_json(&br.data.join("history.json"), &Value::Array(br.history[h..].to_vec()));
+    put("history.json", serde_json::to_string(&br.history[h..]).unwrap_or_default());
     // every window: session.json `windows[].tabs`, and `tabs` = the first window (older builds read that)
     let mut windows: Vec<Value> = vec![];
     let mut cur_w = 0u32;
@@ -488,14 +577,15 @@ fn save_all(br: &Br) {
             cur_w = w;
         }
         if let Some(a) = windows.last_mut().and_then(|x| x["tabs"].as_array_mut()) {
-            a.push(json!({"url": t.url, "pinned": t.pinned, "title": t.custom, "group": t.group}));
+            a.push(json!({"url": t.url, "pinned": t.pinned, "title": t.custom, "group": t.group, "name": t.title}));
         }
     }
     // written even when nothing is left (only a speed dial open), so the next start does not bring back tabs that
     // were closed
     let first = windows.first().map(|w| w["tabs"].clone()).unwrap_or(json!([]));
-    write_json(&br.data.join("session.json"), &json!({"tabs": first, "windows": windows}));
-    data::save_files(br);
+    put("session.json", json!({"tabs": first, "windows": windows}).to_string());
+    out.extend(data::files(br));
+    out
 }
 
 pub fn schedule_save(b: &B) {
@@ -509,7 +599,9 @@ pub fn schedule_save(b: &B) {
     let b = b.clone();
     glib::timeout_add_local_once(Duration::from_secs(2), move || {
         b.borrow_mut().save_pending = false;
-        save_all(&b.borrow());
+        // only the text is made here; the writing happens on the writer thread
+        let files = state_files(&b.borrow());
+        write_files(files, false);
     });
 }
 
@@ -899,7 +991,7 @@ pub fn flash_status(b: &B, msg: &str) {
 /// Settings > Privacy > Clear browsing data: cookies and caches of the web engine.
 pub fn clear_web_data(b: &B, what: &str) {
     if matches!(what, "cookies" | "cache" | "all") {
-        let views: Vec<WebView> = b.borrow().tabs.iter().map(|t| t.view.clone()).collect();
+        let views: Vec<WebView> = b.borrow().tabs.iter().filter_map(|t| t.view.clone()).collect();
         if let Some(v) = views.first() {
             // "cache" must leave cookies and logins alone, so only the profile's chosen kinds go
             #[cfg(windows)]
@@ -946,7 +1038,7 @@ pub fn notify_pages(b: &B, p: &str) {
     if !p.is_empty() && !(p.starts_with("appearance") || p.starts_with("startPage.wallpaper") || p == "startPage") {
         return;
     }
-    let views: Vec<WebView> = wins::all_tabs(&b.borrow()).into_iter().filter(|(_, t)| t.url.starts_with("my:")).map(|(_, t)| t.view.clone()).collect();
+    let views: Vec<WebView> = wins::all_tabs(&b.borrow()).into_iter().filter(|(_, t)| t.url.starts_with("my:")).filter_map(|(_, t)| t.view.clone()).collect();
     for v in views {
         emit(&v, "settings:changed", json!([p]));
     }
@@ -1027,8 +1119,8 @@ fn build_state(br: &Br) -> Value {
         "activeId": br.active,
         "url": url,
         "shown": shown,
-        "canBack": act.is_some_and(|t| t.view.can_go_back().unwrap_or(false) || !t.vback.is_empty()),
-        "canForward": act.is_some_and(|t| t.view.can_go_forward().unwrap_or(false) || (!t.vfwd.is_empty() && !t.view.can_go_back().unwrap_or(false))),
+        "canBack": act.is_some_and(|t| t.view.as_ref().is_some_and(|v| v.can_go_back().unwrap_or(false)) || !t.vback.is_empty()),
+        "canForward": act.is_some_and(|t| t.view.as_ref().is_some_and(|v| v.can_go_forward().unwrap_or(false)) || (!t.vfwd.is_empty() && !t.view.as_ref().is_some_and(|v| v.can_go_back().unwrap_or(false)))),
         "bookmarked": bookmarked,
         "tabBar": s_str(&br.settings, "appearance.tabBar"),
         "security": security,
@@ -1139,8 +1231,8 @@ fn layout(b: &B) {
     let _ = br.tool_v.set_bounds(rect(0.0, TAB_H, w, TOOL_H));
     let _ = br.status_v.set_bounds(rect(0.0, h - STATUS_H, w, STATUS_H));
     let pr = rect(0.0, TAB_H + TOOL_H, w, h - TAB_H - TOOL_H - STATUS_H);
-    for t in &br.tabs {
-        let _ = t.view.set_bounds(pr);
+    for v in br.tabs.iter().filter_map(|t| t.view.as_ref()) {
+        let _ = v.set_bounds(pr);
     }
     if let Some(v) = &br.lock_v {
         let _ = v.set_bounds(rect(0.0, 0.0, w, h));
@@ -1183,7 +1275,7 @@ fn new_tab_url(br: &Br) -> String {
 
 pub fn active_view(b: &B) -> Option<WebView> {
     let br = b.borrow();
-    br.tabs.iter().find(|t| t.id == br.active).map(|t| t.view.clone())
+    br.tabs.iter().find(|t| t.id == br.active).and_then(|t| t.view.clone())
 }
 
 pub fn with_tab<F: FnOnce(&mut Tab)>(b: &B, id: u32, f: F) {
@@ -1327,7 +1419,9 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
         use wry::WebViewBuilderExtWindows;
         wb = wb.with_additional_browser_args(browser_args());
         wb = wb.with_browser_accelerator_keys(false);
-        if let Some(env) = opener_env {
+        // every view shares one WebView2 environment: without one, wry starts a new environment for each view
+        // and the window waits for it (on top of the view itself) every time a tab opens
+        if let Some(env) = opener_env.or_else(|| SHARED_ENV.with(|e| e.borrow().clone())) {
             wb = wb.with_environment(env);
         }
         if chrome {
@@ -1439,6 +1533,12 @@ fn make_view_raw(ctx: &mut WebContext, win: &Window, proxy: &EventLoopProxy<Ev>,
     };
     #[cfg(not(target_os = "linux"))]
     let v = wb.build_as_child(win).expect("could not create a web view");
+    #[cfg(windows)]
+    if SHARED_ENV.with(|e| e.borrow().is_none()) {
+        use wry::WebViewExtWindows;
+        let env = v.environment();
+        SHARED_ENV.with(|e| *e.borrow_mut() = Some(env));
+    }
     if !chrome {
         dl::attach(&v, proxy);
     }
@@ -1483,6 +1583,8 @@ fn open_external(target: &str) {
 thread_local! {
     /// the opener's environment for the next view (a page's own new window)
     static OPENER_ENV: RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>> = const { RefCell::new(None) };
+    /// the environment of the first view, used by every later one (same data folder and browser options)
+    static SHARED_ENV: RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>> = const { RefCell::new(None) };
     static THE_BR: RefCell<std::rc::Weak<RefCell<Br>>> = RefCell::new(std::rc::Weak::new());
 }
 
@@ -1556,17 +1658,47 @@ pub fn new_tab(b: &B, url: Option<&str>, private: bool, background: bool) -> Web
         if after { br.tabs.iter().position(|t| t.id == br.active).map(|p| p + 1).unwrap_or(br.tabs.len()) } else { br.tabs.len() }
     };
     b.borrow_mut().tabs.insert(pos, Tab {
-        id, view: view.clone(), title: String::new(), url: target, loading: true, pinned: false, private, muted: false, hover: String::new(),
+        id, view: Some(view.clone()), title: String::new(), url: target, loading: true, pinned: false, private, muted: false, hover: String::new(),
         custom: None, group: None, readable: false, reader_on: false, zoom: 1.0, ua: tab_ua,
         hist: vec![], hidx: 0, vback: vec![], vfwd: vec![], vnav: false,
     });
     if !background {
         switch_tab(b, id);
+    } else {
+        idle::hidden(&view);
     }
     raise_overlay(b);
     lock::keep_on_top(b);
     push(b);
     view
+}
+
+/// A tab from the last session, at the end of the strip, without a view yet (made when it is first shown).
+pub fn add_pending_tab(b: &B, url: &str, name: &str) -> u32 {
+    let mut br = b.borrow_mut();
+    let id = br.next;
+    br.next += 1;
+    br.tabs.push(Tab {
+        id, view: None, title: name.to_string(), url: url.to_string(), loading: false, pinned: false, private: false, muted: false, hover: String::new(),
+        custom: None, group: None, readable: false, reader_on: false, zoom: 1.0, ua: None,
+        hist: vec![], hidx: 0, vback: vec![], vfwd: vec![], vnav: false,
+    });
+    id
+}
+
+/// Make the view of a restored tab that has none yet; it loads the tab's address.
+fn ensure_view(b: &B, id: u32) {
+    let Some(url) = b.borrow().tabs.iter().find(|t| t.id == id && t.view.is_none()).map(|t| t.url.clone()) else { return };
+    let pr = page_rect(b);
+    let ua = more::identity_for(b, &url);
+    let view = make_view(b, &format!("tab:{id}"), &url, false, false, pr, false);
+    with_tab(b, id, |t| {
+        t.view = Some(view);
+        t.ua = ua;
+        t.loading = true;
+    });
+    raise_overlay(b);
+    lock::keep_on_top(b);
 }
 
 /// Duplicate a tab with its back/forward history. WebView2 cannot copy a view's history, so the new tab
@@ -1586,7 +1718,7 @@ fn duplicate_tab(b: &B, id: u32) {
     };
     let nv = new_tab(b, Some(&url), private, false);
     let mut br = b.borrow_mut();
-    if let Some(t) = br.tabs.iter_mut().find(|t| Rc::ptr_eq(&t.view, &nv)) {
+    if let Some(t) = br.tabs.iter_mut().find(|t| t.view.as_ref().is_some_and(|v| Rc::ptr_eq(v, &nv))) {
         t.vback = back;
         t.vfwd = fwd;
     }
@@ -1594,7 +1726,7 @@ fn duplicate_tab(b: &B, id: u32) {
 
 /// Swap the page in place (no new history entry), for stepping through `vback`/`vfwd`.
 fn replace_page(b: &B, id: u32, u: &str) {
-    let v = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.view.clone());
+    let v = b.borrow().tabs.iter().find(|t| t.id == id).and_then(|t| t.view.clone());
     if let Some(v) = v {
         with_tab(b, id, |t| t.vnav = true);
         v.run_js(&format!("location.replace({})", json!(to_engine(u))));
@@ -1644,7 +1776,10 @@ fn nav_forward(b: &B) {
 
 /// Give a tab a new web view at its current address (it picks up the current blocker script).
 pub fn renew_view(b: &B, id: u32) {
-    let Some((url, private, active)) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.url.clone(), t.private, t.id == b.borrow().active)) else { return };
+    let Some((url, private, active)) = b.borrow().tabs.iter().find(|t| t.id == id && t.view.is_some()).map(|t| (t.url.clone(), t.private, t.id == b.borrow().active)) else {
+        // (a restored tab that was never shown gets the current scripts when its view is made)
+        return;
+    };
     let pr = page_rect(b);
     let new_ua = more::identity_for(b, &url);
     let view = make_view(b, &format!("tab:{id}"), &url, private, false, pr, active);
@@ -1653,10 +1788,10 @@ pub fn renew_view(b: &B, id: u32) {
         br.tabs.iter_mut().find(|t| t.id == id).map(|t| {
             t.loading = true;
             t.ua = new_ua.clone();
-            std::mem::replace(&mut t.view, view.clone())
+            std::mem::replace(&mut t.view, Some(view.clone()))
         })
     };
-    if let Some(o) = old {
+    if let Some(o) = old.flatten() {
         dl::park(o);
     }
     raise_overlay(b);
@@ -1673,20 +1808,23 @@ fn raise_overlay(b: &B) {
 }
 
 pub fn switch_tab(b: &B, id: u32) {
+    if !b.borrow().tabs.iter().any(|t| t.id == id) {
+        return;
+    }
+    ensure_view(b, id);
     let (old, new) = {
         let br = b.borrow();
-        if !br.tabs.iter().any(|t| t.id == id) {
-            return;
-        }
-        (br.tabs.iter().find(|t| t.id == br.active).map(|t| t.view.clone()), br.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone()))
+        (br.tabs.iter().find(|t| t.id == br.active).and_then(|t| t.view.clone()), br.tabs.iter().find(|t| t.id == id).and_then(|t| t.view.clone()))
     };
     if let Some(n) = &new {
+        idle::shown(n);
         let _ = n.set_bounds(page_rect(b));
         let _ = n.set_visible(true);
     }
     if let Some(o) = old {
         if new.as_ref().is_none_or(|n| !Rc::ptr_eq(n, &o)) {
             let _ = o.set_visible(false);
+            idle::hidden(&o);
         }
     }
     b.borrow_mut().active = id;
@@ -1719,7 +1857,9 @@ pub fn close_tab(b: &B, id: u32) {
         let next = if br.active == id && n > 0 { br.tabs.get(if left && pos > 0 { pos - 1 } else { pos.min(n - 1) }).map(|t| t.id) } else { None };
         (next, br.tabs.is_empty(), t.view)
     };
-    dl::park(gone);
+    if let Some(gone) = gone {
+        dl::park(gone);
+    }
     if empty {
         let w = b.borrow().wid;
         wins::close_window(b, w);
@@ -1782,7 +1922,7 @@ fn set_zoom(b: &B, z: f64) {
             (t.view.clone(), t.zoom)
         })
     };
-    if let Some((v, z)) = v {
+    if let Some((Some(v), z)) = v {
         let _ = v.zoom(z);
     }
     push(b);
@@ -2088,7 +2228,7 @@ fn menu_cmd(b: &B, id: &str) {
         let view = b.borrow().tabs.iter().find(|t| t.id == n).map(|t| (t.view.clone(), t.url.clone()));
         match what {
             "reload" => {
-                if let Some((v, _)) = view {
+                if let Some((Some(v), _)) = view {
                     let _ = v.reload();
                 }
             }
@@ -2168,7 +2308,7 @@ fn mute_tab(b: &B, id: u32) {
             (t.view.clone(), t.muted)
         })
     };
-    if let Some((v, m)) = v {
+    if let Some((Some(v), m)) = v {
         v.run_js(&format!("document.querySelectorAll('video,audio').forEach(function(x){{x.muted={m}}})"));
     }
     push(b);
@@ -2270,7 +2410,7 @@ pub fn view_for(b: &B, src: &str) -> Option<WebView> {
         "status" => Some(br.status_v.clone()),
         "overlay" => Some(br.overlay_v.clone()),
         "lock" => br.lock_v.clone(),
-        s => s.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok()).and_then(|id| br.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone())),
+        s => s.strip_prefix("tab:").and_then(|n| n.parse::<u32>().ok()).and_then(|id| br.tabs.iter().find(|t| t.id == id).and_then(|t| t.view.clone())),
     }
 }
 
@@ -2914,6 +3054,7 @@ fn on_event(b: &B, ev: Ev) {
                 });
             } else {
                 let (zoom, muted, view) = b.borrow().tabs.iter().find(|t| t.id == id).map(|t| (t.zoom, t.muted, t.view.clone())).unzip3();
+                let view = view.flatten();
                 with_tab(b, id, |t| {
                     t.loading = false;
                     t.url = url.clone();
@@ -3223,7 +3364,7 @@ fn main() {
         let bp = b.clone();
         glib::timeout_add_local(Duration::from_secs(3), move || {
             let br = bp.borrow();
-            for v in [&br.tool_v, &br.tabs.iter().find(|t| t.id == br.active).map(|t| t.view.clone()).unwrap_or(br.tool_v.clone())] {
+            for v in [&br.tool_v, &br.tabs.iter().find(|t| t.id == br.active).and_then(|t| t.view.clone()).unwrap_or(br.tool_v.clone())] {
                 let _ = v.evaluate_script("window.ipc.postMessage(JSON.stringify({k:'err',m:'focus '+document.hasFocus()+' '+(document.activeElement&&(document.activeElement.id||document.activeElement.tagName))}))");
             }
             glib::ControlFlow::Continue
