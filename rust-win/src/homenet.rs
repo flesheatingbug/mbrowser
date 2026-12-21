@@ -271,6 +271,9 @@ pub fn proxy_port() -> Option<u16> {
 }
 
 /// The PAC script: home-looking addresses to our proxy (DIRECT if it is not there), the rest DIRECT.
+/// SOCKS5, not PROXY: as an HTTP proxy ours rewrote every plain-http request onto its own upstream connection
+/// (`Connection: close`), and Dockhand on a LAN address timed out and dropped its live updates that way (fixed the
+/// same way on Linux, where it was confirmed). Through SOCKS the browser talks to the device as if directly.
 pub fn pac_script() -> Option<String> {
     let port = proxy_port()?;
     let (nets, names) = RANGES.with(|r| parse_ranges(&r.borrow()));
@@ -287,7 +290,7 @@ pub fn pac_script() -> Option<String> {
     let ip_test = format!("(/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(h)&&({}))", net_checks.join("||"));
     tests.push(ip_test);
     Some(format!(
-        "function FindProxyForURL(u,host){{var h=host.toLowerCase();if(h=='localhost'||/^127\\./.test(h))return 'DIRECT';if({})return 'PROXY 127.0.0.1:{port}; DIRECT';return 'DIRECT';}}",
+        "function FindProxyForURL(u,host){{var h=host.toLowerCase();if(h=='localhost'||/^127\\./.test(h))return 'DIRECT';if({})return 'SOCKS5 127.0.0.1:{port}; DIRECT';return 'DIRECT';}}",
         tests.join("||")
     ))
 }
@@ -538,7 +541,14 @@ fn split_host_port(s: &str, dflt: u16) -> (String, u16) {
 }
 
 fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
+    // without this, small writes on a kept-alive connection wait ~40 ms for the delayed ACK
+    let _ = c.set_nodelay(true);
     let _ = c.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut first = [0u8; 1];
+    if matches!(c.peek(&mut first), Ok(1)) && first[0] == 5 {
+        socks5(c, cfg);
+        return;
+    }
     let Ok((head, rest)) = read_head(&mut c) else { return };
     let _ = c.set_read_timeout(None);
     let mut lines = head.split("\r\n");
@@ -557,7 +567,7 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
         }
         return;
     }
-    let Some(after) = target.strip_prefix("http://") else {
+    let Some(after) = target.strip_prefix("http://").or_else(|| target.strip_prefix("ws://")) else {
         bad_gateway(&mut c, "only http:// requests can go through this proxy");
         return;
     };
@@ -589,6 +599,82 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
             pipe(c, up, first, left);
         }
         Err(e) => bad_gateway(&mut c, &e),
+    }
+}
+
+/// A SOCKS5 CONNECT (RFC 1928, no authentication): the same choices as CONNECT in `handle`, as a raw byte pipe.
+fn socks5(mut c: TcpStream, cfg: Option<Cfg>) {
+    let mut hdr = [0u8; 2];
+    if c.read_exact(&mut hdr).is_err() {
+        return;
+    }
+    let mut methods = vec![0u8; hdr[1] as usize];
+    if c.read_exact(&mut methods).is_err() {
+        return;
+    }
+    if !methods.contains(&0) {
+        let _ = c.write_all(&[5, 0xff]);
+        return;
+    }
+    if c.write_all(&[5, 0]).is_err() {
+        return;
+    }
+    let mut req = [0u8; 4];
+    if c.read_exact(&mut req).is_err() || req[0] != 5 {
+        return;
+    }
+    let host = match req[3] {
+        1 => {
+            let mut a = [0u8; 4];
+            if c.read_exact(&mut a).is_err() {
+                return;
+            }
+            Ipv4Addr::from(a).to_string()
+        }
+        3 => {
+            let mut n = [0u8; 1];
+            if c.read_exact(&mut n).is_err() {
+                return;
+            }
+            let mut name = vec![0u8; n[0] as usize];
+            if c.read_exact(&mut name).is_err() {
+                return;
+            }
+            String::from_utf8_lossy(&name).to_string()
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            if c.read_exact(&mut a).is_err() {
+                return;
+            }
+            std::net::Ipv6Addr::from(a).to_string()
+        }
+        _ => {
+            let _ = c.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
+            return;
+        }
+    };
+    let mut p = [0u8; 2];
+    if c.read_exact(&mut p).is_err() {
+        return;
+    }
+    let port = u16::from_be_bytes(p);
+    const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    if req[1] != 1 {
+        let _ = c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return;
+    }
+    let _ = c.set_read_timeout(None);
+    match open(&cfg, &host, port) {
+        Ok((up, left)) => {
+            if c.write_all(&OK).is_ok() {
+                pipe(c, up, vec![], left);
+            }
+        }
+        Err(e) => {
+            eprintln!("mbrowser: proxy could not open {host}:{port}: {e}");
+            let _ = c.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
     }
 }
 
