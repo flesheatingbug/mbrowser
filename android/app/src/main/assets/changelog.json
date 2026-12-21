@@ -1,5 +1,13 @@
 [
   {
+    "date": "2026-12-21",
+    "items": [
+      "Android: offers to save a payment card after you use it on a site, also when the card fields sit in a payment company's frame (Stripe, Shopify and others). The security code is not saved, and private tabs never ask.",
+      "Android: fills saved cards. Tap a card field at checkout and pick a card; this works inside payment frames too.",
+      "Android: syncing passwords no longer drops saved cards and addresses: when two devices had both changed the vault, only the newest card or address was kept."
+    ]
+  },
+  {
     "date": "2026-12-20",
     "items": [
       "Android: faster overall. The app is now built as a release build instead of a debug build, so Android optimises it fully. It installs over the old one as usual.",

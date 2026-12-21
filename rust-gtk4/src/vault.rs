@@ -100,7 +100,8 @@ pub fn merge_entries(local: &[Value], remote: &[Value]) -> Vec<Value> {
     }
     by_id.sort_by(|a, b| num(b, "updated").cmp(&num(a, "updated")));
     let mut seen = std::collections::HashSet::new();
-    by_id.into_iter().filter(|e| flag(e, "deleted") || seen.insert(format!("{}\n{}", text(e, "origin"), text(e, "username")))).collect()
+    // only logins: cards and addresses have no site or user name, so this rule would keep only one of them all
+    by_id.into_iter().filter(|e| flag(e, "deleted") || !matches!(e["type"].as_str().unwrap_or(""), "" | "login") || seen.insert(format!("{}\n{}", text(e, "origin"), text(e, "username")))).collect()
 }
 
 fn flag(v: &Value, k: &str) -> bool {
@@ -1483,6 +1484,16 @@ fn parse_passwords(input: &str) -> Result<(String, Vec<Value>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_keeps_every_card_and_address() {
+        let e = |id: &str, ty: &str| serde_json::json!({ "id": id, "type": ty, "updated": 1 });
+        let login = |id: &str, t: u64| serde_json::json!({ "id": id, "origin": "https://x.com", "username": "u", "updated": t });
+        let m = merge_entries(&[e("c1", "card"), e("a1", "address"), login("p1", 1)], &[e("c2", "card"), login("p2", 2)]);
+        let mut ids: Vec<&str> = m.iter().filter_map(|x| x["id"].as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["a1", "c1", "c2", "p2"]);
+    }
 
     #[test]
     fn origins() {

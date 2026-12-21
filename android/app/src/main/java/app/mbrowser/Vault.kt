@@ -164,6 +164,25 @@ object Vault {
     fun hostOf(origin: String): String = try { java.net.URI(origin).host?.removePrefix("www.") ?: origin } catch (_: Exception) { origin }
     fun findByOrigin(origin: String): List<JSONObject> = logins().filter { it.optString("origin") == origin }
 
+    fun findCard(number: String): JSONObject? = number.filter(Char::isDigit).let { n -> listCards().find { it.optString("number").filter(Char::isDigit) == n } }
+
+    /** "4" -> "04"; empty when it is not a month. */
+    fun cardMonth(s: String): String = s.trim().toIntOrNull()?.takeIf { it in 1..12 }?.let { "%02d".format(java.util.Locale.ROOT, it) } ?: ""
+    /** "27" or "2027" -> "2027"; empty when it is not a year. */
+    fun cardYear(s: String): String = s.trim().let { y -> if (y.length !in intArrayOf(2, 4) || !y.all { it in '0'..'9' }) "" else if (y.length == 2) "20$y" else y }
+    /** "04/27", "4 / 2027", "0427" or "2027-04" (a month field) -> month to year; both empty when it is not complete yet. */
+    fun cardExpiry(s: String): Pair<String, String> {
+        val p = s.split(Regex("\\D+")).filter { it.isNotEmpty() }
+        val (a, b) = when {
+            p.size == 2 && p[0].length == 4 -> p[1] to p[0]
+            p.size == 2 -> p[0] to p[1]
+            p.size == 1 && (p[0].length == 4 || p[0].length == 6) -> p[0].take(2) to p[0].drop(2)
+            else -> return "" to ""
+        }
+        val m = cardMonth(a); val y = cardYear(b)
+        return if (m.isEmpty() || y.isEmpty()) "" to "" else m to y
+    }
+
     fun saveCard(ctx: Context, id: String?, holder: String, number: String, expMonth: String, expYear: String, cvv: String) {
         if (number.isBlank()) throw IllegalArgumentException("Enter the card number.")
         val now = System.currentTimeMillis()
@@ -249,7 +268,8 @@ object Vault {
         val seen = HashSet<String>()
         val merged = mutableListOf<JSONObject>()
         for (e in byId.values.sortedByDescending { it.optLong("updated") }) {
-            if (!e.optBoolean("deleted")) {
+            // cards and addresses have no site or user name, so this rule would keep only one of them all
+            if (!e.optBoolean("deleted") && e.optString("type").let { it.isEmpty() || it == "login" }) {
                 val kk = e.optString("origin") + "\n" + e.optString("username")
                 if (!seen.add(kk)) continue
             }
