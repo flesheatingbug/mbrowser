@@ -1,6 +1,6 @@
 //! Background tabs give memory back (Windows). A tab that is hidden asks WebView2 to keep its memory low
 //! straight away, and is suspended (scripts and timers stopped, memory freed) once it has stayed hidden for
-//! a few minutes, unless it plays sound. Showing it again (IsVisible) wakes it up.
+//! a few minutes, unless it plays sound or is a page on the home network (live dashboards). Showing it again (IsVisible) wakes it up.
 
 use crate::WebView;
 
@@ -73,6 +73,10 @@ mod imp {
             let Some(v) = weak.upgrade() else { return crate::glib::ControlFlow::Break };
             let current = WAITING.with(|w| w.borrow().iter().any(|(x, k)| *k == n && x.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &v))));
             if !current || visible(&v) {
+                return crate::glib::ControlFlow::Break;
+            }
+            // pages on the home network (Dockhand, Jellyfin, router and NAS consoles) keep their live updates
+            if v.url().is_ok_and(|u| crate::homenet::looks_home(&u)) {
                 return crate::glib::ControlFlow::Break;
             }
             // sound (music, a call) keeps the tab running; look again later

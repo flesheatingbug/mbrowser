@@ -891,6 +891,18 @@ fn parse_ranges(text: &str) -> (Vec<(u32, u32)>, Vec<String>) {
     (nets, names)
 }
 
+/// Whether a page address is on the home network (same rules as the PAC script, custom ranges included).
+/// Background-tab suspension (idle.rs) leaves such pages running: they are dashboards and consoles (Dockhand,
+/// Jellyfin...) whose live update streams a suspended page drops.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn looks_home(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else { return false };
+    let hp = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hp = hp.rsplit_once('@').map(|x| x.1).unwrap_or(hp);
+    let (host, _) = split_host_port(hp, 0);
+    RANGES.with(|r| is_home(&host, &r.borrow()))
+}
+
 fn is_home(host: &str, ranges: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']').to_lowercase();
     if h == "localhost" || h.starts_with("127.") || h == "::1" {
@@ -916,6 +928,11 @@ mod tests {
     use super::*;
     #[test]
     fn home_rules() {
+        assert!(looks_home("http://192.168.0.12:3000/stacks"));
+        assert!(looks_home("http://nas.lan/"));
+        assert!(!looks_home("https://turbo.kkcomputing.ie/console"));
+        assert!(!looks_home("http://mbrowser.start/"));
+        assert!(!looks_home("about:blank"));
         assert!(is_home("192.168.1.1", ""));
         assert!(is_home("10.2.3.4", ""));
         assert!(!is_home("8.8.8.8", ""));

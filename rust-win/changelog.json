@@ -2,7 +2,7 @@
   {
     "date": "2026-12-21",
     "items": [
-      "Sites on your home network (Dockhand and other http:// 192.168.x.x addresses) now behave as they would without a proxy. The browser's local home-network proxy used to send every request on its own connection, which made Dockhand time out and drop its live updates.",
+      "Sites on your home network (Dockhand and other http:// 192.168.x.x addresses) now behave as they would without a proxy, and they keep running in background tabs instead of being suspended after 5 minutes. Dockhand used to time out and drop its live updates.",
       "Syncing passwords no longer drops saved cards and addresses: when two devices had both changed the vault, only the newest card or address was kept."
     ]
   },
