@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-21",
+    "items": [
+      "Syncing passwords no longer drops saved cards and addresses: when two devices had both changed the vault, only the newest card or address was kept."
+    ]
+  },
+  {
     "date": "2026-12-20",
     "items": [
       "Faster start with many tabs: tabs restored from your last session load their page only when you first open them, instead of all at once.",

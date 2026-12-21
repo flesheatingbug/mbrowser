@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-21",
+    "items": [
+      "Syncing passwords no longer drops saved cards and addresses: when two devices had both changed the vault, only the newest card or address was kept."
+    ]
+  },
+  {
     "date": "2026-12-20",
     "items": [
       "Smoother with many tabs open: the tab bar no longer redoes every tab's tooltip each time a page updates (with 60 tabs that took about 12 ms, many times a second while pages load; now about 2 ms).",

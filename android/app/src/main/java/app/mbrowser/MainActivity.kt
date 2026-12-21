@@ -85,11 +85,14 @@ class MainActivity : BaseActivity() {
         val appOffers = HashSet<String>()  // sites that already got their one "open in app" offer in this tab
         var lastAppLaunch = 0L             // when a link of this tab last opened another app
         var paused = false                 // WebView.onPause() was called because the tab is in the background
+        // a payment card being typed on this page, collected from every frame (see CARD_JS); only in memory, never for private tabs
+        var cardNumber = ""; var cardHolder = ""; var cardMonth = ""; var cardYear = ""; var cardAt = 0L
+        fun clearCard() { cardNumber = ""; cardHolder = ""; cardMonth = ""; cardYear = ""; cardAt = 0L }
     }
 
     // Tells the app when a touch starts on a video, player, slider or scrolled inner list, so pulling down there does not refresh the page.
     private val LOGIN_CAPTURE_JS = """(function(){if(window.__mbLogin)return;window.__mbLogin=1;var last='';
-      function grab(){var pw=[].slice.call(document.querySelectorAll('input[type=password]')).filter(function(i){return i.value&&i.offsetParent!==null;})[0];if(!pw)return;
+      function grab(){var pw=[].slice.call(document.querySelectorAll('input[type=password]')).filter(function(i){return i.value&&i.offsetParent!==null&&!/cc-|cvc|cvv|csc|card|security.?code/i.test((i.autocomplete||'')+' '+i.name+' '+i.id);})[0];if(!pw)return;
         var ins=[].slice.call((pw.form||document).querySelectorAll('input'));var user='';
         for(var k=ins.indexOf(pw)-1;k>=0;k--){var ty=(ins[k].type||'text').toLowerCase();if(['text','email','tel'].indexOf(ty)>-1&&ins[k].value){user=ins[k].value;break;}}
         var key=user+'\u0000'+pw.value;if(key===last)return;last=key;
@@ -105,6 +108,36 @@ class MainActivity : BaseActivity() {
       document.addEventListener('submit',grab,true);
       document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('button,input[type=submit]');if(b&&b.type==='submit')grab();},true);
       document.addEventListener('keydown',function(e){if(e.key==='Enter')grab();},true);})();"""
+    // Notices a payment card being typed, in every frame: shops mostly show the card fields inside a payment company's iframe
+    // (Stripe, Shopify, Adyen, Braintree), often one iframe per field, with the Pay button in the page around it. So each frame
+    // only reports the fields it has, and the app puts them together (cardField) and asks when Pay is tapped (cardSubmit).
+    // The security code is never read.
+    private val CARD_JS = """(function(){if(window.__mbCard)return;window.__mbCard=1;
+      function hint(el){var l='';try{l=[].map.call(el.labels||[],function(x){return x.textContent;}).join(' ');}catch(e){}
+        return [el.getAttribute('autocomplete'),el.name,el.id,el.getAttribute('data-fieldtype'),el.getAttribute('aria-label'),el.placeholder,l].join(' ').toLowerCase();}
+      function luhn(n){var s=0;for(var i=0;i<n.length;i++){var d=+n.charAt(n.length-1-i);if(i%2){d*=2;if(d>9)d-=9;}s+=d;}return s%10===0;}
+      function kind(el){var ac=(el.getAttribute('autocomplete')||'').toLowerCase(),h=hint(el);
+        if(/cc-csc/.test(ac))return '';
+        if(/cc-number/.test(ac))return 'number';if(/cc-exp-month/.test(ac))return 'month';if(/cc-exp-year/.test(ac))return 'year';
+        if(/cc-exp/.test(ac))return 'exp';if(/cc-(given-|family-)?name/.test(ac))return /given|family/.test(ac)?'':'name';
+        if(/cvc|cvv|csc|security.?code|verification/.test(h))return '';
+        if(/gift|loyalty|coupon|voucher|\bmember/.test(h))return '';
+        if(/exp|valid (thru|until)|mm ?\/ ?(yy|aa|jj)/.test(h)){if(/month/.test(h)&&!/year/.test(h))return 'month';if(/year/.test(h)&&!/month/.test(h))return 'year';return 'exp';}
+        if(/card.?holder|name.?on.?card|card.?name|holder.?name/.test(h))return 'name';
+        if(/card.?(number|num|no)\b|(cc|credit|debit).?(card)?.?(number|num|no)\b|cardnumber|ccnum/.test(h)||el.name==='number'||el.id==='number')return 'number';
+        return '';}
+      function read(el){if(!el||(el.tagName!=='INPUT'&&el.tagName!=='SELECT'))return;var v=(el.value||'').trim();if(!v)return;var k=kind(el);if(!k)return;
+        if(k==='number'){v=v.replace(/[ -]/g,'');if(!/^[2-6][0-9]{12,18}${'$'}/.test(v)||!luhn(v))return;}
+        else if(k==='month'&&el.tagName==='SELECT'&&!/^[0-9]{1,2}${'$'}/.test(v)){var o=el.options[el.selectedIndex],m=o&&/[0-9]{1,2}/.exec(o.text);if(!m)return;v=m[0];}
+        try{mbNative.cardField(k,v);}catch(e){}}
+      function target(e){return (e.composedPath&&e.composedPath()[0])||e.target;}
+      function on(e){read(target(e));}
+      document.addEventListener('input',on,true);document.addEventListener('change',on,true);
+      function sent(){[].forEach.call(document.querySelectorAll('input,select'),read);try{mbNative.cardSubmit();}catch(e){}}
+      document.addEventListener('submit',sent,true);
+      document.addEventListener('click',function(e){var t=target(e);var b=t&&t.closest&&t.closest('button,input[type=submit],input[type=button],[role=button],a');if(!b)return;
+        if((b.type==='submit'&&b.form)||/\b(pay|buy|order|purchase|checkout|donate|subscribe|continue|confirm|next|(add|save|use)( \w+)? card)\b/i.test((b.innerText||b.value||b.getAttribute('aria-label')||'').slice(0,80)))sent();},true);
+      document.addEventListener('keydown',function(e){var t=target(e);if(e.key==='Enter'&&t&&t.tagName==='INPUT'&&kind(t))sent();},true);})();"""
     // a small cast button floated over the video that is playing
     private val CAST_JS = """(function(){if(window.__mbCast)return;window.__mbCast=1;
 var until=0;function wake(){until=Date.now()+3000;tick()}
@@ -1040,6 +1073,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 loginPopup?.dismiss()
+                if (tab.cardAt > 0) offerSaveCard(tab)   // the page was left without a tap we recognised as Pay
                 if (tab === cur()) clearStuckPull()
                 tab.blocked.clear(); tab.hiddenCss = ""
                 tab.readable = false; tab.readerOn = false; if (tab === cur()) updateReaderBtn()
@@ -1073,6 +1107,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 if (tab.fresh) { tab.fresh = false; view.clearHistory() }
                 view.evaluateJavascript(DRAG_GUARD_JS, null)
                 detectReadable(tab)
+                view.evaluateJavascript(CARD_JS, null)            // already there when the WebView can run scripts at document start
                 view.evaluateJavascript(LOGIN_CAPTURE_JS, null)   // also in private tabs: filling works there, saving does not (see offerSaveLogin)
                 if (prefs.blockTrackers) view.evaluateJavascript(HIDE_JS, null)
                 if (prefs.hideCookies && cookieJs.isNotEmpty() && url.startsWith("http")) view.evaluateJavascript(cookieJs, null)
@@ -1092,6 +1127,8 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             @JavascriptInterface fun loginBlur() { runOnUiThread { loginPopup?.dismiss() } }
             @JavascriptInterface fun loginForm(url: String) { runOnUiThread { onLoginForm(tab, url) } }
             @JavascriptInterface fun loginSubmitted(url: String, user: String, pass: String) { runOnUiThread { offerSaveLogin(tab, url, user, pass) } }
+            @JavascriptInterface fun cardField(kind: String, value: String) { runOnUiThread { onCardField(tab, kind, value.take(100)) } }
+            @JavascriptInterface fun cardSubmit() { runOnUiThread { offerSaveCard(tab) } }
             @JavascriptInterface fun cosmetic(host: String, ids: String, classes: String, first: Int): String {
                 if (!prefs.blockTrackers || prefs.blockerOff(host)) return ""   // the per-site switch turns off page-element hiding too
                 return try {
@@ -1102,6 +1139,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         }, "mbNative")
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try { androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, DEFUSE_JS, setOf("*")) } catch (_: Exception) { }
+            try { androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, CARD_JS, setOf("*")) } catch (_: Exception) { }   // "*" = in payment iframes too
         }
         w.setOnTouchListener { _, ev -> if (ev.actionMasked == MotionEvent.ACTION_DOWN) { lastTouchAt = System.currentTimeMillis(); tab.restoreY = -1; refreshBlocked = false; refreshOutside = when (prefs.pullArea) { "top" -> ev.y > w.height / 3f; "bottom" -> ev.y < w.height * 2f / 3f; else -> false }; if (swipe.isRefreshing && w.progress >= 100) swipe.isRefreshing = false }; false }
         w.webChromeClient = object : WebChromeClient() {
@@ -2046,6 +2084,60 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                     Vault.upsert(this, existing?.optString("id"), origin, existing?.optString("name") ?: "", user, pass, existing?.optString("note") ?: "")
                     VaultSync.runAsync(this) { }
                     Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) { Toast.makeText(this, e.message ?: "Couldn't save", Toast.LENGTH_SHORT).show() }
+            }
+            .setNegativeButton("Not now", null).show()
+    }
+
+    // ---------- offer to save a payment card that was just used ----------
+    private val cardsAsked = HashSet<String>()   // cards already asked about since the app started: a retried payment must not ask again
+
+    private fun onCardField(t: Tab, kind: String, value: String) {
+        if (t.priv || prefs.passwordMode == "system") return
+        when (kind) {
+            "number" -> t.cardNumber = value
+            "name" -> t.cardHolder = value
+            "month" -> t.cardMonth = Vault.cardMonth(value)
+            "year" -> t.cardYear = Vault.cardYear(value)
+            "exp" -> { val (m, y) = Vault.cardExpiry(value); t.cardMonth = m; t.cardYear = y }
+            else -> return
+        }
+        t.cardAt = System.currentTimeMillis()
+    }
+
+    /** Asks once the number and the expiry date are both known; until then the fields stay collected. */
+    private fun offerSaveCard(t: Tab) {
+        if (t.cardAt > 0 && System.currentTimeMillis() - t.cardAt > 10 * 60_000L) t.clearCard()   // typed long ago, not this payment
+        val number = t.cardNumber; val month = t.cardMonth; val year = t.cardYear; val holder = t.cardHolder
+        if (number.isEmpty() || month.isEmpty() || year.isEmpty()) return
+        t.clearCard()
+        askSaveCard(number, holder, month, year)
+    }
+
+    private fun askSaveCard(number: String, holder: String, month: String, year: String) {
+        if (isFinishing || isDestroyed || Vault.sha("$number $month $year") in cardsAsked) return
+        if (!Vault.exists(this)) {
+            com.google.android.material.snackbar.Snackbar.make(findViewById(R.id.content), "Set up passwords to save cards on this phone", 8000)
+                .setAction("Set up") { startActivity(Intent(this, PasswordsActivity::class.java)) }.show()
+            return
+        }
+        Vault.tryAutoUnlock(this)
+        cardsAsked.add(Vault.sha("$number $month $year"))
+        if (!Vault.unlocked()) { unlockDialog { showSaveCard(number, holder, month, year) }; return }
+        showSaveCard(number, holder, month, year)
+    }
+
+    private fun showSaveCard(number: String, holder: String, month: String, year: String) {
+        val existing = Vault.findCard(number)
+        if (existing != null && Vault.cardMonth(existing.optString("expMonth")) == month && Vault.cardYear(existing.optString("expYear")) == year) return
+        AlertDialog.Builder(this)
+            .setTitle(if (existing != null) "Update saved card?" else "Save card?")
+            .setMessage("•••• ${number.takeLast(4)}  exp $month/$year" + (if (holder.isNotBlank()) "\n" + holder else "") + "\n\nThe security code is not saved.")
+            .setPositiveButton(if (existing != null) "Update" else "Save") { _, _ ->
+                try {
+                    Vault.saveCard(this, existing?.optString("id"), holder.ifBlank { existing?.optString("holder") ?: "" }, number, month, year, existing?.optString("cvv") ?: "")
+                    VaultSync.runAsync(this) { }
+                    Toast.makeText(this, "Card saved", Toast.LENGTH_SHORT).show()
                 } catch (e: Exception) { Toast.makeText(this, e.message ?: "Couldn't save", Toast.LENGTH_SHORT).show() }
             }
             .setNegativeButton("Not now", null).show()
