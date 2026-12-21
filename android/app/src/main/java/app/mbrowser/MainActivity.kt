@@ -87,8 +87,11 @@ class MainActivity : BaseActivity() {
         var paused = false                 // WebView.onPause() was called because the tab is in the background
         // a payment card being typed on this page, collected from every frame (see CARD_JS); only in memory, never for private tabs
         var cardNumber = ""; var cardHolder = ""; var cardMonth = ""; var cardYear = ""; var cardAt = 0L
+        val cardFrames = LinkedHashMap<String, CardFrame>()   // the frames of this page that can be filled, by the id each one made up
         fun clearCard() { cardNumber = ""; cardHolder = ""; cardMonth = ""; cardYear = ""; cardAt = 0L }
     }
+
+    class CardFrame(val origin: String, val proxy: androidx.webkit.JavaScriptReplyProxy)
 
     // Tells the app when a touch starts on a video, player, slider or scrolled inner list, so pulling down there does not refresh the page.
     private val LOGIN_CAPTURE_JS = """(function(){if(window.__mbLogin)return;window.__mbLogin=1;var last='';
@@ -101,7 +104,7 @@ class MainActivity : BaseActivity() {
       seen();setTimeout(seen,800);setTimeout(seen,2500);document.addEventListener('focusin',function(e){if(e.target&&e.target.tagName==='INPUT')seen();},true);
       try{var mo=new MutationObserver(function(){clearTimeout(window.__mbSeen);window.__mbSeen=setTimeout(seen,400);});mo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
       function okField(el){return el&&el.tagName==='INPUT'&&['text','email','tel','password','search',''].indexOf((el.type||'').toLowerCase())>-1&&el.offsetParent!==null;}
-      document.addEventListener('focusin',function(e){var el=e.target;if(!okField(el))return;
+      document.addEventListener('focusin',function(e){var el=e.target;if(!okField(el)||(window.__mbIsCard&&window.__mbIsCard(el)))return;
         if(el.type!=='password'&&!document.querySelector('input[type=password]')&&!/user|email|login|account/i.test((el.name||'')+(el.id||'')+(el.autocomplete||'')))return;
         var r=el.getBoundingClientRect(),d=window.devicePixelRatio||1;try{mbNative.loginFocus(location.href,r.left*d,r.top*d,r.bottom*d,r.width*d);}catch(x){}},true);
       document.addEventListener('focusout',function(){clearTimeout(window.__mbBlur);window.__mbBlur=setTimeout(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){try{mbNative.loginBlur();}catch(x){}}},300);},true);
@@ -111,22 +114,25 @@ class MainActivity : BaseActivity() {
     // Notices a payment card being typed, in every frame: shops mostly show the card fields inside a payment company's iframe
     // (Stripe, Shopify, Adyen, Braintree), often one iframe per field, with the Pay button in the page around it. So each frame
     // only reports the fields it has, and the app puts them together (cardField) and asks when Pay is tapped (cardSubmit).
-    // The security code is never read.
+    // The security code is never read for saving.
+    // Filling goes the other way: a tapped card field reports itself over the mbCard channel (a WebView message listener, which can
+    // answer one frame, unlike evaluateJavascript), and after a card is picked the frames of that same site are asked which
+    // fields they have and get only those.
     private val CARD_JS = """(function(){if(window.__mbCard)return;window.__mbCard=1;
       function hint(el){var l='';try{l=[].map.call(el.labels||[],function(x){return x.textContent;}).join(' ');}catch(e){}
         return [el.getAttribute('autocomplete'),el.name,el.id,el.getAttribute('data-fieldtype'),el.getAttribute('aria-label'),el.placeholder,l].join(' ').toLowerCase();}
       function luhn(n){var s=0;for(var i=0;i<n.length;i++){var d=+n.charAt(n.length-1-i);if(i%2){d*=2;if(d>9)d-=9;}s+=d;}return s%10===0;}
       function kind(el){var ac=(el.getAttribute('autocomplete')||'').toLowerCase(),h=hint(el);
-        if(/cc-csc/.test(ac))return '';
+        if(/cc-csc/.test(ac))return 'cvc';
         if(/cc-number/.test(ac))return 'number';if(/cc-exp-month/.test(ac))return 'month';if(/cc-exp-year/.test(ac))return 'year';
         if(/cc-exp/.test(ac))return 'exp';if(/cc-(given-|family-)?name/.test(ac))return /given|family/.test(ac)?'':'name';
-        if(/cvc|cvv|csc|security.?code|verification/.test(h))return '';
+        if(/cvc|cvv|csc|security.?code|verification/.test(h))return 'cvc';
         if(/gift|loyalty|coupon|voucher|\bmember/.test(h))return '';
-        if(/exp|valid (thru|until)|mm ?\/ ?(yy|aa|jj)/.test(h)){if(/month/.test(h)&&!/year/.test(h))return 'month';if(/year/.test(h)&&!/month/.test(h))return 'year';return 'exp';}
+        if(/expir|\bexp\b|(cc|card).?exp|exp[ _.-]?(date|month|mon|year|mm|yy|m|y)\b|valid (thru|until)|mm ?\/ ?(yy|aa|jj)/.test(h)){if(/month/.test(h)&&!/year/.test(h))return 'month';if(/year/.test(h)&&!/month/.test(h))return 'year';return 'exp';}
         if(/card.?holder|name.?on.?card|card.?name|holder.?name/.test(h))return 'name';
         if(/card.?(number|num|no)\b|(cc|credit|debit).?(card)?.?(number|num|no)\b|cardnumber|ccnum/.test(h)||el.name==='number'||el.id==='number')return 'number';
         return '';}
-      function read(el){if(!el||(el.tagName!=='INPUT'&&el.tagName!=='SELECT'))return;var v=(el.value||'').trim();if(!v)return;var k=kind(el);if(!k)return;
+      function read(el){if(!el||(el.tagName!=='INPUT'&&el.tagName!=='SELECT'))return;var v=(el.value||'').trim();if(!v)return;var k=kind(el);if(!k||k==='cvc')return;
         if(k==='number'){v=v.replace(/[ -]/g,'');if(!/^[2-6][0-9]{12,18}${'$'}/.test(v)||!luhn(v))return;}
         else if(k==='month'&&el.tagName==='SELECT'&&!/^[0-9]{1,2}${'$'}/.test(v)){var o=el.options[el.selectedIndex],m=o&&/[0-9]{1,2}/.exec(o.text);if(!m)return;v=m[0];}
         try{mbNative.cardField(k,v);}catch(e){}}
@@ -137,7 +143,39 @@ class MainActivity : BaseActivity() {
       document.addEventListener('submit',sent,true);
       document.addEventListener('click',function(e){var t=target(e);var b=t&&t.closest&&t.closest('button,input[type=submit],input[type=button],[role=button],a');if(!b)return;
         if((b.type==='submit'&&b.form)||/\b(pay|buy|order|purchase|checkout|donate|subscribe|continue|confirm|next|(add|save|use)( \w+)? card)\b/i.test((b.innerText||b.value||b.getAttribute('aria-label')||'').slice(0,80)))sent();},true);
-      document.addEventListener('keydown',function(e){var t=target(e);if(e.key==='Enter'&&t&&t.tagName==='INPUT'&&kind(t))sent();},true);})();"""
+      document.addEventListener('keydown',function(e){var t=target(e);if(e.key==='Enter'&&t&&t.tagName==='INPUT'&&kind(t))sent();},true);
+      window.__mbIsCard=isCard;
+      var ch=window.mbCard;if(!ch)return;var id=Math.random().toString(36).slice(2)+Date.now().toString(36),near=null,sub=window!==window.top;
+      function say(o){o.id=id;try{ch.postMessage(JSON.stringify(o));}catch(e){}}
+      function vis(el){return el.getClientRects().length>0&&!el.disabled&&!el.readOnly&&el.type!=='hidden';}
+      function all(){var a=[].slice.call(document.querySelectorAll('input,select')),r=near&&near.getRootNode&&near.getRootNode();
+        if(r&&r!==document&&r.querySelectorAll)a=a.concat([].slice.call(r.querySelectorAll('input,select')));return a.filter(vis);}
+      // a name, date or code field counts only beside a card number, or alone in a frame, so other forms do not bring up the cards
+      function isCard(el){var k=kind(el);if(!k)return false;if(k==='number'||/cc-/.test(el.getAttribute('autocomplete')||''))return true;
+        near=el;return window!==window.top||all().some(function(x){return kind(x)==='number';});}
+      function put(el,v){var d=Object.getOwnPropertyDescriptor((el.tagName==='SELECT'?HTMLSelectElement:HTMLInputElement).prototype,'value');d.set.call(el,v);
+        el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));el.dispatchEvent(new Event('change',{bubbles:true,composed:true}));}
+      function pick(el,k,c){var o=[].slice.call(el.options),f;
+        if(k==='exp')f=o.filter(function(x){var n=(x.text.match(/[0-9]+/g)||[]);return n.length===2&&+n[0]===+c.month&&n[1].slice(-2)===c.year.slice(-2);})[0];
+        else if(k==='year')f=o.filter(function(x){return x.text.trim()===c.year||x.text.trim()===c.year.slice(-2)||x.value===c.year||x.value===c.year.slice(-2);})[0];
+        else if(k==='month'){var m=+c.month,names=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+          f=o.filter(function(x){var n=/[0-9]+/.exec(x.text);return n&&+n[0]===m;})[0]||o.filter(function(x){return x.text.trim().toLowerCase().indexOf(names[m-1])===0;})[0]||o.filter(function(x){return x.value!==''&&+x.value===m;})[0];}
+        if(f)put(el,f.value);}
+      function fill(c){all().forEach(function(el){var k=kind(el),h=((el.placeholder||'')+' '+hint(el)).toLowerCase(),v='';
+        if(!k||((k==='month'||k==='exp')&&!c.month)||((k==='year'||k==='exp')&&!c.year))return;
+        if(el.tagName==='SELECT')return pick(el,k,c);
+        if(k==='number')v=c.number;else if(k==='name')v=c.name;else if(k==='cvc')v=c.cvc;else if(k==='month')v=c.month;
+        else if(k==='year')v=el.maxLength===2||(/yy/.test(h)&&!/yyyy/.test(h))?c.year.slice(-2):c.year;
+        else if(k==='exp')v=el.type==='month'?c.year+'-'+c.month:c.month+'/'+(/yyyy/.test(h)?c.year:c.year.slice(-2));
+        if(v)put(el,v);});}
+      ch.onmessage=function(e){var m;try{m=JSON.parse(e.data);}catch(x){return;}
+        if(m.ask){var have={};all().forEach(function(el){var k=kind(el);if(k)have[k]=1;});say({t:'have',have:Object.keys(have)});}
+        else if(m.fill)fill(m.fill);};
+      document.addEventListener('focusin',function(e){var el=target(e);if(!el||el.tagName!=='INPUT'||!vis(el)||!isCard(el))return;near=el;
+        var r=el.getBoundingClientRect(),d=window.devicePixelRatio||1;say({t:'focus',x:r.left*d,top:r.top*d,bottom:r.bottom*d,w:r.width*d});},true);
+      document.addEventListener('focusout',function(){setTimeout(function(){var a=document.activeElement;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;
+        if(!document.hasFocus()||!a||a.tagName!=='INPUT'||!isCard(a))say({t:'blur'});},300);},true);
+      say({t:'hi'});})();"""
     // a small cast button floated over the video that is playing
     private val CAST_JS = """(function(){if(window.__mbCast)return;window.__mbCast=1;
 var until=0;function wake(){until=Date.now()+3000;tick()}
@@ -1124,7 +1162,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             @JavascriptInterface fun defuse(host: String): String = org.json.JSONArray(AdBlock.scriptDefuse(host)).toString()
             @JavascriptInterface fun cast() { runOnUiThread { castAction(tab) } }
             @JavascriptInterface fun loginFocus(url: String, x: Float, top: Float, bottom: Float, w: Float) { runOnUiThread { showLoginPopup(tab, url, x.toInt(), top.toInt(), bottom.toInt(), w.toInt()) } }
-            @JavascriptInterface fun loginBlur() { runOnUiThread { loginPopup?.dismiss() } }
+            @JavascriptInterface fun loginBlur() { runOnUiThread { if (cardPopupId.isEmpty()) loginPopup?.dismiss() } }
             @JavascriptInterface fun loginForm(url: String) { runOnUiThread { onLoginForm(tab, url) } }
             @JavascriptInterface fun loginSubmitted(url: String, user: String, pass: String) { runOnUiThread { offerSaveLogin(tab, url, user, pass) } }
             @JavascriptInterface fun cardField(kind: String, value: String) { runOnUiThread { onCardField(tab, kind, value.take(100)) } }
@@ -1137,11 +1175,18 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 } catch (_: Exception) { "" }
             }
         }, "mbNative")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            try {
+                WebViewCompat.addWebMessageListener(w, "mbCard", setOf("*")) { _, msg, origin, main, proxy ->
+                    try { onCardMessage(tab, org.json.JSONObject(msg.data ?: ""), origin.toString(), main, proxy) } catch (_: Exception) { }
+                }
+            } catch (_: Exception) { }
+        }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try { androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, DEFUSE_JS, setOf("*")) } catch (_: Exception) { }
             try { androidx.webkit.WebViewCompat.addDocumentStartJavaScript(w, CARD_JS, setOf("*")) } catch (_: Exception) { }   // "*" = in payment iframes too
         }
-        w.setOnTouchListener { _, ev -> if (ev.actionMasked == MotionEvent.ACTION_DOWN) { lastTouchAt = System.currentTimeMillis(); tab.restoreY = -1; refreshBlocked = false; refreshOutside = when (prefs.pullArea) { "top" -> ev.y > w.height / 3f; "bottom" -> ev.y < w.height * 2f / 3f; else -> false }; if (swipe.isRefreshing && w.progress >= 100) swipe.isRefreshing = false }; false }
+        w.setOnTouchListener { _, ev -> if (ev.actionMasked == MotionEvent.ACTION_DOWN) { lastTouchAt = System.currentTimeMillis(); lastTouchX = ev.x.toInt(); lastTouchY = ev.y.toInt(); tab.restoreY = -1; refreshBlocked = false; refreshOutside = when (prefs.pullArea) { "top" -> ev.y > w.height / 3f; "bottom" -> ev.y < w.height * 2f / 3f; else -> false }; if (swipe.isRefreshing && w.progress >= 100) swipe.isRefreshing = false }; false }
         w.webChromeClient = object : WebChromeClient() {
             // window.open from a tap (Google / PayPal sign-in popups): a real tab that keeps its opener, so the page can hear back from it
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message): Boolean {
@@ -2143,6 +2188,77 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
             .setNegativeButton("Not now", null).show()
     }
 
+    // ---------- fill a saved card ----------
+    private var lastTouchX = 0
+    private var lastTouchY = 0
+    private var cardPopupId = ""                       // the frame whose field the list on screen belongs to; empty = a login list
+    private var fillCard: org.json.JSONObject? = null  // the card that was picked, for the few seconds in which frames may ask for it
+    private var fillOrigin = ""
+    private var fillTab: Tab? = null
+    private var fillAt = 0L
+    private val fillAsked = HashSet<String>()
+
+    /** [origin] comes from the WebView, not from the page, so it can be trusted; everything in [m] is the page's word. */
+    private fun onCardMessage(t: Tab, m: org.json.JSONObject, origin: String, main: Boolean, proxy: androidx.webkit.JavaScriptReplyProxy) {
+        val id = m.optString("id").take(40)
+        if (id.isEmpty()) return
+        when (m.optString("t")) {
+            "hi" -> {
+                if (main) t.cardFrames.clear()   // a new page
+                if (t.cardFrames.size >= 60) t.cardFrames.remove(t.cardFrames.keys.first())
+                t.cardFrames[id] = CardFrame(origin, proxy)
+            }
+            "blur" -> if (id == cardPopupId) { loginPopup?.dismiss(); cardPopupId = "" }
+            "focus" -> {
+                t.cardFrames[id] = CardFrame(origin, proxy)
+                val gap = (28 * resources.displayMetrics.density).toInt()
+                // a frame does not know where it is on the page, so there the list goes by the tap
+                if (main) showCardPopup(t, id, m.optInt("x"), m.optInt("top"), m.optInt("bottom"), m.optInt("w"))
+                else showCardPopup(t, id, lastTouchX - gap * 2, lastTouchY - gap, lastTouchY + gap, 0)
+            }
+            "have" -> {
+                val c = fillCard ?: return
+                if (t !== fillTab || origin != fillOrigin || System.currentTimeMillis() - fillAt > 3000 || !fillAsked.remove(id)) return
+                val a = m.optJSONArray("have") ?: return
+                val have = (0 until a.length()).map { a.optString(it) }
+                val out = org.json.JSONObject()
+                if ("number" in have) out.put("number", c.optString("number").filter(Char::isDigit))
+                if ("name" in have) out.put("name", c.optString("holder"))
+                if ("month" in have || "exp" in have) out.put("month", Vault.cardMonth(c.optString("expMonth")))
+                if ("year" in have || "exp" in have) out.put("year", Vault.cardYear(c.optString("expYear")))
+                if ("cvc" in have) out.put("cvc", c.optString("cvv"))
+                if (out.length() > 0) proxy.postMessage(org.json.JSONObject().put("fill", out).toString())
+            }
+        }
+    }
+
+    /** The saved cards under a card field. Only on https pages, and nothing at all when no card is saved. */
+    private fun showCardPopup(t: Tab, id: String, x: Int, top: Int, bottom: Int, w: Int) {
+        val frame = t.cardFrames[id] ?: return
+        if (prefs.passwordMode == "system" || t !== cur() || t.home || !frame.origin.startsWith("https://") || !t.url.startsWith("https://") || !Vault.exists(this)) return
+        Vault.tryAutoUnlock(this)
+        val rows = if (!Vault.unlocked()) listOf(Row("Unlock to fill a card", "Your saved cards", R.drawable.ic_card) { unlockDialog { showCardPopup(t, id, x, top, bottom, w) } })
+        else Vault.listCards().map { c ->
+            Row("•••• " + c.optString("number").filter(Char::isDigit).takeLast(4),
+                listOf(c.optString("holder"), "exp ${c.optString("expMonth")}/${c.optString("expYear")}").filter { it.isNotBlank() }.joinToString("  "), R.drawable.ic_card) { sendCard(t, frame.origin, c) }
+        }
+        if (rows.isEmpty()) return
+        loginPopup?.dismiss()
+        showFieldPopup(t, rows, x, top, bottom, w)
+        cardPopupId = id
+    }
+
+    /** Asks the frames of the site whose field was tapped what they have; each answer gets just those fields (see "have"). */
+    private fun sendCard(t: Tab, origin: String, card: org.json.JSONObject) {
+        if (t !== cur()) return
+        fillCard = card; fillOrigin = origin; fillTab = t; fillAt = System.currentTimeMillis(); fillAsked.clear()
+        for ((id, f) in t.cardFrames.toList()) if (f.origin == origin) {
+            fillAsked.add(id)
+            try { f.proxy.postMessage("{\"ask\":1}") } catch (_: Exception) { }
+        }
+        ui.postDelayed({ if (System.currentTimeMillis() - fillAt >= 3000) { fillCard = null; fillTab = null; fillAsked.clear() } }, 3100)
+    }
+
     // ---------- unlock prompt when a login page needs the passwords ----------
     private var offeredFor = ""
 
@@ -2166,12 +2282,9 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
 
     /** The saved-logins list under a username or password field, like other password managers show. Works in private tabs too. */
     private fun showLoginPopup(t: Tab, url: String, x: Int, top: Int, bottom: Int, w: Int) {
-        loginPopup?.dismiss()
+        loginPopup?.dismiss(); cardPopupId = ""
         if (prefs.passwordMode == "system" || t !== cur() || t.home) return   // the Android autofill service handles it
-        val d = resources.displayMetrics.density
-        fun px(v: Int) = (v * d).toInt()
         val origin = Vault.originOf(url)
-        data class Row(val title: String, val sub: String, val icon: Int, val run: () -> Unit)
         val rows = ArrayList<Row>()
         if (!Vault.exists(this)) rows.add(Row("Set up passwords", "Save logins on this phone", R.drawable.ic_key) { startActivity(Intent(this, PasswordsActivity::class.java)) })
         else {
@@ -2183,6 +2296,15 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 rows.add(Row("Go to my vault", "All saved passwords", R.drawable.ic_key) { startActivity(Intent(this, PasswordsActivity::class.java)) })
             }
         }
+        showFieldPopup(t, rows, x, top, bottom, w)
+    }
+
+    private class Row(val title: String, val sub: String, val icon: Int, val run: () -> Unit)
+
+    /** A list under a field of the page; the position is in the page's own pixels. */
+    private fun showFieldPopup(t: Tab, rows: List<Row>, x: Int, top: Int, bottom: Int, w: Int) {
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
         val col = LinearLayout(this); col.orientation = LinearLayout.VERTICAL
         val bg = GradientDrawable(); bg.cornerRadius = px(10).toFloat(); bg.setColor(tc(R.attr.mbCard)); bg.setStroke(px(1), tc(R.attr.mbLine))
         col.background = bg; col.elevation = px(8).toFloat()
