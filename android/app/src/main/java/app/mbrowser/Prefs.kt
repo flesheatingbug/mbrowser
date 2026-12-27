@@ -189,6 +189,9 @@ class Prefs(ctx: Context) {
     var hideBarsOnScroll: Boolean
         get() = bool("hideBarsOnScroll", true)
         set(v) = putB("hideBarsOnScroll", v)
+    var scrollTopButton: Boolean
+        get() = bool("scrollTopButton", true)
+        set(v) = putB("scrollTopButton", v)
     var pullRefresh: Boolean
         get() = bool("pullRefresh", true)
         set(v) = putB("pullRefresh", v)

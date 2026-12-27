@@ -512,6 +512,7 @@ class SettingsActivity : BaseActivity() {
         switchRow("Beta features", "Shows features still being tested, such as casting to a TV. Off by default", { prefs.beta }, { prefs.beta = it })
         switchRow("Load tabs only when opened", "After a restart, tabs wait until you switch to them (saves data and battery). Off: all load at once", { prefs.lazyTabs }, { prefs.lazyTabs = it })
         switchRow("Hide bars while scrolling", "The address bar and toolbar slide away as you read down a page", { prefs.hideBarsOnScroll }, { prefs.hideBarsOnScroll = it })
+        switchRow("Scroll to top button", "An up arrow appears when you scroll back up on a long page. Tap it to go to the top", { prefs.scrollTopButton }, { prefs.scrollTopButton = it })
         switchRow("Pull down to refresh", "Off if it gets in the way of pages with their own drag gestures", { prefs.pullRefresh }, { prefs.pullRefresh = it })
         choiceRow("Pull-to-refresh area", listOf("Full screen", "Top of screen", "Bottom of screen"),
             { listOf("full", "top", "bottom").indexOf(prefs.pullArea).coerceAtLeast(0) },

@@ -221,6 +221,19 @@
                 android:layout_height="match_parent" />
         </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
 
+        <ImageButton
+            android:id="@+id/toTop"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="16dp"
+            android:background="@drawable/bg_to_top"
+            android:contentDescription="Scroll to top"
+            android:rotation="-90"
+            android:src="@drawable/ic_forward"
+            android:tint="?attr/mbText"
+            android:visibility="gone" />
+
         <FrameLayout
             android:id="@+id/switcher"
             android:layout_width="match_parent"

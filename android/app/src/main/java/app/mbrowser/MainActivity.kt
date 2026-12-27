@@ -245,6 +245,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
     private lateinit var pillFill: PillProgress
     private lateinit var container: FrameLayout
     private lateinit var swipe: SwipeRefreshLayout
+    private lateinit var toTop: View
     private lateinit var stopSpin: Runnable
     private lateinit var switcher: View
     private lateinit var switcherList: RecyclerView
@@ -374,6 +375,8 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 swipe.postDelayed(stopSpin, 6000)
             } else swipe.isRefreshing = false
         }
+        toTop = findViewById(R.id.toTop)
+        toTop.setOnClickListener { scrollToTop() }
         findViewById<View>(R.id.appLogo).setOnClickListener { showMenu(it) }
         applyLogo()
         switcher = findViewById(R.id.switcher)
@@ -996,7 +999,42 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         findViewById<android.widget.ImageView?>(R.id.btnReloadBar)?.setImageResource(res)
     }
 
+    // ---- the "scroll to top" button: the phone's version of clicking the active tab on the desktop ----
+    private var topAcc = 0
+    private val topTimeout = Runnable { hideToTop() }
+
+    /** Shows the button when the reader scrolls back up from more than two screens down; scrolling on, or a short wait, hides it. */
+    private fun updateToTop(y: Int, dy: Int) {
+        if (!prefs.scrollTopButton || y < 2 * container.height) { hideToTop(); return }
+        if ((dy > 0) != (topAcc > 0)) topAcc = 0
+        topAcc += dy
+        if (topAcc > dp(16)) hideToTop()
+        else if (topAcc < -dp(48)) {
+            if (toTop.visibility != View.VISIBLE) {
+                toTop.alpha = 0f; toTop.visibility = View.VISIBLE
+                toTop.animate().alpha(1f).setDuration(120).start()
+            }
+            ui.removeCallbacks(topTimeout); ui.postDelayed(topTimeout, 2500)
+        }
+    }
+
+    private fun hideToTop() {
+        topAcc = 0
+        ui.removeCallbacks(topTimeout)
+        toTop.animate().cancel()
+        toTop.visibility = View.GONE
+    }
+
+    private fun scrollToTop() {
+        hideToTop()
+        val t = cur() ?: return
+        if (t.home) return
+        t.restoreY = -1   // a page still being put back at its old spot must not jump down again
+        t.web.evaluateJavascript("window.scrollTo({top:0,behavior:'smooth'})", null)
+    }
+
     private fun onPageScroll(y: Int, oldY: Int) {
+        updateToTop(y, y - oldY)
         if (!prefs.hideBarsOnScroll) { setBars(true); return }
         if (android.os.SystemClock.uptimeMillis() - barsToggledAt < 600) return   // ignore the page resizing as the bars move
         if (y <= dp(8)) { setBars(true); return }
@@ -1468,6 +1506,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
     }
 
     private fun render() {
+        hideToTop()
         loginPopup?.dismiss()
         swipe.isRefreshing = false
         clearStuckPull()
@@ -1548,6 +1587,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
 
     private fun toggleReader(tab: Tab) {
         if (readerJs.isEmpty()) return
+        hideToTop()
         tab.web.evaluateJavascript(readerJs + ";window.__mbReader.toggle()") { r ->
             when (r?.trim('"')) {
                 "on" -> tab.readerOn = true
@@ -1581,6 +1621,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
 
     // ---------- tab switcher ----------
     private fun showSwitcher() {
+        hideToTop()
         cur()?.let { if (!it.home) capture(it, 360)?.let { b -> it.thumb = b } }
         switcherMode = if (cur()?.priv == true) 1 else 0
         switcherQuery = ""

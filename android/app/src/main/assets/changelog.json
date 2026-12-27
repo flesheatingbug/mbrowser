@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-27",
+    "items": [
+      "Android: scroll to top. On a long page, scroll up a little and an up arrow appears at the bottom; tap it to go to the top. It can be turned off in Settings (Scroll to top button)."
+    ]
+  },
+  {
     "date": "2026-12-21",
     "items": [
       "Android: offers to save a payment card after you use it on a site, also when the card fields sit in a payment company's frame (Stripe, Shopify and others). The security code is not saved, and private tabs never ask.",
