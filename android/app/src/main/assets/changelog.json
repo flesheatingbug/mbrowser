@@ -1,5 +1,11 @@
 [
   {
+    "date": "2026-12-28",
+    "items": [
+      "Android: home network mode no longer breaks Dockhand updates. Container updates and stack installs used to stop halfway with \"Job poll failed: HTTP 400\" once one of its live update streams ended."
+    ]
+  },
+  {
     "date": "2026-12-27",
     "items": [
       "Android: scroll to top. On a long page, scroll up a little and an up arrow appears at the bottom; tap it to go to the top. It can be turned off in Settings (Scroll to top button)."

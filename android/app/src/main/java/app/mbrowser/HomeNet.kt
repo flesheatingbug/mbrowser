@@ -254,14 +254,52 @@ object HomeNet {
         val s = Socket(); s.connect(InetSocketAddress(host, port), 10000); return s
     }
 
-    private fun pipe(a: Socket, b: Socket) {
-        fun copy(from: Socket, to: Socket) {
-            try { val buf = ByteArray(16384); val i = from.getInputStream(); val o = to.getOutputStream()
-                while (true) { val n = i.read(buf); if (n < 0) break; o.write(buf, 0, n); o.flush() } } catch (_: Exception) { }
+    /** Copies both ways until either side closes. With [fixHead] the first response head from [b] gets `Connection: close` (see [fixResponseHead]). */
+    private fun pipe(a: Socket, b: Socket, fixHead: Boolean = false) {
+        fun copy(from: Socket, to: Socket, fix: Boolean) {
+            try {
+                val buf = ByteArray(16384); val i = from.getInputStream(); val o = to.getOutputStream()
+                var head: java.io.ByteArrayOutputStream? = if (fix) java.io.ByteArrayOutputStream() else null
+                while (true) {
+                    val n = i.read(buf); if (n < 0) break
+                    val h = head
+                    if (h == null) { o.write(buf, 0, n); o.flush(); continue }
+                    h.write(buf, 0, n)
+                    val all = h.toByteArray()
+                    val end = indexOfHeadEnd(all)
+                    if (end < 0 && all.size <= 65536) continue
+                    o.write(if (end < 0) all else fixResponseHead(all, end)); o.flush()
+                    head = null
+                }
+            } catch (_: Exception) { }
             try { a.close() } catch (_: Exception) { }; try { b.close() } catch (_: Exception) { }
         }
-        pool.execute { copy(b, a) }
-        copy(a, b)
+        pool.execute { copy(b, a, fixHead) }
+        copy(a, b, false)
+    }
+
+    private fun indexOfHeadEnd(d: ByteArray): Int {
+        for (k in 0..d.size - 4) if (d[k] == 13.toByte() && d[k + 1] == 10.toByte() && d[k + 2] == 13.toByte() && d[k + 3] == 10.toByte()) return k
+        return -1
+    }
+
+    /**
+     * A plain-http request goes upstream with `Connection: close` and the rest is a raw pipe, so the WebView must not
+     * reuse its proxy connection: the next request would reach the site itself in proxy form (`GET http://host/...`),
+     * which Node answers with 400. Sites can still answer `Connection: keep-alive` (SvelteKit's event streams do), and
+     * Dockhand's job polling then failed with "HTTP 400" once a stream ended. So the response says `Connection: close`.
+     */
+    internal fun fixResponseHead(d: ByteArray, end: Int): ByteArray {
+        val head = String(d, 0, end, Charsets.ISO_8859_1).split("\r\n")
+        if (head[0].split(' ').getOrNull(1) == "101") return d
+        val sb = StringBuilder(head[0]).append("\r\n")
+        for (l in head.drop(1)) {
+            val n = l.substringBefore(':').trim().lowercase()
+            if (n.isEmpty() || n == "connection" || n == "keep-alive" || n == "proxy-connection") continue
+            sb.append(l).append("\r\n")
+        }
+        sb.append("Connection: close\r\n\r\n")
+        return sb.toString().toByteArray(Charsets.ISO_8859_1) + d.copyOfRange(end + 4, d.size)
     }
 
     private fun fail(o: OutputStream, msg: String) {
@@ -273,6 +311,7 @@ object HomeNet {
     private fun handle(client: Socket) {
         try {
             client.soTimeout = 30000
+            client.tcpNoDelay = true
             val cin = client.getInputStream(); val cout = client.getOutputStream()
             val head = readHead(cin) ?: return
             client.soTimeout = 0
@@ -299,8 +338,8 @@ object HomeNet {
                 sb.append(l).append("\r\n")
             }
             sb.append(if (keepUpgrade) "Connection: Upgrade\r\n\r\n" else "Connection: close\r\n\r\n")
-            up.getOutputStream().write(sb.toString().toByteArray()); up.getOutputStream().flush()
-            pipe(client, up)
+            up.getOutputStream().write(sb.toString().toByteArray(Charsets.ISO_8859_1)); up.getOutputStream().flush()
+            pipe(client, up, fixHead = true)
         } catch (e: Exception) {
             Log.w("HomeNet", "proxy: " + e.message)
             try { client.close() } catch (_: Exception) { }

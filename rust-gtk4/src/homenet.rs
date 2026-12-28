@@ -563,7 +563,7 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
         match open(&cfg, &host, port) {
             Ok((up, left)) => {
                 if c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_ok() {
-                    pipe(c, up, rest, left);
+                    pipe_fixed(c, up, rest, left, false);
                 }
             }
             Err(e) => bad_gateway(&mut c, &e),
@@ -600,7 +600,7 @@ fn handle(mut c: TcpStream, cfg: Option<Cfg>) {
         Ok((up, left)) => {
             let mut first = out.into_bytes();
             first.extend_from_slice(&rest);
-            pipe(c, up, first, left);
+            pipe_fixed(c, up, first, left, true);
         }
         Err(e) => bad_gateway(&mut c, &e),
     }
@@ -678,7 +678,7 @@ fn socks5(mut c: TcpStream, cfg: Option<Cfg>) {
     match open(&cfg, &host, port) {
         Ok((up, left)) => {
             if c.write_all(&OK).is_ok() {
-                pipe(c, up, vec![], left);
+                pipe_fixed(c, up, vec![], left, false);
             }
         }
         Err(e) => {
@@ -792,8 +792,62 @@ fn upgraded<S: Read>(s: &mut S) -> Result<Vec<u8>, String> {
     Err(j["error"].as_str().map(|s| s.to_string()).unwrap_or(format!("The sync server refused the tunnel (HTTP {code}).")))
 }
 
-/// Copies both ways until either side closes, then closes both.
-fn pipe(mut c: TcpStream, up: Up, to_up: Vec<u8>, to_client: Vec<u8>) {
+/// Rewrites the first response head that passes through it to `Connection: close`.
+/// A plain-HTTP request is sent upstream with `Connection: close`, and everything after it is a raw pipe, so the
+/// browser must not reuse its proxy connection for another request: that one would reach the site itself in proxy
+/// form (`GET http://host/...`). Node answers such a request with 400, and a site may still answer
+/// `Connection: keep-alive` (SvelteKit's event streams do), which made Dockhand's job polling fail with HTTP 400.
+struct HeadFix(Option<Vec<u8>>);
+
+impl HeadFix {
+    fn feed(&mut self, d: &[u8]) -> Vec<u8> {
+        let Some(buf) = self.0.as_mut() else { return d.to_vec() };
+        buf.extend_from_slice(d);
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            if buf.len() > 65536 {
+                return self.0.take().unwrap_or_default();
+            }
+            return vec![];
+        };
+        let buf = self.0.take().unwrap_or_default();
+        fix_response_head(&buf[..end + 4], &buf[end + 4..])
+    }
+}
+
+fn fix_response_head(head: &[u8], rest: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status = lines.next().unwrap_or("");
+    if status.split(' ').nth(1) == Some("101") {
+        let mut out = head.to_vec();
+        out.extend_from_slice(rest);
+        return out;
+    }
+    // copy byte for byte (header values may hold non-UTF-8 bytes), leaving out the connection headers
+    let mut out = Vec::with_capacity(head.len() + rest.len() + 20);
+    let mut pos = 0;
+    for (i, line) in head[..head.len() - 2].split(|&b| b == b'\n').enumerate() {
+        let full = &head[pos..pos + line.len() + 1];
+        pos += line.len() + 1;
+        if i > 0 {
+            let name = line.split(|&b| b == b':').next().unwrap_or(b"").trim_ascii().to_ascii_lowercase();
+            if name.is_empty() || name == b"connection" || name == b"keep-alive" || name == b"proxy-connection" {
+                continue;
+            }
+        }
+        out.extend_from_slice(full);
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(rest);
+    out
+}
+
+/// Copies both ways until either side closes, then closes both. With `fix` the response head is rewritten by `HeadFix`.
+fn pipe_fixed(mut c: TcpStream, up: Up, to_up: Vec<u8>, mut to_client: Vec<u8>, fix: bool) {
+    let mut hf = HeadFix(fix.then(Vec::new));
+    if fix {
+        to_client = hf.feed(&to_client);
+    }
     if !to_client.is_empty() && c.write_all(&to_client).is_err() {
         return;
     }
@@ -810,7 +864,17 @@ fn pipe(mut c: TcpStream, up: Up, to_up: Vec<u8>, to_client: Vec<u8>) {
                 let _ = u_write.shutdown(Shutdown::Both);
                 if let Ok(c2) = c2 { let _ = c2.shutdown(Shutdown::Both); }
             });
-            let _ = std::io::copy(&mut u, &mut c);
+            let mut buf = vec![0u8; 16384];
+            loop {
+                let n = match u.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let out = hf.feed(&buf[..n]);
+                if !out.is_empty() && c.write_all(&out).is_err() {
+                    break;
+                }
+            }
             let _ = c.shutdown(Shutdown::Both);
             if let Ok(u2) = u2 { let _ = u2.shutdown(Shutdown::Both); }
             let _ = t.join();
@@ -856,7 +920,8 @@ fn pipe(mut c: TcpStream, up: Up, to_up: Vec<u8>, to_client: Vec<u8>) {
                 match r {
                     Ok(0) => break,
                     Ok(n) => {
-                        if c.write_all(&buf[..n]).is_err() {
+                        let out = hf.feed(&buf[..n]);
+                        if !out.is_empty() && c.write_all(&out).is_err() {
                             break;
                         }
                     }
@@ -924,6 +989,18 @@ fn is_home(host: &str, ranges: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn response_head_fix() {
+        let mut f = HeadFix(Some(vec![]));
+        assert!(f.feed(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConn").is_empty());
+        let out = f.feed(b"ection: keep-alive\r\nKeep-Alive: timeout=5\r\nX-A: \xe9\r\n\r\ndata: 1\n\n");
+        assert_eq!(out, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-A: \xe9\r\nConnection: close\r\n\r\ndata: 1\n\n".to_vec());
+        assert_eq!(f.feed(b"more"), b"more".to_vec());
+        let mut f = HeadFix(Some(vec![]));
+        let up = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n\x81";
+        assert_eq!(f.feed(up), up.to_vec());
+    }
+
     #[test]
     fn home_rules() {
         assert!(is_home("192.168.1.1", ""));
