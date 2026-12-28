@@ -459,6 +459,7 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 val t = cur()
                 when {
                     customView != null -> exitFullScreen()
+                    urlPopup != null -> urlPopup?.dismiss()
                     switcher.visibility == View.VISIBLE -> hideSwitcher()
                     findViewById<View>(R.id.findBar).visibility == View.VISIBLE -> closeFind()
                     t != null && t.readerOn -> toggleReader(t)
@@ -846,26 +847,34 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
         }
     }
 
-    private var urlPopup: android.widget.PopupMenu? = null
-    /** Selecting the address bar offers Copy URL (and Share) for the page that is open. */
+    private var urlPopup: android.widget.PopupWindow? = null
+    /** Selecting the address bar offers Copy URL (and Share) for the page that is open. Not a PopupMenu: that one is modal,
+     *  so the first tap on the keyboard only closed the menu and the first letter you typed was lost. */
     private fun showUrlPopup() {
         val t = cur() ?: return
         val url = t.url
         if (t.home || url.isEmpty() || !urlBar.hasFocus()) return
         urlPopup?.dismiss()
-        val pm = android.widget.PopupMenu(this, urlBar, android.view.Gravity.START)
-        pm.menu.add(0, 1, 0, "Copy URL")
-        pm.menu.add(0, 2, 1, "Share URL")
-        pm.setOnMenuItemClickListener { mi ->
-            when (mi.itemId) {
-                1 -> copyText("url", url)
-                2 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url), "Share URL"))
-            }
-            true
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        val col = LinearLayout(this); col.orientation = LinearLayout.VERTICAL
+        val bg = GradientDrawable(); bg.cornerRadius = px(10).toFloat(); bg.setColor(tc(R.attr.mbCard)); bg.setStroke(px(1), tc(R.attr.mbLine))
+        col.background = bg
+        val pop = android.widget.PopupWindow(col, px(200), ViewGroup.LayoutParams.WRAP_CONTENT, false)   // not focusable: the keyboard keeps working
+        fun row(label: String, run: () -> Unit) {
+            val v = TextView(this); v.text = label; v.textSize = 16f; v.setTextColor(tc(R.attr.mbText))
+            v.setPadding(px(16), px(12), px(16), px(12))
+            val tv = android.util.TypedValue(); theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true); v.setBackgroundResource(tv.resourceId)
+            v.setOnClickListener { pop.dismiss(); run() }
+            col.addView(v, LinearLayout.LayoutParams(-1, -2))
         }
-        pm.setOnDismissListener { if (urlPopup === pm) urlPopup = null }
-        urlPopup = pm
-        pm.show()
+        row("Copy URL") { copyText("url", url) }
+        row("Share URL") { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url), "Share URL")) }
+        pop.isOutsideTouchable = true
+        pop.elevation = px(8).toFloat()
+        pop.setOnDismissListener { if (urlPopup === pop) urlPopup = null }
+        urlPopup = pop
+        try { pop.showAsDropDown(urlBar) } catch (_: Exception) { urlPopup = null }
     }
 
     private fun copyText(label: String, text: String) {
@@ -1160,8 +1169,9 @@ document.addEventListener('play',wake,true);document.addEventListener('pause',wa
                 if (wantDesktop != tab.desktop && (url.startsWith("http://") || url.startsWith("https://"))) {
                     tab.desktop = wantDesktop; applyUa(tab); ui.post { tab.web.reload() }
                 }
+                val typing = urlBar.hasFocus() && urlBar.text.toString() != tab.url   // a page that starts now must not wipe what you are typing
                 tab.url = url; tab.netHost = Thumbs.hostOf(url); tab.home = false; tab.returnUrl = ""; tab.icon = favicon ?: tab.icon
-                if (tab === cur()) { urlBar.setText(url); progress.visibility = View.VISIBLE; syncReloadIcon(); pillFill.setColor(tc(R.attr.mbAccent)); pillFill.set(5); updateChrome() }
+                if (tab === cur()) { if (!typing) urlBar.setText(url); progress.visibility = View.VISIBLE; syncReloadIcon(); pillFill.setColor(tc(R.attr.mbAccent)); pillFill.set(5); updateChrome() }
             }
 
             // redirects and in-page (single page app) navigation never reach onPageFinished: keep the address in step
