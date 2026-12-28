@@ -42,6 +42,7 @@ fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done
 }
 
 fn banner(b: &B, text: &str, action: Option<&str>) {
+    b.borrow_mut().upd.restart = false;
     let ui = b.borrow().ui.clone();
     ui.upd_label.set_text(text);
     match action {
@@ -81,6 +82,9 @@ pub fn check(b: &B, manual: bool) {
             match r {
                 Ok(n) if n > cur => {
                     b.borrow_mut().upd.available = n;
+                    if !manual && b.borrow().upd.restart {
+                        return;
+                    }
                     let have = if cur == 0 { "a local build".to_string() } else { format!("build {cur}") };
                     banner(&b, &format!("mbrowser build {n} is available (you have {have})."), Some("Update and restart"));
                 }
@@ -126,6 +130,65 @@ pub fn update_info(b: &B, src: &str, id: u64) {
 pub struct Upd {
     pub busy: bool,
     pub available: u32,
+    /// The banner's button restarts mbrowser (WebKit was replaced) instead of installing an update.
+    restart: bool,
+    /// WebKit's library as it was when we started, and whether the user has been told it changed.
+    webkit: Option<(PathBuf, FileId)>,
+    webkit_told: bool,
+}
+
+// ---------------------------------------------------------------- WebKit replaced while we run
+
+/// device, inode, size, modified: a package update writes a new file, so at least the inode changes
+type FileId = (u64, u64, u64, i64);
+
+fn file_id(p: &std::path::Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino(), m.size(), m.mtime()))
+}
+
+/// The path of the WebKitGTK library this process runs with, out of the text of /proc/self/maps.
+fn webkit_path(maps: &str) -> Option<PathBuf> {
+    maps.lines().find_map(|l| {
+        let p = &l[l.find('/')?..];
+        p.contains("/libwebkitgtk-6.0.so").then(|| PathBuf::from(p.trim_end_matches(" (deleted)")))
+    })
+}
+
+/// WebKit comes from the system and starts a program of its own for the pages. When a system update replaces it
+/// while we run, our half is the old version and new page processes are the new one: they crash at once and
+/// every page stays empty until a restart ("Received invalid message" and "page process ended" in the log).
+fn webkit_replaced(b: &B) -> bool {
+    let br = b.borrow();
+    let Some((path, id)) = &br.upd.webkit else { return false };
+    // missing = the update is still being installed; restarting now would fail
+    file_id(path).is_some_and(|now| now != *id)
+}
+
+/// Offer a restart when WebKit was replaced: once by itself (`crashed` false), and again whenever a page crashes.
+pub fn check_webkit(b: &B, crashed: bool) {
+    if !crashed && b.borrow().upd.webkit_told || b.borrow().upd.busy || !webkit_replaced(b) {
+        return;
+    }
+    if !b.borrow().upd.webkit_told {
+        crate::log::log("WebKitGTK was replaced by a system update while mbrowser was running: restart needed");
+    }
+    banner(b, "A system update replaced WebKit, the part that shows web pages. Pages may stay empty until you restart mbrowser.", Some("Restart mbrowser"));
+    let mut br = b.borrow_mut();
+    br.upd.webkit_told = true;
+    br.upd.restart = true;
+}
+
+/// The banner's button.
+pub fn go(b: &B) {
+    if !b.borrow().upd.restart {
+        install(b);
+        return;
+    }
+    // write everything first: the new copy reads the files as it starts
+    save_all(&b.borrow());
+    extra::spawn_self(&[format!("--profile={}", extra::profile_id()), "--restore".into()], None);
+    quit();
 }
 
 /// Download the new AppImage, swap it in for the running one and restart.
@@ -219,6 +282,13 @@ pub fn install(b: &B) {
 
 /// Check shortly after start and then every few hours.
 pub fn init(b: &B) {
+    let webkit = std::fs::read_to_string("/proc/self/maps").ok().and_then(|m| webkit_path(&m)).and_then(|p| file_id(&p).map(|id| (p, id)));
+    b.borrow_mut().upd.webkit = webkit;
+    let b3 = b.clone();
+    glib::timeout_add_local(Duration::from_secs(30), move || {
+        check_webkit(&b3, false);
+        glib::ControlFlow::Continue
+    });
     let b1 = b.clone();
     glib::timeout_add_local_once(Duration::from_secs(8), move || check(&b1, false));
     let b2 = b.clone();
@@ -226,4 +296,16 @@ pub fn init(b: &B) {
         check(&b2, false);
         glib::ControlFlow::Continue
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn finds_webkit_in_maps() {
+        let maps = "55d0-55d1 r-xp 00000000 00:1f 12 /usr/bin/mbrowser-gtk4\n7f00-7f01 r--p 00000000 00:1f 99                         /usr/lib/libwebkitgtk-6.0.so.4.13.8\n7f02-7f03 rw-p 00000000 00:00 0 \n";
+        assert_eq!(webkit_path(maps), Some(PathBuf::from("/usr/lib/libwebkitgtk-6.0.so.4.13.8")));
+        assert_eq!(webkit_path("7f00-7f01 r--p 0 00:1f 99 /usr/lib/libwebkitgtk-6.0.so.4 (deleted)"), Some(PathBuf::from("/usr/lib/libwebkitgtk-6.0.so.4")));
+        assert_eq!(webkit_path("7f02-7f03 rw-p 00000000 00:00 0 [heap]"), None);
+    }
 }

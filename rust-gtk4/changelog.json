@@ -1,5 +1,12 @@
 [
   {
+    "date": "2026-12-28",
+    "items": [
+      "When a system update replaces WebKitGTK while mbrowser is open, pages could stay empty until a restart. mbrowser now says so and offers a Restart button that brings your tabs back.",
+      "A tab whose page crashed keeps its address, so it can be reloaded and is still there after a restart."
+    ]
+  },
+  {
     "date": "2026-12-21",
     "items": [
       "Syncing passwords no longer drops saved cards and addresses: when two devices had both changed the vault, only the newest card or address was kept."
