@@ -2118,6 +2118,9 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
         view.connect_title_notify(move |v| {
             let t = v.title().map(|s| s.to_string()).unwrap_or_default();
             let url = v.uri().map(|s| s.to_string()).unwrap_or_default();
+            if t.is_empty() && url.is_empty() {
+                return; // the page's process crashed (see the address below)
+            }
             with_tab(&b, id, |tab| tab.title = t.clone());
             if is_web(&url) {
                 let mut br = b.borrow_mut();
@@ -2131,8 +2134,12 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
     {
         let b = b.clone();
         view.connect_uri_notify(move |v| {
+            // WebKit empties the address when the page's process crashes: keep ours, or the tab would show no
+            // address and be missing from the saved session (so also after a restart)
             let u = v.uri().map(|s| s.to_string()).unwrap_or_default();
-            with_tab(&b, id, |t| t.url = u);
+            if !u.is_empty() {
+                with_tab(&b, id, |t| t.url = u);
+            }
             push(&b);
         });
     }
@@ -2165,9 +2172,14 @@ fn open_tab(b: &B, o: NewTab) -> WebView {
         }
         false
     });
-    view.connect_web_process_terminated(move |v, why| {
-        log::log(&format!("tab {id}: page process ended ({why:?}) {}", v.uri().map(|s| s.to_string()).unwrap_or_default()));
-    });
+    {
+        let b = b.clone();
+        view.connect_web_process_terminated(move |v, why| {
+            log::log(&format!("tab {id}: page process ended ({why:?}) {}", v.uri().map(|s| s.to_string()).unwrap_or_default()));
+            let b = b.clone();
+            glib::idle_add_local_once(move || update::check_webkit(&b, true));
+        });
+    }
     {
         let b = b.clone();
         view.connect_load_changed(move |v, ev| {
@@ -4646,7 +4658,7 @@ fn wire_ui(b: &B, wid: u32) {
     // update bar
     {
         let b = c();
-        ui.upd_go.connect_clicked(move |_| update::install(&b));
+        ui.upd_go.connect_clicked(move |_| update::go(&b));
     }
     {
         let b = c();

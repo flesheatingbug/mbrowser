@@ -2,7 +2,9 @@
   {
     "date": "2026-12-28",
     "items": [
-      "Home network mode: Dockhand and other http:// home sites no longer get the occasional \"HTTP 400\" when a live update stream ends (the browser reused a connection that the home-network proxy can only use once)."
+      "Home network mode: Dockhand and other http:// home sites no longer get the occasional \"HTTP 400\" when a live update stream ends (the browser reused a connection that the home-network proxy can only use once).",
+      "When a system update replaces WebKitGTK while mbrowser is open, pages could stay empty until a restart. mbrowser now says so and offers a Restart button that brings your tabs back.",
+      "A tab whose page crashed keeps its address, so it can be reloaded and is still there after a restart."
     ]
   },
   {
