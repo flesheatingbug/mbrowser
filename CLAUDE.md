@@ -44,6 +44,7 @@ not npm's. Browser version in package.json: 0.9.0. Server: 1.0.0 (stdlib-only Py
 - Android password manager choice (`prefs.passwordMode`: both / builtin / system): builtin sets `importantForAutofill=NO_EXCLUDE_DESCENDANTS` on page WebViews to keep Android autofill services (Bitwarden) out; system hides this browser's dropdown, auto-fill and save offers. The login dropdown (`showLoginPopup`) works in private tabs; saving there is off.
 - Extension toolbar buttons (beta): icon from the manifest, click opens the popup in a small window, right-click = Options / Hide / Manage; hide state is `hidden` in extensions.json. Untested at runtime.
 - Lock screen uses the profile password when the profile has one, else the optional `lock.json` password. Session restore keeps every window (`session.json` has `windows`).
+- Android home network proxy (`HomeNet.kt`) and the Rust ports' HTTP-proxy path: a plain-http request goes upstream with `Connection: close` and then the connection is a raw pipe, so the response head is rewritten to `Connection: close` too (`fixResponseHead` / `HeadFix`). Otherwise the WebView reused the proxy connection after a `Connection: keep-alive` response (SvelteKit event streams) and the next request reached the site in proxy form: Node answered 400 (Dockhand "Job poll failed: HTTP 400").
 - Android live cast: only the video is hidden (not the page); CastRelay prefetches live segments.
 - Beta items in Settings show an amber BETA badge/highlight (`.beta` in pages/settings.html).
 
