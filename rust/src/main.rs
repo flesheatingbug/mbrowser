@@ -565,7 +565,7 @@ fn build_state(br: &Br) -> Value {
         "blocked": 0,
         "blockerOn": false,
         "home": {"avail": false, "on": false, "ready": false},
-        "reader": {"avail": false, "on": false},
+        "reader": {"avail": act.map_or(false, |t| t.readable), "on": act.map_or(false, |t| t.reader_on)},
         "exts": [],
         "siteAllowed": !host.is_empty() && false,
         "private": act.map_or(false, |t| t.private),
@@ -1543,6 +1543,7 @@ fn main() {
             }
             if alt && key == k::Left { if let Some(v) = active_view(&b) { v.go_back(); } return stop; }
             if alt && key == k::Right { if let Some(v) = active_view(&b) { v.go_forward(); } return stop; }
+            if ctrl && alt && key == k::R { extra::toggle_reader(&b); return stop; }
             if key == k::F5 { if let Some(v) = active_view(&b) { v.reload(); } return stop; }
             if key == k::F6 { let t = b.borrow().tool_v.clone(); t.grab_focus(); emit(&t, "focus-url", json!([])); return stop; }
             if !ctrl {
