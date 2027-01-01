@@ -45,6 +45,11 @@ pub fn toggle_reader(b: &B) {
     run_reader(b, id, "toggle", "reader:toggled");
 }
 
+/// Toggle a specific tab (the right-click menu can be opened on a tab that is not the active one).
+pub fn toggle_reader_id(b: &B, id: u32) {
+    run_reader(b, id, "toggle", "reader:toggled");
+}
+
 // ---------------------------------------------------------------- stacks
 
 pub fn prune_stacks(br: &mut Br) {

@@ -1,5 +1,11 @@
 [
   {
+    "date": "2027-01-01",
+    "items": [
+      "Reader view: the button in the address bar is now always there on web pages (it used to appear only on pages that looked like an article), and \"Reader View\" is in the right-click menu on every page."
+    ]
+  },
+  {
     "date": "2026-12-13",
     "items": [
       "Android: APKMirror no longer freezes when you tap Download while an ad blocker on your network is active. The browser now switches off the site's anti-ad-blocker script before it runs, the same way uBlock Origin does.",
