@@ -1,5 +1,8 @@
 node_modules/
 dist/
+rust/target/
+rust-gtk4/target/
+rust-win/target/
 *.log
 .env
 server/data/
