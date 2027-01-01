@@ -686,7 +686,7 @@ function stateFor() {
     blocked: wc ? blockedCounts.get(wc.id) || 0 : 0,
     blockerOn: S().privacy.blockTrackers,
     home: { avail: homeActive || !!homeCfg() || !!S().general.homeNetwork, on: homeActive, ready: !!homeCfg() },
-    reader: { avail: !!(t && (t.readable || t.readerOn)), on: !!(t && t.readerOn) },
+    reader: { avail: isWeb(url), on: !!(t && t.readerOn) },
     exts: extButtons(),
     siteAllowed: !!host && allow.some((h) => host === h || host.endsWith('.' + h)),
     private: !!(t && t.private),
@@ -2138,6 +2138,8 @@ function showContextMenu(tab, params, plainUrl = '') {
   add('Bookmark This Page', toggleBookmark);
   add('Add Page to Speed Dial', () => runCommand('page-add-speeddial'));
   add('Translate Page', () => translateTab(tab));
+  // reader view is always offered on web pages, not only where the page looks like an article
+  if (isWeb(wc.getURL())) add(tab.readerOn ? 'Exit Reader View' : 'Reader View', () => toggleReader(tab));
   { const im = identityMenu(wc); if (im) m.push(im); }
   add('View Page Source', () => runCommand('page-source'));
   add('Inspect Element', () => wc.inspectElement(params.x, params.y));

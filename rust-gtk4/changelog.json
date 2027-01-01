@@ -1,5 +1,11 @@
 [
   {
+    "date": "2027-01-01",
+    "items": [
+      "Reader view: the button in the address bar is now always there on web pages (it used to appear only on pages that looked like an article), and \"Reader View\" is in the right-click menu on every page."
+    ]
+  },
+  {
     "date": "2026-12-28",
     "items": [
       "Reader view: on article pages a reader button appears in the address bar (or press Ctrl+Alt+R) for a clean, distraction-free copy with text size, font and theme controls.",

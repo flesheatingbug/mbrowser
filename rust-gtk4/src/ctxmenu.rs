@@ -230,6 +230,10 @@ fn build(b: &B, tab: u32, v: &WebView, menu: &ContextMenu, hit: &HitTestResult) 
         }));
         let b1 = b.clone();
         out.push(mi("Translate Page", move || crate::translate::toggle(&b1)));
+        // reader view is always offered on web pages, not only where the page looks like an article
+        let reader_on = b.borrow().tabs.iter().find(|t| t.id == tab).is_some_and(|t| t.reader_on);
+        let (b1, id1) = (b.clone(), tab);
+        out.push(mi(if reader_on { "Exit Reader View" } else { "Reader View" }, move || crate::extra::toggle_reader_id(&b1, id1)));
         // (WebKit does not run actions inside its submenus, so the choices open as our own small menu)
         let at = b.borrow().x.last_ptr.map(|p| (p.1, p.2));
         let (b1, v1) = (b.clone(), v.clone());

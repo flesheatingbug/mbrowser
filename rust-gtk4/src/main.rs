@@ -1500,7 +1500,7 @@ fn refresh_win(b: &B, wid: u32) {
 
     // toolbar
     let settings = b.borrow().settings.clone();
-    let Some((view, url, title, loading, progress, hover, readable, reader_on, bookmarked, private, back)) = act else { return };
+    let Some((view, url, title, loading, progress, hover, _readable, reader_on, bookmarked, private, back)) = act else { return };
     ui.back.set_sensitive(back);
     ui.fwd.set_sensitive(view.can_go_forward());
     icons::set(&ui.reload, if loading { "stop" } else { "reload" });
@@ -1567,7 +1567,8 @@ fn refresh_win(b: &B, wid: u32) {
     } else {
         ui.star.remove_css_class("mb-on");
     }
-    ui.reader.set_visible(readable && s_bool(&settings, "appearance.toolbar.reader", true));
+    // always there on web pages (not only when the page looks like an article); the toolbar setting can still hide it
+    ui.reader.set_visible(is_web(&url) && s_bool(&settings, "appearance.toolbar.reader", true));
     if let Some(k) = named_button(ui.urlbox.upcast_ref(), "url-key") {
         pwui::update_key(b, &k, &view);
     }
