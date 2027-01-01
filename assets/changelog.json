@@ -100,6 +100,7 @@
     "date": "2026-11-23",
     "items": [
       "Google Drive and OneDrive sync, end-to-end encrypted with a passphrase only you know (desktop and Android).",
+      "Reader view: on article pages a reader button appears in the address bar (or press Ctrl+Alt+R) for a clean, distraction-free copy with text size, font and theme controls (desktop and Android).",
       "Desktop: tab stacks, tab groups, Rename Tab, bookmarks bar, force dark mode and optional mouse gestures.",
       "Desktop: a sign-in dialog for sites and proxies that ask for a username and password."
     ]
